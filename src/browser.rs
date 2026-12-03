@@ -104,6 +104,10 @@ impl ChromeWorker {
         self.proxy_bridge = None;
 
         let chrome = find_chrome_executable()?;
+        // catching the arch mismatch up front beats waiting out a devtools timeout
+        if let Some(hint) = arch_mismatch_hint(&chrome) {
+            return Err(hint);
+        }
         let port = free_port()?;
         // unique profile dir per process+port so parallel workers don't collide
         let user_data_dir =
@@ -217,7 +221,13 @@ impl ChromeWorker {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|err| format!("failed to launch Chrome '{}': {}", chrome.display(), err))?;
+            .map_err(|err| {
+                format!(
+                    "failed to launch Chrome '{}': {} (set CHROME_BIN to a browser built for this architecture)",
+                    chrome.display(),
+                    err
+                )
+            })?;
 
         match wait_for_version(port, self.timeout) {
             Ok(()) => {}
@@ -1040,6 +1050,55 @@ fn find_chrome_executable() -> Result<PathBuf, String> {
     }
 
     Err("No Chrome or Chromium executable found. Set CHROME_BIN to the browser path.".to_string())
+}
+
+// the container ships a native browser, so an x64 chrome inside an arm64 image (or
+// the reverse) only surfaces as "Exec format error" or a devtools timeout. read the
+// ELF header and say what is actually wrong. None means "nothing to report" — an
+// unknown/unreadable format is left for the launcher to complain about.
+fn arch_mismatch_hint(path: &Path) -> Option<String> {
+    let mut header = [0u8; 20];
+    let mut file = fs::File::open(path).ok()?;
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"\x7fELF" {
+        return None;
+    }
+    // e_machine is a little-endian u16 at offset 18 for EI_DATA == 1 (chrome is always LE)
+    if header[5] != 1 {
+        return None;
+    }
+    let machine = u16::from_le_bytes([header[18], header[19]]);
+    let expected = if cfg!(target_arch = "x86_64") {
+        62
+    } else if cfg!(target_arch = "aarch64") {
+        183
+    } else if cfg!(target_arch = "arm") {
+        40
+    } else if cfg!(target_arch = "x86") {
+        3
+    } else {
+        return None;
+    };
+    if machine == expected {
+        return None;
+    }
+    let name = |value: u16| match value {
+        3 => "x86 (32-bit)",
+        40 => "arm (32-bit)",
+        62 => "x86_64",
+        183 => "aarch64 (arm64)",
+        21 => "ppc64",
+        22 => "s390x",
+        _ => "unknown",
+    };
+    Some(format!(
+        "Chrome at '{}' is built for {} but this program runs on {}. \
+         rebuild the image for the host architecture (docker buildx build --platform linux/arm64 …) \
+         or point CHROME_BIN at a matching browser.",
+        path.display(),
+        name(machine),
+        name(expected)
+    ))
 }
 
 // checks files in each dir before recursing so a top-level hit wins

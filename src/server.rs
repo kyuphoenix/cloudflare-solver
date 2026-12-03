@@ -12,10 +12,25 @@ struct HttpRequest {
     body: String,
 }
 
+// request line + headers, parsed before the body is touched so the auth gate can
+// reject a request without pulling its (up to 10 MB) body into memory
+struct HttpHead {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    content_length: usize,
+    // whatever was already read past the blank line after the headers
+    buffered: Vec<u8>,
+}
+
+const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+
 struct HttpResponse {
     status: u16,
     content_type: &'static str,
     body: String,
+    // headers we add ourselves; values are literals, never user input
+    extra_headers: Vec<(&'static str, String)>,
 }
 
 pub fn serve(port: u16, service: Arc<SolverPool>) -> Result<(), String> {
@@ -24,6 +39,19 @@ pub fn serve(port: u16, service: Arc<SolverPool>) -> Result<(), String> {
     listener
         .set_nonblocking(true)
         .map_err(|err| format!("failed to configure HTTP listener: {}", err))?;
+
+    let keys = Arc::new(ApiKeys::from_env());
+    if keys.enabled() {
+        println!(
+            "[System] API key auth enabled ({} accepted key(s))",
+            keys.keys.len()
+        );
+    } else {
+        eprintln!(
+            "[Warning] API_KEY is not set - anyone who can reach port {} can submit solves",
+            port
+        );
+    }
 
     if env::var("DEBUG").is_ok() {
         println!("[System] Cloudflare service running on port {}", port);
@@ -38,8 +66,9 @@ pub fn serve(port: u16, service: Arc<SolverPool>) -> Result<(), String> {
                     continue;
                 }
                 let service = Arc::clone(&service);
+                let keys = Arc::clone(&keys);
                 thread::spawn(move || {
-                    if let Err(err) = handle_connection(stream, service) {
+                    if let Err(err) = handle_connection(stream, service, keys) {
                         eprintln!("[HTTP] {}", err);
                     }
                 });
@@ -57,7 +86,7 @@ pub fn serve(port: u16, service: Arc<SolverPool>) -> Result<(), String> {
     Ok(())
 }
 
-impl HttpRequest {
+impl HttpHead {
     fn read_from(stream: &mut TcpStream, timeout: Duration) -> Result<Self, String> {
         stream
             .set_read_timeout(Some(timeout))
@@ -102,35 +131,137 @@ impl HttpRequest {
         let path = target.split('?').next().unwrap_or(target).to_string();
 
         let mut content_length = 0usize;
+        let mut headers: Vec<(String, String)> = Vec::new();
         for line in lines {
             let Some((name, value)) = line.split_once(':') else {
                 continue;
             };
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().unwrap_or(0);
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
             }
+            let value = value.trim().to_string();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse::<usize>().unwrap_or(0);
+            }
+            headers.push((name.to_string(), value));
         }
 
-        while buffer.len() < header_end + content_length {
+        // stop after the head: the caller decides whether the body is worth reading
+        Ok(Self {
+            method,
+            path,
+            headers,
+            content_length,
+            buffered: buffer[header_end..].to_vec(),
+        })
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    // drains whatever is left of the declared body and turns the head into a full
+    // request. the read timeout set in read_from still applies to the socket.
+    fn into_request(mut self, stream: &mut TcpStream) -> Result<HttpRequest, String> {
+        let mut chunk = [0u8; 4096];
+        while self.buffered.len() < self.content_length {
             let read = stream
                 .read(&mut chunk)
                 .map_err(|err| format!("failed to read request body: {}", err))?;
             if read == 0 {
                 break;
             }
-            buffer.extend_from_slice(&chunk[..read]);
-            if buffer.len() > header_end + 10 * 1024 * 1024 {
+            self.buffered.extend_from_slice(&chunk[..read]);
+            if self.buffered.len() > MAX_BODY_BYTES {
                 return Err("request body too large".to_string());
             }
         }
 
         // clamp in case the client over-sent past the declared length
-        let body_end = buffer.len().min(header_end + content_length);
-        let body = String::from_utf8(buffer[header_end..body_end].to_vec())
+        let body_end = self.buffered.len().min(self.content_length);
+        let body = String::from_utf8(self.buffered[..body_end].to_vec())
             .map_err(|_| "request body not utf-8".to_string())?;
 
-        Ok(Self { method, path, body })
+        Ok(HttpRequest {
+            method: self.method,
+            path: self.path,
+            body,
+        })
     }
+}
+
+// API_KEY gate. unset/empty key list keeps the old wide-open behaviour, and a
+// comma separated value ("new,old") accepts either key so it can be rotated
+// without a restart.
+struct ApiKeys {
+    keys: Vec<String>,
+}
+
+impl ApiKeys {
+    fn from_env() -> Self {
+        let keys = env::var("API_KEY")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|key| key.trim().to_string())
+                    .filter(|key| !key.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Self { keys }
+    }
+
+    fn enabled(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
+    fn allows(&self, request: &HttpHead) -> bool {
+        let Some(presented) = presented_key(request) else {
+            return false;
+        };
+        self.keys
+            .iter()
+            .any(|key| constant_time_eq(key.as_bytes(), presented.as_bytes()))
+    }
+}
+
+// X-API-Key wins; otherwise Authorization: Bearer <key> (the scheme is
+// case-insensitive, the key itself is not)
+fn presented_key(request: &HttpHead) -> Option<String> {
+    if let Some(value) = request.header("x-api-key") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+
+    let value = request.header("authorization")?.trim();
+    let (scheme, rest) = value.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+// compares the whole string even after a mismatch so a wrong key can't be
+// recovered byte by byte from response timing
+fn constant_time_eq(expected: &[u8], presented: &[u8]) -> bool {
+    if expected.len() != presented.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in expected.iter().zip(presented) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 impl HttpResponse {
@@ -139,32 +270,74 @@ impl HttpResponse {
             status,
             content_type: "application/json; charset=utf-8",
             body: body.to_string(),
+            extra_headers: Vec::new(),
         }
+    }
+
+    fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name, value.into()));
+        self
     }
 
     fn write_to(&self, stream: &mut TcpStream) -> Result<(), String> {
         let reason = reason_phrase(self.status);
         // strip crlf: an env-supplied header value can't smuggle in extra headers
         let dyno = sanitize_header_value(&env::var("DYNO").unwrap_or_else(|_| "local".to_string()));
-        let response = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nX-Dyno: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nX-Dyno: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             self.status,
             reason,
             self.content_type,
             dyno,
-            self.body.len(),
-            self.body
+            self.body.len()
         );
+        for (name, value) in &self.extra_headers {
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(&sanitize_header_value(value));
+            head.push_str("\r\n");
+        }
+        head.push_str("\r\n");
+        head.push_str(&self.body);
         stream
-            .write_all(response.as_bytes())
+            .write_all(head.as_bytes())
             .map_err(|err| format!("failed to write response: {}", err))
     }
 }
 
-fn handle_connection(mut stream: TcpStream, service: Arc<SolverPool>) -> Result<(), String> {
-    let request = HttpRequest::read_from(&mut stream, service.timeout())?;
-    let response = route(request, &service);
+fn handle_connection(
+    mut stream: TcpStream,
+    service: Arc<SolverPool>,
+    keys: Arc<ApiKeys>,
+) -> Result<(), String> {
+    // headers first: an unauthenticated caller never gets its body buffered
+    let head = HttpHead::read_from(&mut stream, service.timeout())?;
+    let response = match authorize(&head, &keys) {
+        Some(rejection) => rejection,
+        None => {
+            let request = head.into_request(&mut stream)?;
+            route(request, &service)
+        }
+    };
     response.write_to(&mut stream)
+}
+
+// /health stays open so container healthchecks and load balancers keep working
+// without being handed a credential
+fn authorize(head: &HttpHead, keys: &ApiKeys) -> Option<HttpResponse> {
+    if !keys.enabled() || head.path == "/health" || keys.allows(head) {
+        return None;
+    }
+    if env::var("DEBUG").is_ok() {
+        eprintln!(
+            "[HTTP] rejected unauthenticated {} {}",
+            head.method, head.path
+        );
+    }
+    Some(
+        json_error(401, "Unauthorized")
+            .with_header("WWW-Authenticate", "Bearer realm=\"turnstile-solver\""),
+    )
 }
 
 // /cloudflare reads the mode from the body; /turnstile and /iuam set it from the
@@ -245,6 +418,7 @@ fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         429 => "Too Many Requests",
         500 => "Internal Server Error",

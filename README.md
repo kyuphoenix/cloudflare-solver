@@ -48,7 +48,35 @@ cargo build --release
 CHROME_BIN=/usr/bin/google-chrome ./target/release/turnstile-solver
 ```
 
+**ARM (arm64 / armv7):** build on the ARM box itself, or cross-build with buildx — the image
+resolves the browser for `$TARGETARCH` on its own:
+
+```
+# native build on the arm device (fastest, no emulation)
+docker build -t turnstile-solver .
+
+# arm64 image from an x86 machine (qemu, slower)
+docker buildx build --platform linux/arm64 -t turnstile-solver .
+
+# both arches at once
+docker buildx build --platform linux/amd64,linux/arm64 -t turnstile-solver .
+```
+
+`linux/amd64` and `linux/arm64` download the matching Chrome for Testing build
+(`chrome-linux64` / `chrome-linux-arm64`). Anything else, e.g. `linux/arm/v7`, falls back to the
+Debian `chromium` package. The build fails loudly if the browser binary doesn't match the target
+arch, so a broken image can't get past `docker build`.
+
 API is on `http://localhost:407` either way.
+
+### ARM troubleshooting
+
+| Symptom | Cause / fix |
+|---------|-------------|
+| `exec format error` on `/app/turnstile-solver` | the image is amd64. Build it on the ARM box, or with `docker buildx build --platform linux/arm64`. |
+| `Chrome at '/opt/chrome/chrome' is built for x86_64 but this program runs on aarch64 (arm64)` | x64 browser inside an arm64 image (what the old Dockerfile always did). Rebuild with this Dockerfile, or set `CHROME_BIN` to an arm64 browser. |
+| `Chrome DevTools did not become ready` / browsers keep exiting | usually not arch related: give chrome more shm (`shm_size: 1gb`, or `docker run --shm-size=1gb`), and lower `BROWSERS`/`TABS` on small boards (a 2 GB Pi 4 wants `BROWSERS=1 TABS=2`). |
+| solves time out on a Pi/ARM SBC | the challenge JS is CPU heavy; raise `timeOut` (e.g. `40000`) and expect fewer parallel solves per core. |
 
 ## API
 
@@ -56,6 +84,28 @@ Two endpoints, mode is in the path (no `mode` field needed). A third legacy endp
 `POST /cloudflare` takes `"mode":"turnstile"|"iuam"` in the body if you prefer one route.
 
 `GET /health` returns capacity: `{"status","dyno","capacity","available","active"}`.
+
+### Auth
+
+Set `API_KEY` and every solve endpoint needs a credential. Two header styles are accepted:
+
+```
+curl -X POST http://localhost:407/turnstile -H "X-API-Key: $API_KEY" ...
+curl -X POST http://localhost:407/turnstile -H "Authorization: Bearer $API_KEY" ...
+```
+
+Wrong/missing key → `401` with `WWW-Authenticate: Bearer` and
+`{"success":false,"message":"Unauthorized"}`. Comparison is constant time.
+
+- `GET /health` stays public so container healthchecks and load balancers work without a key.
+- `API_KEY` unset (or empty) = open API, exactly like before. The service warns about this on
+  startup.
+- Comma separated values are all accepted, so a key can be rotated without downtime:
+  `API_KEY="new-key,old-key"` → drop the old one once clients have moved.
+
+```
+docker run -d -p 407:407 -e API_KEY=$(openssl rand -hex 24) turnstile-solver
+```
 
 ### `POST /turnstile`
 
@@ -108,6 +158,7 @@ All optional, defaults work out of the box.
 | BROWSERS | 2 | Chrome processes |
 | TABS | 10 | Contexts per browser (BROWSERS x TABS = parallel solves) |
 | timeOut | 29000 | ms before a solve is given up on |
+| API_KEY | unset | require this key on the solve endpoints. Empty/unset = open API |
 | DEBUG | off | Set to anything for per-solve logs and timings |
 
 ## Scaling
@@ -116,7 +167,11 @@ One container does 20 solves in parallel. The challenge JS is CPU heavy, so to g
 scale horizontally:
 
 ```
-docker compose up -d --scale solver=4
+# four replicas, one port each (compose cannot publish the same port twice)
+docker run -d --name solver-1 --shm-size=1g -p 407:407 turnstile-solver
+docker run -d --name solver-2 --shm-size=1g -p 408:407 turnstile-solver
+docker run -d --name solver-3 --shm-size=1g -p 409:407 turnstile-solver
+docker run -d --name solver-4 --shm-size=1g -p 410:407 turnstile-solver
 ```
 
 4 containers on ports 407-410, each its own 2x10. Round-robin requests across them and
