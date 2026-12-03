@@ -44,12 +44,16 @@ docker build -t turnstile-solver .
 docker run -d -p 407:407 -e API_KEY=<你的密钥> turnstile-solver
 ```
 
-或者直接用仓库里的 `docker-compose.yml`（复用同名的本地镜像，需要时加 `--build` 重新构建）：
+或者直接用仓库里的 `docker-compose.yml` —— 它拉取 GitHub Actions 构建好的多架构镜像
+（`ghcr.io/kyuphoenix/cloudflare-solver:latest`），不在本地编译：
 
 ```
 cp .env.example .env      # 填好自己的 API_KEY
-docker compose up -d
+docker compose up -d      # 首次会自动拉取镜像
 ```
+
+更新到最新一次构建：`docker compose pull && docker compose up -d`。
+想改成本地构建，把 compose 里的 `image` 换成 `turnstile-solver` 并取消 `build: .` 的注释。
 
 **Linux：** 同样是上面两条命令。想直接跑二进制的话，需要 Rust 1.80+ 和本机的 chrome：
 
@@ -105,6 +109,9 @@ gh workflow run docker            # 或 Actions 页面 → docker → Run workfl
 docker pull ghcr.io/kyuphoenix/cloudflare-solver:latest
 docker run -d -p 407:407 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudflare-solver:latest
 ```
+
+用 compose 时无需再写 `build`，`docker-compose.yml` 已经是拉镜像的形态：
+`docker compose pull && docker compose up -d` 即可更新。
 
 首次发布后如果 `pull` 提示 denied/unauthorized，去 GitHub → 你的 Packages → 该镜像 →
 Package settings，把可见性改成 Public（公开仓库不会自动把镜像包设为公开）。
