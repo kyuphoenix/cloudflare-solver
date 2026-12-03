@@ -1,16 +1,19 @@
 # Cloudflare Solver
 
-Solve Turnstile challenges and IUAM with real headless Chrome, raw CDP (no driver, no node),
-zero Rust dependencies. One ~800 KB binary, hands you back a `1.` token or a `cf_clearance`
-cookie.
+用真实的无头 Chrome 通过 Turnstile 与 IUAM 挑战：直接用 CDP 协议，不带 driver、不带 node、
+零 Rust 依赖。单个约 800 KB 的可执行文件，返回 `1.` 开头的 token 或 `cf_clearance` cookie。
 
-Solves Turnstile tokens and IUAM; for the Cloudflare managed-challenge interstitial, use
-[Cloudflare-challenge](https://github.com/B00H0O/Cloudflare-challenge) instead.
+本仓库解决 Turnstile 与 IUAM；如果是 Cloudflare 的托管式挑战（managed challenge）中间页，
+请改用 [Cloudflare-challenge](https://github.com/B00H0O/Cloudflare-challenge)。
+
+> 所有示例都假设服务端设置了 `API_KEY`（见 [鉴权](#鉴权)）。若 `API_KEY` 未设置，服务是开放的，
+> 去掉 `X-API-Key` 头即可。
 
 ## Turnstile
 
 ```
 $ curl -X POST http://localhost:407/turnstile \
+    -H "X-API-Key: $API_KEY" \
     -H "content-type: application/json" \
     -d '{"url":"https://bypass.city","sitekey":"0x4AAAAAAAGzw6rXeQWJ_y2P"}'
 
@@ -21,87 +24,85 @@ $ curl -X POST http://localhost:407/turnstile \
 
 ```
 $ curl -X POST http://localhost:407/iuam \
+    -H "X-API-Key: $API_KEY" \
     -H "content-type: application/json" \
     -d '{"url":"https://nowsecure.nl"}'
 
 {"headers":{"Cookie":"cf_clearance=155jEz2BCC8oFRCOu0x8...","User-Agent":"Mozilla/5.0 (Linux; Android 16; K) AppleWebKit/537.36 ..."},"ip":"45.152.31.27","elapsed":"2.87s","status":"completed"}
 ```
 
-## Run
+## 运行
 
-It needs to run on linux (a windows chrome leaks its fingerprint and CF won't pass it). Docker
-is the easy path: the image fetches its own chrome, so you only need Docker installed.
+必须跑在 Linux 上（Windows 版 Chrome 会泄漏指纹，Cloudflare 不会放行）。Docker 是最省事的路径：
+镜像自己下载浏览器，宿主机只需要装 Docker。
 
-**Windows:** install [Docker Engine in WSL2](https://docs.docker.com/engine/install/) (not
-Docker Desktop), then:
+**Windows：** 先装 [WSL2 里的 Docker Engine](https://docs.docker.com/engine/install/)（不要用
+Docker Desktop），然后：
 
 ```
 docker build -t turnstile-solver .
-docker run -d -p 407:407 turnstile-solver
+docker run -d -p 407:407 -e API_KEY=<你的密钥> turnstile-solver
 ```
 
-**Linux:** same two commands. If you'd rather run it bare, you need Rust 1.80+ and a chrome on
-the box:
+**Linux：** 同样是上面两条命令。想直接跑二进制的话，需要 Rust 1.80+ 和本机的 chrome：
 
 ```
 cargo build --release
-CHROME_BIN=/usr/bin/google-chrome ./target/release/turnstile-solver
+API_KEY=<你的密钥> CHROME_BIN=/usr/bin/google-chrome ./target/release/turnstile-solver
 ```
 
-**ARM (arm64 / armv7):** build on the ARM box itself, or cross-build with buildx — the image
-resolves the browser for `$TARGETARCH` on its own:
+**ARM（arm64 / armv7）：** 在 ARM 机器上直接构建，或用 buildx 交叉构建 —— 镜像会自己按
+`$TARGETARCH` 选择浏览器：
 
 ```
-# native build on the arm device (fastest, no emulation)
+# 在 arm 设备上原生构建（最快，无模拟开销）
 docker build -t turnstile-solver .
 
-# arm64 image from an x86 machine (qemu, slower)
+# 在 x86 机器上构建 arm64 镜像（走 qemu，较慢）
 docker buildx build --platform linux/arm64 -t turnstile-solver .
 
-# both arches at once
+# 一次构建双架构
 docker buildx build --platform linux/amd64,linux/arm64 -t turnstile-solver .
 ```
 
-`linux/amd64` and `linux/arm64` download the matching Chrome for Testing build
-(`chrome-linux64` / `chrome-linux-arm64`). Anything else, e.g. `linux/arm/v7`, falls back to the
-Debian `chromium` package. The build fails loudly if the browser binary doesn't match the target
-arch, so a broken image can't get past `docker build`.
+`linux/amd64` 与 `linux/arm64` 会下载对应的 Chrome for Testing
+（`chrome-linux64` / `chrome-linux-arm64`）。其它架构（例如 `linux/arm/v7`）回退到 Debian 的
+`chromium` 包。构建阶段会校验浏览器架构与目标架构是否一致，不一致直接失败，不会产出坏镜像。
 
-API is on `http://localhost:407` either way.
+无论哪种方式，API 都在 `http://localhost:407`。
 
-### ARM troubleshooting
+### ARM 常见问题
 
-| Symptom | Cause / fix |
-|---------|-------------|
-| `exec format error` on `/app/turnstile-solver` | the image is amd64. Build it on the ARM box, or with `docker buildx build --platform linux/arm64`. |
-| `Chrome at '/opt/chrome/chrome' is built for x86_64 but this program runs on aarch64 (arm64)` | x64 browser inside an arm64 image (what the old Dockerfile always did). Rebuild with this Dockerfile, or set `CHROME_BIN` to an arm64 browser. |
-| `Chrome DevTools did not become ready` / browsers keep exiting | usually not arch related: give chrome more shm (`shm_size: 1gb`, or `docker run --shm-size=1gb`), and lower `BROWSERS`/`TABS` on small boards (a 2 GB Pi 4 wants `BROWSERS=1 TABS=2`). |
-| solves time out on a Pi/ARM SBC | the challenge JS is CPU heavy; raise `timeOut` (e.g. `40000`) and expect fewer parallel solves per core. |
+| 现象 | 原因 / 处理 |
+|------|-------------|
+| `/app/turnstile-solver` 报 `exec format error` | 镜像是 amd64 的。在 ARM 机器上重新构建，或用 `docker buildx build --platform linux/arm64`。 |
+| `Chrome at '/opt/chrome/chrome' is built for x86_64 but this program runs on aarch64 (arm64)` | arm64 镜像里塞了 x64 浏览器（旧 Dockerfile 的固定行为）。用当前 Dockerfile 重新构建，或把 `CHROME_BIN` 指向 arm64 浏览器。 |
+| `Chrome DevTools did not become ready` / 浏览器反复退出 | 一般与架构无关：给 chrome 更大 shm（`shm_size: 1gb` 或 `docker run --shm-size=1gb`），小内存板子下调 `BROWSERS`/`TABS`（2 GB 的 Pi 4 建议 `BROWSERS=1 TABS=2`）。 |
+| 在 Pi / ARM 小板子上求解超时 | 挑战 JS 很吃 CPU：调大 `timeOut`（例如 `40000`），并接受每核并行数下降。 |
 
 ## API
 
-Two endpoints, mode is in the path (no `mode` field needed). A third legacy endpoint
-`POST /cloudflare` takes `"mode":"turnstile"|"iuam"` in the body if you prefer one route.
+两个端点，模式写在路径里（不需要 `mode` 字段）。另有 legacy 端点 `POST /cloudflare`，在 body 里
+传 `"mode":"turnstile"|"iuam"`，适合只想用一个路由的场景。
 
-`GET /health` returns capacity: `{"status","dyno","capacity","available","active"}`.
+`GET /health` 返回容量信息：`{"status","dyno","capacity","available","active"}`。
 
-### Auth
+### 鉴权
 
-Set `API_KEY` and every solve endpoint needs a credential. Two header styles are accepted:
+设置 `API_KEY` 后，所有求解端点都需要凭据。支持两种请求头：
 
 ```
 curl -X POST http://localhost:407/turnstile -H "X-API-Key: $API_KEY" ...
 curl -X POST http://localhost:407/turnstile -H "Authorization: Bearer $API_KEY" ...
 ```
 
-Wrong/missing key → `401` with `WWW-Authenticate: Bearer` and
-`{"success":false,"message":"Unauthorized"}`. Comparison is constant time.
+key 错误或缺失 → `401`，带 `WWW-Authenticate: Bearer`，响应体
+`{"success":false,"message":"Unauthorized"}`。比较过程是常量时间的。
 
-- `GET /health` stays public so container healthchecks and load balancers work without a key.
-- `API_KEY` unset (or empty) = open API, exactly like before. The service warns about this on
-  startup.
-- Comma separated values are all accepted, so a key can be rotated without downtime:
-  `API_KEY="new-key,old-key"` → drop the old one once clients have moved.
+- `GET /health` 保持公开，方便容器 healthcheck 与负载均衡探活，无需下发密钥。
+- `API_KEY` 未设置（或为空）= 开放的 API，与之前一致；服务启动时会打印警告。
+- 逗号分隔的多个值全部有效，便于无停机轮换：`API_KEY="new-key,old-key"`，客户端切换完成后再删掉旧 key。
+- 鉴权在读取请求体之前完成，未通过校验的请求不会被缓冲 body。
 
 ```
 docker run -d -p 407:407 -e API_KEY=$(openssl rand -hex 24) turnstile-solver
@@ -109,77 +110,75 @@ docker run -d -p 407:407 -e API_KEY=$(openssl rand -hex 24) turnstile-solver
 
 ### `POST /turnstile`
 
-Solve a sitekey and get a token back.
+传入 sitekey，返回 token。
 
 ```json
 {"url":"https://the-site.com/","sitekey":"0x..."}
 ```
 
-| Field | Required | Description |
-|-------|----------|-------------|
-| url | yes | Target URL (http or https) |
-| sitekey | yes | Turnstile sitekey. Accepts an array for multiple widgets. |
-| cdata | no | Turnstile cData |
-| action | no | Turnstile action |
-| proxy | no | `http://user:pass@host:port`, `socks5://...`, `socks4://...` |
+| 字段 | 必填 | 说明 |
+|------|------|------|
+| url | 是 | 目标 URL（http 或 https） |
+| sitekey | 是 | Turnstile sitekey，可传数组以处理多个 widget |
+| cdata | 否 | Turnstile cData |
+| action | 否 | Turnstile action |
+| proxy | 否 | `http://user:pass@host:port`、`socks5://...`、`socks4://...` |
 
 ### `POST /iuam`
 
-Load the real page, pass the challenge, return the `cf_clearance` cookie plus the cookie jar,
-the UA, and the egress IP so you can replay the session over plain HTTP.
+加载真实页面、通过挑战，返回 `cf_clearance` cookie 以及 cookie jar、UA 和出口 IP，
+方便你用普通 HTTP 请求重放同一个会话。
 
 ```json
 {"url":"https://the-site.com/"}
 ```
 
-| Field | Required | Description |
-|-------|----------|-------------|
-| url | yes | Target URL |
-| proxy | no | same format as above |
+| 字段 | 必填 | 说明 |
+|------|------|------|
+| url | 是 | 目标 URL |
+| proxy | 否 | 与上面格式相同 |
 
-`cf_clearance` and the token are tied to the IP and UA they were earned on. If you used a proxy
-to solve, use the same proxy when replaying. For iuam, send back the `user_agent` it returned.
+`cf_clearance` 与 token 都绑定在取得它们的 IP 和 UA 上：如果用代理求解，重放时要用同一个代理；
+IUAM 还要带回它返回的 `user_agent`。
 
-## How it works
+## 工作原理
 
-Two Chrome processes stay running. For each solve, a fresh isolated browser context (its own
-cookie jar, no cross-solve leakage) is created on one of them. The solver loads a stub page that
-renders the real Turnstile widget, clicks through it, and polls for the token. Once the token
-lands, the context is thrown away. IUAM mode is the same idea but loads the real target page
-instead of a stub and reads `cf_clearance` off the cookie jar when it's done.
+常驻两个 Chrome 进程。每次求解在其中之一上创建一个全新的隔离浏览器上下文（独立 cookie jar，
+不同求解之间不串味）。求解器加载一个只渲染真实 Turnstile widget 的桩页面，点过去，然后轮询等待
+token。token 落地后，上下文直接丢弃。IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
+cookie jar 里读 `cf_clearance`。
 
-## Settings
+## 环境变量
 
-All optional, defaults work out of the box.
+全部可选，默认值即可开箱使用。
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| PORT | 407 | HTTP port |
-| BROWSERS | 2 | Chrome processes |
-| TABS | 10 | Contexts per browser (BROWSERS x TABS = parallel solves) |
-| timeOut | 29000 | ms before a solve is given up on |
-| API_KEY | unset | require this key on the solve endpoints. Empty/unset = open API |
-| DEBUG | off | Set to anything for per-solve logs and timings |
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| PORT | 407 | HTTP 端口 |
+| BROWSERS | 2 | Chrome 进程数 |
+| TABS | 10 | 每个浏览器的上下文数（BROWSERS x TABS = 并行求解数） |
+| timeOut | 29000 | 单次求解的放弃时间（毫秒） |
+| API_KEY | 未设置 | 求解端点所需的密钥；为空/未设置则 API 开放 |
+| DEBUG | 关 | 设置为任意值即输出每次求解的日志与耗时 |
 
-## Scaling
+## 扩容
 
-One container does 20 solves in parallel. The challenge JS is CPU heavy, so to go faster you
-scale horizontally:
+一个容器可并行 20 次求解。挑战 JS 很吃 CPU，想更快就横向扩展：
 
 ```
-# four replicas, one port each (compose cannot publish the same port twice)
-docker run -d --name solver-1 --shm-size=1g -p 407:407 turnstile-solver
-docker run -d --name solver-2 --shm-size=1g -p 408:407 turnstile-solver
-docker run -d --name solver-3 --shm-size=1g -p 409:407 turnstile-solver
-docker run -d --name solver-4 --shm-size=1g -p 410:407 turnstile-solver
+# 四个副本，各自一个端口（compose 无法把同一宿主机端口发布两次）
+docker run -d --name solver-1 --shm-size=1g -p 407:407 -e API_KEY=<你的密钥> turnstile-solver
+docker run -d --name solver-2 --shm-size=1g -p 408:407 -e API_KEY=<你的密钥> turnstile-solver
+docker run -d --name solver-3 --shm-size=1g -p 409:407 -e API_KEY=<你的密钥> turnstile-solver
+docker run -d --name solver-4 --shm-size=1g -p 410:407 -e API_KEY=<你的密钥> turnstile-solver
 ```
 
-4 containers on ports 407-410, each its own 2x10. Round-robin requests across them and
-throughput climbs ~linearly with cores.
+4 个容器占用 407-410 端口，每个各自 2x10。请求在这几个端口间轮询，吞吐随核数近似线性增长。
 
-20 solves in parallel per instance (2 browsers x 10 tabs). ~2-3 s per solve on a real linux box,
-~5.7 s avg under full saturation (CPM 566 on a 24-core box, 200/200 success).
+单实例并行 20 次（2 浏览器 x 10 上下文）。真实 Linux 机器上约 2-3 秒/次；满载时平均约 5.7 秒
+（24 核机器实测 CPM 566，200/200 成功）。
 
-## License
+## 许可
 
-MIT. See LICENSE.
+MIT，见 LICENSE。本项目基于 [B00H0O/cloudflare-solver](https://github.com/B00H0O/cloudflare-solver)
+修改（多架构 ARM 构建 + 接口鉴权）。
