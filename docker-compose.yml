@@ -2,15 +2,18 @@ services:
   solver:
     build: .
     image: turnstile-solver
-    # host:container must have the same range length; scale with distinct services
-    # (or a reverse proxy) instead of publishing one port many times
+    # 宿主机端口:容器端口（范围长度必须一致；要扩容请用多个服务或反向代理，
+    # 同一个宿主机端口不能被发布两次）
     ports:
       - "407:407"
-    # reaps zombie chrome subprocesses and forwards signals for clean teardown
+    # 回收 chrome 僵尸子进程并转发信号，保证容器优雅退出
     init: true
-    # chrome dies on small /dev/shm (default 64 MB in docker, tiny on arm SBCs)
+    # /dev/shm 太小 chrome 会崩（docker 默认 64MB，ARM 小板子上更小）
     shm_size: "1gb"
     restart: unless-stopped
     environment:
-      # copied from the shell / .env; empty keeps the API open (startup warning)
-      API_KEY: "${API_KEY:-}"
+      # 占位 API Key：正式部署前请替换成自己的值，或改成 API_KEY: "" 恢复开放接口。
+      # 优先级：shell 环境变量 > 同级 .env 文件 > 下面这个占位值。
+      # 客户端请求需带 X-API-Key: <key> 或 Authorization: Bearer <key>，
+      # /health 不需要凭据。
+      API_KEY: "${API_KEY:-CHANGE_ME-turnstile-api-key}"

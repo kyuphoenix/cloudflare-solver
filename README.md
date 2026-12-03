@@ -44,6 +44,13 @@ docker build -t turnstile-solver .
 docker run -d -p 407:407 -e API_KEY=<你的密钥> turnstile-solver
 ```
 
+或者直接用仓库里的 `docker-compose.yml`（复用同名的本地镜像，需要时加 `--build` 重新构建）：
+
+```
+cp .env.example .env      # 填好自己的 API_KEY
+docker compose up -d
+```
+
 **Linux：** 同样是上面两条命令。想直接跑二进制的话，需要 Rust 1.80+ 和本机的 chrome：
 
 ```
@@ -107,6 +114,18 @@ key 错误或缺失 → `401`，带 `WWW-Authenticate: Bearer`，响应体
 ```
 docker run -d -p 407:407 -e API_KEY=$(openssl rand -hex 24) turnstile-solver
 ```
+
+用 `docker-compose.yml` 时，`environment.API_KEY` 的默认值是一个**占位密钥**（见文件里的
+`CHANGE_ME-...`）。它能让容器开箱即跑，但任何人都猜得到，所以正式部署前务必替换：
+
+```
+cp .env.example .env
+# 编辑 .env，填入 openssl rand -hex 24 生成的密钥
+docker compose up -d
+```
+
+取值优先级：shell 环境变量 > 同级 `.env` > compose 里的占位值。
+`.env` 已在 `.gitignore` 中，不会被提交。想恢复开放接口，把 compose 里改成 `API_KEY: ""`。
 
 ### `POST /turnstile`
 
