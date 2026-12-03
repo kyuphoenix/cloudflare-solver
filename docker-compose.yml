@@ -1,7 +1,13 @@
 services:
   solver:
-    build: .
-    image: turnstile-solver
+    # 直接使用 CI 构建好的多架构镜像（amd64 / arm64），不在本地编译。
+    # 想改成本地构建：把 image 换成 turnstile-solver，并取消下面 build 的注释。
+    image: ghcr.io/kyuphoenix/cloudflare-solver:latest
+    # build: .
+    #
+    # 镜像包默认是私有的，未改成 Public 前需要先登录一次：
+    #   echo $CR_PAT | docker login ghcr.io -u <你的GitHub用户名> --password-stdin
+    # 更新到最新一次手动构建：docker compose pull && docker compose up -d
     # 宿主机端口:容器端口（范围长度必须一致；要扩容请用多个服务或反向代理，
     # 同一个宿主机端口不能被发布两次）
     ports:
