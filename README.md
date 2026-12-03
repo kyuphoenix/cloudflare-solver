@@ -87,6 +87,28 @@ docker buildx build --platform linux/amd64,linux/arm64 -t turnstile-solver .
 | `Chrome DevTools did not become ready` / 浏览器反复退出 | 一般与架构无关：给 chrome 更大 shm（`shm_size: 1gb` 或 `docker run --shm-size=1gb`），小内存板子下调 `BROWSERS`/`TABS`（2 GB 的 Pi 4 建议 `BROWSERS=1 TABS=2`）。 |
 | 在 Pi / ARM 小板子上求解超时 | 挑战 JS 很吃 CPU：调大 `timeOut`（例如 `40000`），并接受每核并行数下降。 |
 
+### 预构建镜像（GHCR）
+
+仓库自带一个**手动触发**的工作流 `.github/workflows/docker.yml`：一次构建
+`linux/amd64` + `linux/arm64` 并推送到 GitHub Container Registry（不做 push / PR 自动构建）。
+
+```
+gh workflow run docker            # 或 Actions 页面 → docker → Run workflow
+```
+
+也可以在触发时选目标平台（`linux/amd64,linux/arm64` / 单 amd64 / 单 arm64）和额外标签。
+产物标签：`latest`、`sha-<短 commit>`，加上你手动填的额外标签。
+
+拉取即用（ARM 设备不用自己编译）：
+
+```
+docker pull ghcr.io/kyuphoenix/cloudflare-solver:latest
+docker run -d -p 407:407 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudflare-solver:latest
+```
+
+首次发布后如果 `pull` 提示 denied/unauthorized，去 GitHub → 你的 Packages → 该镜像 →
+Package settings，把可见性改成 Public（公开仓库不会自动把镜像包设为公开）。
+
 ## API
 
 两个端点，模式写在路径里（不需要 `mode` 字段）。另有 legacy 端点 `POST /cloudflare`，在 body 里
