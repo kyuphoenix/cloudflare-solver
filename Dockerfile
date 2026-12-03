@@ -45,6 +45,11 @@ WORKDIR /app
 
 # Chrome for Testing only publishes chrome-linux64 (x64) and chrome-linux-arm64.
 # Anything else (e.g. armv7) falls back to the distro chromium package.
+#
+# The ELF header is checked against the target arch at build time (no emulation
+# needed), so an x64 browser can never end up in an arm64 image again. Running
+# 'chrome --version' after that is only a soft sanity check: under qemu/cross
+# builds it can legitimately fail, so it warns instead of breaking the build.
 RUN set -eux; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in \
@@ -80,7 +85,21 @@ RUN set -eux; \
       ln -sfn "$real" /opt/chrome/chrome; \
     fi; \
     ln -sfn /opt/chrome/chrome /usr/local/bin/chrome; \
-    /usr/local/bin/chrome --version
+    magic="$(od -An -t x1 -N 4 /opt/chrome/chrome | tr -d ' \n')"; \
+    test "$magic" = "7f454c46"; \
+    machine="$(od -An -t u2 -j 18 -N 2 /opt/chrome/chrome | tr -d ' \n')"; \
+    case "$arch" in \
+      amd64) expect=62 ;; \
+      arm64) expect=183 ;; \
+      arm)   expect=40 ;; \
+      *)     expect="" ;; \
+    esac; \
+    if [ -n "$expect" ] && [ "$machine" != "$expect" ]; then \
+      echo "Chrome at /opt/chrome/chrome is ELF machine $machine, image targets '$arch' ($expect)" >&2; \
+      exit 1; \
+    fi; \
+    /usr/local/bin/chrome --version || \
+      echo "warning: '$arch' chrome did not report a version (ELF arch check passed)" >&2
 
 COPY --from=build /src/target/release/turnstile-solver /app/turnstile-solver
 COPY --from=build /src/src/devices.json /app/src/devices.json
