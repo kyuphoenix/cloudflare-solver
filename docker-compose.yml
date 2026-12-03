@@ -2,6 +2,15 @@ services:
   solver:
     build: .
     image: turnstile-solver
+    # host:container must have the same range length; scale with distinct services
+    # (or a reverse proxy) instead of publishing one port many times
     ports:
-      - "407-436:407"
+      - "407:407"
+    # reaps zombie chrome subprocesses and forwards signals for clean teardown
+    init: true
+    # chrome dies on small /dev/shm (default 64 MB in docker, tiny on arm SBCs)
+    shm_size: "1gb"
     restart: unless-stopped
+    environment:
+      # copied from the shell / .env; empty keeps the API open (startup warning)
+      API_KEY: "${API_KEY:-}"
