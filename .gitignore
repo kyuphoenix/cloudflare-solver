@@ -1,3 +1,4 @@
 /target
 api.txt
 *.log
+.env
