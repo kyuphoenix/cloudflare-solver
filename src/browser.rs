@@ -200,7 +200,10 @@ impl ChromeWorker {
             ]);
         }
 
-        // 沙箱相关的旗标只有 Linux 需要；Windows 上带 --no-sandbox 会弹安全提示
+        // 沙箱相关的旗标只有 Linux 需要；Windows 上带 --no-sandbox 会弹安全提示。
+        // 容器里通常以 root 运行，没有 --no-sandbox 时 Chrome 直接拒绝启动
+        // （"Running as root without --no-sandbox is not supported"），
+        // 所以这一组在 real 模式下也必须保留。
         if cfg!(target_os = "linux") {
             args.push("--no-sandbox".to_string());
             args.push("--no-zygote".to_string());
