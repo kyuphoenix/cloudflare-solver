@@ -627,6 +627,11 @@ pub fn run_solve_on_cdp(
     headless: bool,
     started_at: Instant,
 ) -> Result<SolveOutcome, String> {
+    // TURNSTILE_PAGE_MODE=real: 不打桩页面、不伪造指纹，直接加载真实页面并点击真实挂件
+    if request.mode == "turnstile" && real_page_mode() {
+        return solve_turnstile_real_page(cdp, request, timeout, started_at);
+    }
+
     let device_started = Instant::now();
     let applied = crate::fingerprint::applied_for_mode(request.mode == "turnstile", browser_product)?;
     let after_device = Instant::now();
@@ -921,6 +926,325 @@ fn turnstile_navigation_wait_timeout(total_timeout: Duration) -> Duration {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
     Duration::from_millis(millis).min(total_timeout)
+}
+
+fn real_page_mode() -> bool {
+    env::var("TURNSTILE_PAGE_MODE")
+        .map(|value| value.eq_ignore_ascii_case("real"))
+        .unwrap_or(false)
+}
+
+// 真实页面模式下只需要三个探针：挂件坐标、token、以及"页面自带 POST 表单"（cuttty 形态）
+// viewport 下的 x,y,宽 —— 高度可能为 0（挂件刚 create、默认 0x0 时点不中），所以只要求宽度
+const REAL_PAGE_JS_WIDGET: &str = r#"
+(() => {
+  const el = document.querySelector('.cf-turnstile, #turnstile-container');
+  if (!el) return '';
+  const r = el.getBoundingClientRect();
+  if (r.width < 50) return '';
+  return Math.round(r.x) + ',' + Math.round(r.y) + ',' + Math.round(r.width);
+})()
+"#;
+
+// 列出页面里所有 iframe 的位置与可见性——判断点击坐标是不是落在 CF 的 iframe 上
+// CF 会把复选框画在 **shadow root 里**的 iframe 中，querySelectorAll('iframe') 抓不到；
+// 这里递归下钻 shadow root + 同源 iframe 文档，把每个 frame 的位置和它所在的 shadow 深度都打出来
+const REAL_PAGE_JS_FRAMES: &str = r#"
+(() => {
+  const out = [];
+  function walk(root, depth) {
+    let nodes = [];
+    try { nodes = root.querySelectorAll('*'); } catch (err) { return; }
+    nodes.forEach((el) => {
+      if (el.tagName === 'IFRAME') {
+        const r = el.getBoundingClientRect();
+        out.push('d' + depth + '|' + (el.src || 'no-src').slice(0, 44) + '|' + Math.round(r.x) + ',' + Math.round(r.y) + ',' + Math.round(r.width) + 'x' + Math.round(r.height));
+        try { if (el.contentDocument) walk(el.contentDocument, depth + 1); } catch (err) {}
+      }
+      if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
+    });
+  }
+  walk(document, 0);
+  return out.length ? out.join(' ; ') : 'no-iframe/frames=' + window.frames.length;
+})()
+"#;
+
+const REAL_PAGE_JS_STATE: &str = r#"
+(() => {
+  const el = document.querySelector('.cf-turnstile, #turnstile-container');
+  if (!el) return 'none';
+  const r = el.getBoundingClientRect();
+  const frame = el.querySelector('iframe');
+  const fr = frame ? frame.getBoundingClientRect() : null;
+  const vv = window.visualViewport;
+  const offset = Math.round(window.screenX || 0) + ',' + Math.round(window.screenY || 0);
+  const vp = vv ? Math.round(vv.offsetLeft) + ',' + Math.round(vv.offsetTop) + ',' + Math.round(vv.width) + 'x' + Math.round(vv.height) : '-';
+  const win = Math.round(outerWidth) + 'x' + Math.round(outerHeight) + '@' + Math.round(screenLeft) + ',' + Math.round(screenTop);
+  const sc = Math.round(scrollX) + ',' + Math.round(scrollY);
+  return (el.getAttribute('data-captcha') || '-') + '|el=' + Math.round(r.x) + ',' + Math.round(r.y) + ',' + Math.round(r.width) + ',' + Math.round(r.height)
+    + '|iframe=' + (fr ? Math.round(fr.x) + ',' + Math.round(fr.y) + ',' + Math.round(fr.width) + ',' + Math.round(fr.height) : '-')
+    + '|screen=' + offset + '|vv=' + vp + '|win=' + win + '|scroll=' + sc;
+})()
+"#;
+
+const REAL_PAGE_JS_TOKEN: &str = r#"
+(() => {
+  const input = document.querySelector('input[name="cf-turnstile-response"], input[name="ts-response"]');
+  if (input && input.value && input.value.length > 20) return input.value;
+  try {
+    if (window.turnstile && typeof window.turnstile.getResponse === 'function') {
+      const value = window.turnstile.getResponse();
+      if (value && value.length > 20) return value;
+    }
+  } catch (err) {}
+  return '';
+})()
+"#;
+
+// cuttty 的「Continue with Ads」表单 action 指向本站路径，但没有 name=to 之类的标记，
+// 所以优先级：① action 与本页路径相同 ② 带 data-ladder-target / id 含 free ③ 第一个带 _token 的
+const REAL_PAGE_JS_SUBMIT: &str = r#"
+(() => {
+  const forms = Array.prototype.slice.call(document.querySelectorAll('form'));
+  const here = location.href.replace(/[?#].*$/, '').replace(/\/+$/, '');
+  const score = (form) => {
+    const action = (form.getAttribute('action') || '').replace(/[?#].*$/, '').replace(/\/+$/, '');
+    let s = 0;
+    if (action === here) s += 100;
+    if (action.endsWith(here)) s += 50;
+    if (form.hasAttribute('data-ladder-target')) s += 30;
+    if (/free/i.test(form.id || '')) s += 20;
+    if (form.querySelector('input[name="_token"]')) s += 10;
+    if (form.querySelector('input[name="to"]')) s -= 200;
+    return s;
+  };
+  const ranked = forms.map((form) => [score(form), form]).sort((a, b) => b[0] - a[0]);
+  if (!ranked.length || ranked[0][0] < 15) return 'none';
+  const form = ranked[0][1];
+  if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit();
+  return 'submitted|' + (form.getAttribute('action') || '') + '|score=' + ranked[0][0];
+})()
+"#;
+
+fn real_page_eval(cdp: &mut DevTools, expression: &str, timeout: Duration) -> Result<String, String> {
+    let value = evaluate_value_with_navigation_retry(cdp, expression, timeout)?;
+    Ok(match &value {
+        json::Value::String(text) => text.clone(),
+        json::Value::Null => String::new(),
+        json::Value::Number(number) => number.to_string(),
+        other => other.to_string(),
+    })
+}
+
+/// 解析 "x,y,width"（viewport 坐标）
+fn real_page_xyp(value: &str) -> Option<(f64, f64, f64)> {
+    let mut parts = value.split(',');
+    let x = parts.next()?.trim().parse::<f64>().ok()?;
+    let y = parts.next()?.trim().parse::<f64>().ok()?;
+    let width = parts
+        .next()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .unwrap_or(336.0);
+    Some((x, y, width))
+}
+
+/// TURNSTILE_PAGE_MODE=real：真页面 + 真鼠标点击 + 不伪造 UA。
+/// 远端 solver 的打桩方案会被 Turnstile 判 600010，这条路才是过 cuttty 的那条。
+fn solve_turnstile_real_page(
+    cdp: &mut DevTools,
+    request: &SolveJob,
+    timeout: Duration,
+    started_at: Instant,
+) -> Result<SolveOutcome, String> {
+    let deadline = started_at + timeout;
+    cdp.attempted_authentications.clear();
+
+    let setup_started = Instant::now();
+    cdp.call("Page.enable", "{}", timeout)?;
+    cdp.call("Network.enable", "{}", timeout)?;
+    let setup_ms = setup_started.elapsed().as_millis();
+
+    let navigation_started = Instant::now();
+    let navigate_params = format!("{{\"url\":{}}}", json::string(&request.url));
+    cdp.call("Page.navigate", &navigate_params, timeout)?;
+    let _ = cdp.wait_for_event("Page.domContentEventFired", Duration::from_secs(25));
+    std::thread::sleep(Duration::from_millis(2500));
+
+    // 新开的标签页可能被挤到窗口可视区外，Page.bringToFront 会把它变成活动页，
+    // 否则 Input.dispatchMouseEvent 的坐标对不上真实可点区域
+    if let Err(err) = cdp.call("Page.bringToFront", "{}", Duration::from_secs(5)) {
+        if std::env::var("DEBUG").is_ok() {
+            println!("[RealPage] bringToFront failed: {}", err);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let navigation_ms = navigation_started.elapsed().as_millis();
+
+    // 小窗口下 cuttty 会渲染成移动端布局，挂件被藏进 .cf-turnstile-mobile 的折叠块里；
+    // 桌面布局才把复选框摆出来。这里放大可视区域（CDP 的 emulation 只改视口，不改 UA）。
+    let viewport_params = env::var("TURNSTILE_REAL_VIEWPORT")
+        .ok()
+        .and_then(|value| {
+            let mut parts = value.split('x');
+            let width = parts.next()?.trim().parse::<u32>().ok()?;
+            let height = parts.next()?.trim().parse::<u32>().ok()?;
+            Some(format!("{{\"width\":{},\"height\":{},\"deviceScaleFactor\":1,\"mobile\":false}}", width, height))
+        })
+        .unwrap_or_else(|| "{\"width\":1366,\"height\":900,\"deviceScaleFactor\":1,\"mobile\":false}".to_string());
+    let _ = cdp.call("Emulation.setDeviceMetricsOverride", &viewport_params, Duration::from_secs(5));
+
+    // 真页面模式下窗口会被 Chrome 缩放挪动（1050x1001 @23,5 的变化会污染坐标），
+    // 顺手把窗口和视口尺寸对齐，让输入坐标系更稳定
+    let _ = cdp.call(
+        "Browser.setWindowBounds",
+        "{\"windowId\":1,\"bounds\":{\"width\":1380,\"height\":1000,\"windowState\":\"normal\"}}",
+        Duration::from_secs(3),
+    );
+
+    let mut widget = String::new();
+    let mut probe_until = Instant::now() + Duration::from_secs(8);
+    while widget.is_empty() && Instant::now() < probe_until && Instant::now() < deadline {
+        widget = real_page_eval(cdp, REAL_PAGE_JS_WIDGET, Duration::from_secs(5)).unwrap_or_default();
+        if widget.is_empty() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    // 落地页还没有挂件（cuttty 需要先 POST 一次 _token）→ 提交页面自带的表单
+    if widget.is_empty() {
+        let outcome = real_page_eval(cdp, REAL_PAGE_JS_SUBMIT, Duration::from_secs(5)).unwrap_or_default();
+        if std::env::var("DEBUG").is_ok() {
+            println!("[RealPage] submit -> {}", outcome);
+        }
+        if outcome.starts_with("submitted") {
+            let _ = cdp.wait_for_event("Page.domContentEventFired", Duration::from_secs(25));
+            std::thread::sleep(Duration::from_millis(900));
+            probe_until = Instant::now() + Duration::from_secs(15);
+            while widget.is_empty() && Instant::now() < probe_until && Instant::now() < deadline {
+                widget = real_page_eval(cdp, REAL_PAGE_JS_WIDGET, Duration::from_secs(5)).unwrap_or_default();
+                if widget.is_empty() {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+    }
+
+    if widget.is_empty() {
+        return Err(
+            "real-page mode: no Turnstile widget on page (link expired / sitekey mismatch)".to_string(),
+        );
+    }
+    if std::env::var("DEBUG").is_ok() {
+        let frames = real_page_eval(cdp, REAL_PAGE_JS_FRAMES, Duration::from_secs(5)).unwrap_or_default();
+        println!("[RealPage] frames(before clicks) {}", frames);
+    }
+
+    let mut clicks: u32 = 0;
+    while Instant::now() < deadline {
+        if crate::shutdown::is_requested() {
+            return Err("shutdown requested".to_string());
+        }
+
+        let token = real_page_eval(cdp, REAL_PAGE_JS_TOKEN, Duration::from_secs(5)).unwrap_or_default();
+        if token.len() > 20 {
+            let elapsed = started_at.elapsed();
+            let elapsed_ms = elapsed.as_millis();
+            let timings = StageTimings {
+                browser_ms: 0,
+                device_ms: 0,
+                cdp_ms: 0,
+                setup_ms,
+                navigation_ms,
+            };
+            return Ok(SolveOutcome {
+                success: true,
+                token: Some(token),
+                tokens: None,
+                cf_clearance: None,
+                cookies: None,
+                user_agent: None,
+                ip: None,
+                elapsed: format!("{:.2}s", elapsed.as_secs_f64()),
+                elapsed_ms,
+                timings: Some(timings.to_json(0, elapsed_ms)),
+            });
+        }
+
+        let current = real_page_eval(cdp, REAL_PAGE_JS_WIDGET, Duration::from_secs(5)).unwrap_or_default();
+        if !current.is_empty() {
+            widget = current;
+        }
+        if clicks < 3 && std::env::var("DEBUG").is_ok() {
+            let state = real_page_eval(cdp, REAL_PAGE_JS_STATE, Duration::from_secs(5)).unwrap_or_default();
+            println!("[RealPage] state={} widget=\"{}\"", state, widget);
+        }
+        if let Some((x, y, width)) = real_page_xyp(&widget) {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.subsec_nanos())
+                .unwrap_or(0);
+            let jitter_x = ((nanos % 7) as f64) - 3.0;
+            let jitter_y = (((nanos / 7) % 5) as f64) - 2.0;
+            let offset = env::var("TURNSTILE_REAL_CLICK_OFFSET")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(33.0);
+            let target_x = x + offset + jitter_x;
+            let target_y = y + offset + jitter_y;
+            if std::env::var("DEBUG").is_ok() {
+                println!(
+                    "[RealPage] click #{} widget=({:.0},{:.0} w{:.0}) input=({:.1},{:.1}) clicksDone={}",
+                    clicks + 1,
+                    x,
+                    y,
+                    width,
+                    target_x,
+                    target_y,
+                    clicks
+                );
+            }
+            // 人类化轨迹：先从挂件下方移过来，再落到复选框，按下/抬起之间停 60~140ms
+            let approach = format!(
+                "{{\"type\":\"mouseMoved\",\"modifiers\":0,\"buttons\":0,\"button\":\"none\",\"x\":{},\"y\":{}}}",
+                x + width / 2.0,
+                y + 70.0
+            );
+            let _ = cdp.call("Input.dispatchMouseEvent", &approach, Duration::from_secs(5));
+            let backfill = format!(
+                "[RealPage] frames(before click {})",
+                clicks + 1
+            );
+            if clicks < 1 && std::env::var("DEBUG").is_ok() {
+                let frames = real_page_eval(cdp, REAL_PAGE_JS_FRAMES, Duration::from_secs(5)).unwrap_or_default();
+                println!("{} {}", backfill, frames);
+            }
+            let pressed = cdp.click(target_x, target_y, Duration::from_secs(5));
+            if std::env::var("DEBUG").is_ok() {
+                if let Err(err) = &pressed {
+                    println!("[RealPage] click error: {}", err);
+                }
+            }
+            clicks += 1;
+
+            // 点完立刻回读坐标与状态：若页面把挂件移走了（或点击把页面顶偏），下一轮会用新坐标
+            std::thread::sleep(Duration::from_millis(250));
+            let probe = real_page_eval(cdp, REAL_PAGE_JS_STATE, Duration::from_secs(5)).unwrap_or_default();
+            if std::env::var("DEBUG").is_ok() {
+                println!("[RealPage] afterClick state={}", probe);
+                if clicks <= 3 {
+                    let frames = real_page_eval(cdp, REAL_PAGE_JS_FRAMES, Duration::from_secs(5)).unwrap_or_default();
+                    println!("[RealPage] afterClick frames={}", frames);
+                }
+            }
+        }
+        // 第一下之后给 CF 一点时间判定，之后每轮只等 700ms 再看 token
+        std::thread::sleep(Duration::from_millis(if clicks <= 1 { 700 } else { 700 }));
+    }
+
+    Err(format!(
+        "real-page mode: token not issued before timeout ({} clicks)",
+        clicks
+    ))
 }
 
 fn should_enable_dom(request: &SolveJob, timeout: Duration) -> bool {

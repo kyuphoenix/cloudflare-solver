@@ -174,23 +174,35 @@ impl ChromeWorker {
         args.push("--disable-extensions".to_string());
         args.push("about:blank".to_string());
 
+        // 真页面模式按"用户日常用 Chrome"来配：不关沙箱、不关 GPU、不动站点隔离。
+        // 这些旗标本来就是为了在 Linux 容器里跑而在 Windows 上无谓地降低了指纹真实度
+        // （Windows 上 Chrome 会直接提示"不受支持的命令行标记"）。
+        let clean_profile = std::env::var("TURNSTILE_PAGE_MODE")
+            .map(|value| value.eq_ignore_ascii_case("real"))
+            .unwrap_or(false);
+
         args.extend([
             "--disable-blink-features=AutomationControlled".to_string(),
-            "--disable-site-isolation-trials".to_string(),
-            "--disable-gpu".to_string(),
-            "--no-sandbox".to_string(),
-            "--disable-setuid-sandbox".to_string(),
             "--ignore-certificate-errors".to_string(),
             "--ignore-certificate-errors-spki-list".to_string(),
-            "--disable-accelerated-2d-canvas".to_string(),
             "--hide-scrollbars".to_string(),
             "--disable-notifications".to_string(),
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
             "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
-            "--enforce-webrtc-ip-permission-check".to_string(),
         ]);
 
+        if !clean_profile {
+            args.extend([
+                "--disable-site-isolation-trials".to_string(),
+                "--disable-gpu".to_string(),
+                "--disable-accelerated-2d-canvas".to_string(),
+                "--enforce-webrtc-ip-permission-check".to_string(),
+            ]);
+        }
+
+        // 沙箱相关的旗标只有 Linux 需要；Windows 上带 --no-sandbox 会弹安全提示
         if cfg!(target_os = "linux") {
+            args.push("--no-sandbox".to_string());
             args.push("--no-zygote".to_string());
         }
 
