@@ -8,8 +8,9 @@ services:
     # 镜像包默认是私有的，未改成 Public 前需要先登录一次：
     #   echo $CR_PAT | docker login ghcr.io -u <你的GitHub用户名> --password-stdin
     # 更新到最新一次手动构建：docker compose pull && docker compose up -d
-    # 宿主机端口:容器端口（范围长度必须一致；要扩容请用多个服务或反向代理，
-    # 同一个宿主机端口不能被发布两次）
+    #
+    # 宿主机端口:容器端口。容器内端口由下面的 PORT 决定（默认 407），
+    # 要换对外端口改左边即可，例如 "8080:407"。
     ports:
       - "407:407"
     # 回收 chrome 僵尸子进程并转发信号，保证容器优雅退出
@@ -18,8 +19,73 @@ services:
     shm_size: "1gb"
     restart: unless-stopped
     environment:
+      # ===== 鉴权（唯一默认开启的项）=====================================
       # 占位 API Key：正式部署前请替换成自己的值，或改成 API_KEY: "" 恢复开放接口。
       # 优先级：shell 环境变量 > 同级 .env 文件 > 下面这个占位值。
+      # 支持逗号分隔多 key 轮换："new-key,old-key"。
       # 客户端请求需带 X-API-Key: <key> 或 Authorization: Bearer <key>，
       # /health 不需要凭据。
       API_KEY: "${API_KEY:-CHANGE_ME-turnstile-api-key}"
+
+      # ===== 端口与并发 =================================================
+      # 下面所有项都可以不写，注释里的值就是程序内置默认值（写在代码里，不在镜像里）。
+      # 取消注释即生效；改完需要重建容器：docker compose up -d --force-recreate
+      #
+      # 容器内 HTTP 监听端口（改这里要同步改上面 ports 的右侧）
+      # PORT: "407"
+      # Chrome 进程数，clamp 1..16
+      # BROWSERS: "2"
+      # 每个浏览器的上下文（tab）数，clamp 1..50
+      # 并行求解上限 = BROWSERS x TABS（默认 2x10 = 20，可用 /health 的 capacity 查看）
+      # TABS: "10"
+
+      # ===== 超时与排队 =================================================
+      # 单次求解「每个阶段」的预算（毫秒），不是整条链路的硬上限；等 token / 等
+      # cf_clearance cookie 这两段是绝对 deadline，最多等这么久。默认 29000。
+      # ARM 小板子挑战 JS 慢可调大到 40000~60000。
+      # 注意：反过来会撞 Cloudflare 代理的 100 秒源站响应上限（超了浏览器看到 524）。
+      # timeOut: "29000"
+      # 没有空闲 tab 时排队等多久（毫秒），等不到返回 429 Too Many Requests。默认 20000
+      # QUEUE_TIMEOUT_MS: "20000"
+      # IUAM 模式下顺带探测出口 IP 的预算（毫秒），0 表示跳过。默认 2500
+      # IP_FETCH_TIMEOUT_MS: "2500"
+
+      # ===== 浏览器 =====================================================
+      # 无头模式：默认 headless=true。容器里没有 X server，别设成 0，否则 Chrome 起不来。
+      # 变量名两种大小写都认：HEADLESS 或 headless（任何一个生效即可）
+      # HEADLESS: "1"
+      # 启动时先拉起每台 Chrome（日志里出现 [Warning] Browser prewarm failed 就是这里失败）。
+      # 设 0 可以跳过预热，让第一次请求承担启动开销。默认 1
+      # PREWARM_BROWSER: "1"
+      # 浏览器可执行文件路径，镜像里已内置 /opt/chrome/chrome；只有自己挂载别的
+      # Chrome/Chromium 时才需要覆盖（CHROME_PATH 是同义备用名）
+      # CHROME_BIN: "/opt/chrome/chrome"
+      # 浏览器时区（指纹的一部分）。默认 Asia/Kolkata
+      # DEVICE_TIMEZONE: "Asia/Kolkata"
+
+      # ===== Turnstile 微调（一般不用动）=================================
+      # 导航后额外等待 domContentEventFired 的时间（毫秒），0 = 不等。默认 0
+      # TURNSTILE_NAV_WAIT_MS: "0"
+      # 等待前先探测并点击一下 widget 的预算（毫秒），0 = 关闭点击路径（默认）。
+      # 只有遇到必须点「Verify you are human」的可见挑战才需要设成 3000 左右。
+      # TURNSTILE_CLICK_TIMEOUT_MS: "0"
+      # 单次点击动作（移动/按下/抬起）的预算（毫秒），受上一项上限约束。默认 250
+      # TURNSTILE_CLICK_ACTION_TIMEOUT_MS: "250"
+      # 两次点击之间的间隔（毫秒），clamp 10..1000。默认 30
+      # TURNSTILE_CLICK_INTERVAL_MS: "30"
+      # 最多点几次，clamp 1..1000。默认 240
+      # TURNSTILE_CLICK_MAX_ATTEMPTS: "240"
+      # 是否启用自动点击兜底（0 关闭）。默认 1
+      # TURNSTILE_AUTO_CLICK: "1"
+      # IUAM 模式是否自动点击，不填则跟随 TURNSTILE_AUTO_CLICK。默认跟随
+      # IUAM_AUTO_CLICK: "1"
+      # 一次请求给多个 sitekey 时的并行渲染数，clamp 1..8。默认 1
+      # TURNSTILE_PARALLELISM: "1"
+      # 多个 widget 渲染之间的错峰间隔（毫秒），上限 500。默认 0
+      # TURNSTILE_STAGGER_MS: "0"
+
+      # ===== 调试 =======================================================
+      # 任意值即开启：每次求解打日志与分阶段耗时。默认关闭
+      # DEBUG: "1"
+      # 仅用于 /health 响应里的 "dyno" 字段（Heroku 风格），默认 local
+      # DYNO: "local"

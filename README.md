@@ -198,16 +198,60 @@ cookie jar 里读 `cf_clearance`。
 
 ## 环境变量
 
-全部可选，默认值即可开箱使用。
+全部可选，默认值即可开箱使用。`docker-compose.yml` 与 `.env.example` 里已列出全部变量（注释形式，
+取消注释即生效）。默认值编译进程序，不在镜像里，所以改 `docker-compose.yml` 不需要重新构建镜像。
+
+**鉴权**
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| PORT | 407 | HTTP 端口 |
-| BROWSERS | 2 | Chrome 进程数 |
-| TABS | 10 | 每个浏览器的上下文数（BROWSERS x TABS = 并行求解数） |
-| timeOut | 29000 | 单次求解的放弃时间（毫秒） |
-| API_KEY | 未设置 | 求解端点所需的密钥；为空/未设置则 API 开放 |
+| API_KEY | 未设置 | 求解端点所需的密钥；为空/未设置则 API 开放。支持逗号分隔多 key 轮换 |
+
+**端口与并发**
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| PORT | 407 | 容器内 HTTP 端口 |
+| BROWSERS | 2 | Chrome 进程数，clamp 1..16 |
+| TABS | 10 | 每个浏览器的上下文数，clamp 1..50（BROWSERS x TABS = 并行求解数） |
+
+**超时与排队（毫秒）**
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| timeOut | 29000 | 单个阶段的预算，不是整条链路硬上限；等 token / 等 `cf_clearance` 这两段是绝对 deadline |
+| QUEUE_TIMEOUT_MS | 20000 | 没有空闲 tab 时排队多久，超时返回 429 |
+| IP_FETCH_TIMEOUT_MS | 2500 | IUAM 顺带探测出口 IP 的预算，0 = 跳过 |
+
+**浏览器**
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| HEADLESS / headless | 开 | 无头模式；容器里没有 X server，别设成 0 |
+| PREWARM_BROWSER | 1 | 启动时预热每台 Chrome；0 = 跳过，首次请求承担启动开销 |
+| CHROME_BIN / CHROME_PATH | 自动探测 | 浏览器路径，镜像内已内置 `/opt/chrome/chrome` |
+| DEVICE_TIMEZONE | Asia/Kolkata | 浏览器时区（指纹的一部分） |
+
+**Turnstile 微调**
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| TURNSTILE_NAV_WAIT_MS | 0 | 导航后额外等 `domContentEventFired` 的时间，0 = 不等 |
+| TURNSTILE_CLICK_TIMEOUT_MS | 0 | 等待前先探测并点击 widget 的预算，0 = 关闭点击路径 |
+| TURNSTILE_CLICK_ACTION_TIMEOUT_MS | 250 | 单次点击动作预算 |
+| TURNSTILE_CLICK_INTERVAL_MS | 30 | 两次点击间隔，clamp 10..1000 |
+| TURNSTILE_CLICK_MAX_ATTEMPTS | 240 | 最多点击次数，clamp 1..1000 |
+| TURNSTILE_AUTO_CLICK | 1 | 自动点击兜底开关 |
+| IUAM_AUTO_CLICK | 跟随上一项 | IUAM 模式的自动点击开关 |
+| TURNSTILE_PARALLELISM | 1 | 一次请求多个 sitekey 时的并行渲染数，clamp 1..8 |
+| TURNSTILE_STAGGER_MS | 0 | 多 widget 渲染错峰间隔，上限 500 |
+
+**调试**
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
 | DEBUG | 关 | 设置为任意值即输出每次求解的日志与耗时 |
+| DYNO | local | 只影响 `/health` 响应里的 `dyno` 字段 |
 
 ## 扩容
 
