@@ -496,3 +496,27 @@ docker run -d -p 407:407 -e API_KEY=t -e HEADLESS=0 -e TURNSTILE_PAGE_MODE=real 
 
 所以「堆反检测旗标」本身就是特征。这与最初读到的 `Cloudflare-challenge` 仓库注释一致：
 *piling on `--disable-*` / stealth flags only adds a detectable fingerprint.*
+
+---
+
+## 12. 默认值速查（新部署直接生效）
+
+```bash
+# 桩模式（默认）：什么都不用设
+# 实测 靶站A 5/5、glados 5/6、cuttly 6/6，全部 3-5 秒
+
+# 真页面模式（交互型挂件 / 需要点击的页面）
+TURNSTILE_PAGE_MODE=real
+
+# 容器里要有头（镜像 entrypoint 自动起 Xvfb）
+HEADLESS=0
+```
+
+如果哪天某站点突然 0 通过，按这个顺序回退排查（见第 8 节）：
+
+1. `bodyLen` 是 259~268 还是 1020+（环境/信誉 vs 代码/等待）
+2. `DEBUG=1 TURNSTILE_DUMP_PAGE=1` 看桩页面长什么样
+3. 换 `TURNSTILE_PAGE_MODE=real` 试
+4. 换出口 IP
+5. `TURNSTILE_FULL_FLAGS=1` / `TURNSTILE_EXTRA_FLAGS=1` / `TURNSTILE_DEVICE_PROFILE=mobile`
+   逐个加回去，确认是不是某个「优化」反而害事
