@@ -206,10 +206,27 @@ IUAM 还要带回它返回的 `user_agent`。
 
 ## 工作原理
 
-常驻两个 Chrome 进程。每次求解在其中之一上创建一个全新的隔离浏览器上下文（独立 cookie jar，
-不同求解之间不串味）。求解器加载一个只渲染真实 Turnstile widget 的桩页面，点过去，然后轮询等待
-token。token 落地后，上下文直接丢弃。IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
-cookie jar 里读 `cf_clearance`。
+常驻两个 Chrome 进程（默认**有头** — 见下）。每次求解在其中之一上创建一个全新的隔离浏览器上下文
+（独立 cookie jar，不同求解之间不串味），求解完直接丢弃。
+
+有两条求解路径：
+
+| | 桩模式（默认） | 真页面模式（`TURNSTILE_PAGE_MODE=real`） |
+| --- | --- | --- |
+| 做法 | 用 `Fetch` 拦截把目标 URL 的主文档替换成一个只渲染 Turnstile 挂件的本地页面 | 真的加载目标页面，找挂件、必要时点它 |
+| 优点 | 快（实测 3-5 秒）、不碰目标站的广告 / 表单 / 跳转 | 能处理交互型挂件、需要先点几下的页面 |
+| 缺点 | 交互型（managed）挂件点不到复选框 | 慢一些、依赖页面结构 |
+| 实测 | 靶站 A 5/5、glados 5/6、cuttly 6/6 | 靶站 A 2/2（5s）、B 2/2（4s） |
+
+IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从 cookie jar 里读 `cf_clearance`。
+
+> **为什么要默认有头**：实测同一批 sitekey、同一条出口 IP，headless 下 Turnstile 会直接走到
+> `render,error` / `render,before-interactive`，**不签 token**（headless 0/15、headed 15/15）。
+> 容器里没有显示器，镜像的 entrypoint 会自动起一个 Xvfb 虚拟屏幕（`DISPLAY=:99`）。
+>
+> **为什么不堆反检测旗标**：`--disable-blink-features=AutomationControlled`、
+> `--hide-scrollbars` 这类「业界标配」在本项目里是净负面 —— 桩模式加了拿不到 token，
+> 真页面模式去掉后靶站 B 从 16.7s 降到 4.0s。堆旗标本身就是特征。
 
 ## 环境变量
 
@@ -238,7 +255,7 @@ cookie jar 里读 `cf_clearance`。
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| timeOut | 29000 | 单个阶段的预算，不是整条链路硬上限；等 token / 等 `cf_clearance` 这两段是绝对 deadline |
+| timeOut | 桩模式 29000 / 真页面 90000 | 单个阶段的预算，不是整条链路硬上限；等 token / 等 `cf_clearance` 这两段是绝对 deadline。真页面模式实测一次干净通过要 15-25s，所以默认放宽到 90s |
 | QUEUE_TIMEOUT_MS | 20000 | 没有空闲 tab 时排队多久，超时返回 429 |
 | IP_FETCH_TIMEOUT_MS | 2500 | IUAM 顺带探测出口 IP 的预算，0 = 跳过 |
 
@@ -250,6 +267,12 @@ cookie jar 里读 `cf_clearance`。
 | PREWARM_BROWSER | 1 | 启动时预热每台 Chrome；0 = 跳过，首次请求承担启动开销 |
 | CHROME_BIN / CHROME_PATH | 自动探测 | 浏览器路径，镜像内已内置 `/opt/chrome/chrome` |
 | DEVICE_TIMEZONE | Asia/Kolkata | 浏览器时区（指纹的一部分） |
+| TURNSTILE_MINIMAL_FLAGS | 1 | 极简启动旗标：只用必需项，不堆 `--disable-*`。实测完整旗标集会累积成可检测特征 |
+| TURNSTILE_FULL_FLAGS | 0 | 设为 1 恢复到原来那套 ~45 个旗标（一般不需要） |
+| TURNSTILE_EXTRA_FLAGS | 0 | 设为 1 追加 `--disable-blink-features=AutomationControlled`、`--ignore-certificate-errors*`、`--hide-scrollbars`、webrtc 等。**实测这些是净负面**：桩模式加了拿不到 token，真页面模式关掉后靶站 B 从 16.7s 降到 4.0s。只有要走自签证书的 MITM 代理才需要 |
+| TURNSTILE_DEVICE_PROFILE | desktop | `desktop`（Windows UA / `sec-ch-ua ?0` / 1920x1080 / 无触控）或 `mobile`（Android 竖屏）。移动指纹 + 假页面 + 真 sitekey 拿不到 token |
+| TURNSTILE_NO_EMU | 桩模式 all，真页面不生效 | 分组关闭 CDP 覆盖，逗号分隔：`fp,ua,headers,metrics,locale,tz,media,touch` 或 `all`。桩模式默认全关 |
+| TURNSTILE_FETCH_ALL | 桩模式 1 | 桩模式拦截所有请求（非 CF 请求直接失败），避免有请求挂住把渲染进程拖死 |
 
 **Turnstile 微调**
 
@@ -258,10 +281,19 @@ cookie jar 里读 `cf_clearance`。
 | TURNSTILE_NAV_WAIT_MS | 0 | 导航后额外等 `domContentEventFired` 的时间，0 = 不等 |
 | TURNSTILE_CLICK_TIMEOUT_MS | 0 | 等待前先探测并点击 widget 的预算，0 = 关闭点击路径 |
 | TURNSTILE_CLICK_ACTION_TIMEOUT_MS | 250 | 单次点击动作预算 |
-| TURNSTILE_CLICK_INTERVAL_MS | 30 | 两次点击间隔，clamp 10..1000 |
-| TURNSTILE_CLICK_MAX_ATTEMPTS | 240 | 最多点击次数，clamp 1..1000 |
-| TURNSTILE_AUTO_CLICK | 1 | 自动点击兜底开关 |
-| IUAM_AUTO_CLICK | 跟随上一项 | IUAM 模式的自动点击开关 |
+| TURNSTILE_CLICK_INTERVAL_MS | 800 | 两次点击间隔，clamp 100..10000（原来是 30ms，会点死 CDP） |
+| TURNSTILE_CLICK_MAX_ATTEMPTS | 20 | 最多点击次数，clamp 1..1000（原来是 240） |
+| TURNSTILE_AUTO_CLICK | 0 | 桩模式自动点击。默认关：0 点击在靶站/glados/cuttly 上都是 3-5 秒拿到 token |
+| IUAM_AUTO_CLICK | 1 | IUAM 模式的自动点击开关（不受上一项影响） |
+| TURNSTILE_TOKEN_POLL_MS | 400 | 桩模式 token 轮询间隔，clamp 100..10000 |
+| TURNSTILE_PAGE_MODE | （空） | 设为 `real` 启用真页面模式：加载真实页面并点真实挂件，而不是打桩 |
+| TURNSTILE_REAL_PASSIVE_MS | 15000 | 真页面模式：先静等只看 token，超过这个窗口才动鼠标。避免把「自动签发」的挂件点坏 |
+| TURNSTILE_REAL_MAX_CLICKS | 8 | 真页面模式的点击预算。**设成 0 会导致一次点击都不发生、必然超时** |
+| TURNSTILE_REAL_WINDOW | 1380x1000 | 真页面模式窗口尺寸（内部会转成 Chrome 的逗号格式） |
+| TURNSTILE_REAL_VIEWPORT | 1366x900 | 真页面模式视口（CDP emulation，只改视口不改 UA） |
+| TURNSTILE_REAL_CLICK_OFFSET | 33 | 点击挂件时的坐标偏移（px） |
+| TURNSTILE_REAL_SETBOUNDS | 1 | 是否调用 `Browser.setWindowBounds`。WSLg / Xvfb 上设 0 可避免窗口抖动 |
+| TURNSTILE_DUMP_PAGE | 0 | 设为 1 把生成的桩页面写到 `/tmp/stub-page.html`，用于对照排查 |
 | TURNSTILE_PARALLELISM | 1 | 一次请求多个 sitekey 时的并行渲染数，clamp 1..8 |
 | TURNSTILE_STAGGER_MS | 0 | 多 widget 渲染错峰间隔，上限 500 |
 
@@ -271,6 +303,7 @@ cookie jar 里读 `cf_clearance`。
 |------|--------|------|
 | DEBUG | 关 | 设置为任意值即输出每次求解的日志与耗时 |
 | DYNO | local | 只影响 `/health` 响应里的 `dyno` 字段 |
+| XVFB_SCREEN | 1920x1080x24 | 仅容器：entrypoint 起的虚拟屏幕尺寸，**必须不小于 `TURNSTILE_REAL_WINDOW`** |
 
 ## 扩容
 
