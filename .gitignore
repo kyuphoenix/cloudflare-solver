@@ -5,3 +5,4 @@ api.txt
 
 # Turnstile widget 密钥，勿提交
 .tsw/
+tools/test-sites/*/.wrangler/
