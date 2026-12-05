@@ -1,0 +1,37 @@
+# 测试站 A —— 模拟 cuttty 的「无绑定」形态
+#
+# 特征：managed 挂件、不带 action、不带 cData、服务端也不校验这两项。
+# 用途：验证「打桩对真 key 到底能不能出 token」这一件事，把 action/cdata 变量排除掉。
+#
+# 部署：
+#   cd tools/test-sites/site-a
+#   npx wrangler deploy
+#   npx wrangler secret put TURNSTILE_SECRET      # 粘贴该 sitekey 对应的 secret key
+#
+# 部署后把下面 workers_dev 的子域记下来，形如：
+#   https://ts-test-a.<你的子域>.workers.dev
+
+name = "ts-test-a"
+main = "../worker.js"
+compatibility_date = "2024-09-23"
+
+# 需要时再开，让 /verify 的日志能用 `npx wrangler tail` 看到
+# [observability]
+# enabled = true
+
+[vars]
+SITE_NAME = "Turnstile Test A (unbound)"
+SITE_TAG = "site-a"
+
+# ↓↓↓ 必填：在 Cloudflare 面板里给这个域名建一个 Turnstile sitekey，
+#     模式选 Managed 或 Non-interactive（不要选 Invisible，便于观察）
+TURNSTILE_SITEKEY = "0x4AAAAAAGg8trPhRqBSgTLj"
+
+# 故意留空：A 站不带 action / cData，服务端也不校验
+WIDGET_APPEARANCE = "always"
+WIDGET_THEME = "light"
+WIDGET_LANGUAGE = "en"
+WIDGET_ACTION = ""
+WIDGET_CDATA = ""
+ENFORCE_ACTION = "0"
+ENFORCE_CDATA = "0"
