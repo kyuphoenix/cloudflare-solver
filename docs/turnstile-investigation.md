@@ -320,3 +320,56 @@ docker run -d -p 407:407 -e API_KEY=t -e HEADLESS=0 -e TURNSTILE_PAGE_MODE=real 
 5. 减 CDP 覆盖（`TURNSTILE_NO_EMU=all` 再逐组加回）
 6. 换桌面 profile（`TURNSTILE_DEVICE_PROFILE=desktop`）
 7. 换受控靶站对比，确认是「机制」还是「站点」
+
+---
+
+## 9. 代理实验（换出口 IP 后的结论）
+
+用一条 HTTPS 代理（`bringyour.com`，`:7131`）复测。代理本身健康：直连出口
+`89.185.24.30` → 经代理 `31.94.18.81`。
+
+### 9.1 关键对照：同一代理出口
+
+| 打的是谁 | 结果 |
+| --- | --- |
+| **独立探针** @ cuttly 真 sitekey | **2/3 PASS**（7.5s / 10.0s，`bodyLen=1020`） |
+| **solver 桩路径** @ cuttly 真 sitekey | **0/3**（30s `websocket read timed out`） |
+| solver 桩路径 @ 自建靶站 A（健全性） | **2/2 PASS**（9.1-12.8s） |
+
+### 9.2 由此确定的两件事
+
+1. **不是我们出口 IP 的信誉**。换成全新出口，探针在 cuttly 上立刻能过（2/3）。
+   之前"IP 被打脏"的判断需要修正为：**衰减是 (zone × IP × 指纹) 组合级的**，
+   换一个维度就从零开始评分。
+2. **cuttly 打桩在原理上是可行的** —— 探针在同一出口拿到 752 字符真 token，
+   `bodyLen=1020`（挂件确实渲染了）。
+
+### 9.3 仍然没解决的：solver 桩路径 @ cuttly
+
+在代理出口下已排除：
+
+| 排除项 | 做法 | 结果 |
+| --- | --- | --- |
+| CDP 身份覆盖 | `TURNSTILE_NO_EMU=all` | 仍 0/3 |
+| 等待方式（阻塞 `awaitPromise`） | 改成外部轮询（`TURNSTILE_TOKEN_POLL_MS`，默认 400ms） | 仍 0/3 |
+| 轮询频率压垮渲染进程 | `TURNSTILE_TOKEN_POLL_MS=2500`（与探针一致） | 仍 0/3 |
+
+错误始终是 `websocket read timed out`，即 **CDP evaluate 在这条路径上挂死**
+（而同一台机器、同一代理、同一 sitekey，探针的 evaluate 正常返回）。
+
+剩余未分离的差异（按嫌疑排序）：
+
+1. `Target.createBrowserContext` + 在该 context 内 `createTarget`
+   （探针是在默认 context 上 `createTarget`）
+2. **受限 Fetch patterns**（`host` / `*challenges.cloudflare.com*` / `*turnstile*`）
+   vs 探针的 `*`
+3. real 模式之外仍固定追加的几个旗标：
+   `--disable-blink-features=AutomationControlled`、`--ignore-certificate-errors*`、
+   `--disable-notifications`、`--force-webrtc-ip-handling-policy=…`（探针一个都没有）
+4. 求解器对每个请求新建 context 并丢弃（探针复用同一个 browser 进程）
+
+### 9.4 因此的工具结论
+
+- 要**判断真站能不能打** → 用独立探针（`tools/stub-probe.js`），它是可信的基准。
+- 要**在真站上批量跑** → 目前只有真页面模式可靠（靶站 A 3/3、B 2/2）。
+- 桩路径在**自建靶站**上完全可用（3/3，3s），适合做回归。
