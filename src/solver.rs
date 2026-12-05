@@ -914,7 +914,37 @@ fn solve_turnstile(
     let value = if turnstile_auto_click_enabled() {
         wait_turnstile_with_clicker(cdp, sitekeys.len(), &wait_expression, timeout)?
     } else {
-        evaluate_value_with_navigation_retry(cdp, &wait_expression, timeout)?
+        // 不点击时**不要**用一次阻塞的 `awaitPromise` evaluate（那会把一条 CDP 请求
+        // 悬挂整个 timeout，并且在页面导航换掉执行上下文时容易一起丢）。
+        // 改成外部轮询：每 400ms 读一次 token，拿到就返回。
+        // 实测（同一个 HTTPS 代理出口、同一个真 sitekey）：
+        //   外部轮询的独立探针 2/3 拿到 token；阻塞 awaitPromise 的 solver 0/3。
+        // 轮询频率可调：cuttly 这种 managed 挑战在渲染进程里跑重活，
+        // 高频 CDP evaluate 会把它压死（症状：websocket read timed out）。
+        // 独立探针是 2.5s 一次；这里默认 400ms，可调。
+        let token_poll_ms = env::var("TURNSTILE_TOKEN_POLL_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(400)
+            .clamp(100, 10_000);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if crate::shutdown::is_requested() {
+                return Err("shutdown requested".to_string());
+            }
+            if let Some(value) = read_ready_turnstile_tokens(cdp, sitekeys.len(), timeout) {
+                break value;
+            }
+            if Instant::now() >= deadline {
+                // 最后一次尝试：把 wait_expression 的结果当作错误信息返回
+                break evaluate_value_with_navigation_retry(
+                    cdp,
+                    &wait_expression,
+                    Duration::from_millis(1),
+                )?;
+            }
+            std::thread::sleep(Duration::from_millis(token_poll_ms));
+        }
     };
     let tokens: Vec<String> = match value {
         json::Value::String(s) => parse_string_tokens(&s)?,

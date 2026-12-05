@@ -45,6 +45,9 @@ window.__tsRender = function(){
 
   const args = ['--no-sandbox', `--remote-debugging-port=${PORT}`,
     `--user-data-dir=${PROFILE}`, '--window-size=1380,1000', 'about:blank'];
+  // PROXY=https://host:port —— Chrome 原生支持 HTTPS 代理
+  if (process.env.PROXY) args.push(`--proxy-server=${process.env.PROXY}`);
+  if (process.env.PROXY) console.log('[probe] proxy=' + process.env.PROXY.slice(0, 60));
   if (!HEADED) args.unshift('--headless=new');
   const chrome = spawn(process.env.CHROME_BIN || '/opt/chromium-bin/chrome-linux64/chrome', args,
     { stdio: 'ignore' });
