@@ -283,7 +283,8 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 | TURNSTILE_CLICK_ACTION_TIMEOUT_MS | 250 | 单次点击动作预算 |
 | TURNSTILE_CLICK_INTERVAL_MS | 800 | 两次点击间隔，clamp 100..10000（原来是 30ms，会点死 CDP） |
 | TURNSTILE_CLICK_MAX_ATTEMPTS | 20 | 最多点击次数，clamp 1..1000（原来是 240） |
-| TURNSTILE_AUTO_CLICK | 0 | 桩模式自动点击。默认关：0 点击在靶站/glados/cuttly 上都是 3-5 秒拿到 token |
+| TURNSTILE_AUTO_CLICK | 1 | 桩模式自动点击。默认开但**先被动后点击**：先静等 `TURNSTILE_CLICK_DELAY_MS` 让 CF 自己签，等不到才点。CF 静默签发的站点一个点击都不会发 |
+| TURNSTILE_CLICK_DELAY_MS | 4000 | 首次点击前的静默窗口，clamp 0..60000。**别设成 0**：容器里 CF 常要求交互，但也有些站点会自己签，先等一等能同时兼顾 |
 | IUAM_AUTO_CLICK | 1 | IUAM 模式的自动点击开关（不受上一项影响） |
 | TURNSTILE_TOKEN_POLL_MS | 400 | 桩模式 token 轮询间隔，clamp 100..10000 |
 | TURNSTILE_PAGE_MODE | （空） | 设为 `real` 启用真页面模式：加载真实页面并点真实挂件，而不是打桩 |

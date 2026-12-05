@@ -520,3 +520,76 @@ HEADLESS=0
 4. 换出口 IP
 5. `TURNSTILE_FULL_FLAGS=1` / `TURNSTILE_EXTRA_FLAGS=1` / `TURNSTILE_DEVICE_PROFILE=mobile`
    逐个加回去，确认是不是某个「优化」反而害事
+
+---
+
+## 13. 容器里 0 通过的真正原因：默认「0 点击」（2026-12-05 定案）
+
+### 13.1 现象
+
+GHCR 镜像（arm64，Oracle aarch64，4C/24G）跑桩模式：
+
+| 目标 | 容器 | 同一份代码在 WSL 原生 |
+|---|---|---|
+| 靶站 A（自建） | PASS 3.8s | PASS 3.5s |
+| glados.one | **0/6，29.5s `websocket read timed out`** | PASS 3.9-4.7s |
+| cuttly | **0/6，29.5s** | PASS 3.1-4.3s |
+
+### 13.2 一条条排除掉的假设
+
+| 假设 | 实验 | 结果 |
+|---|---|---|
+| 资源不够 | `BROWSERS=1 TABS=2`（capacity 2，机器 24G） | 仍 0/3 |
+| 网络/NAT | `--network host` | 仍 0/2 |
+| DNS/IPv6 | `--dns 1.1.1.1` + 禁用 IPv6（容器内 curl CF 85ms 正常） | 仍 0/4 |
+| `/dev/shm` 太小（默认 64M） | `--shm-size=1g` | 仍 0/4 |
+| 缺 GL 驱动（WebGL=null） | 镜像补 `libgl1-mesa-dri`（llvmpipe） | 仍 0/4 |
+| 缺窗口管理器，窗口没焦点 | 容器内热装 openbox | 仍 0/4 |
+| Chrome 版本（CfT 158 vs 本地 Chromium 159） | 把镜像里的 CfT 158 抠出来在 WSL 上跑 | **PASS 5/5** |
+| Xvfb 本身是元凶 | WSL 装 Xvfb，`DISPLAY=:99` 跑本地二进制 | **PASS 5/5** |
+| CI 编译出的二进制有问题 | 抠出镜像里的 `/app/turnstile-solver` 在 WSL+Xvfb 跑 | **PASS 4/4** |
+| 启动旗标 | `TURNSTILE_FULL_FLAGS=1` | 仍 0/4 |
+| 指纹覆盖 | 只开 fp（`NO_EMU=ua,headers,metrics,...`） | 仍 0/4 |
+
+两条交叉验证特别关键：**同一个二进制 + 同一个 Chrome + 同一个 Xvfb，在宿主机上过、在容器里不过**。
+说明不是代码、不是浏览器、不是显示服务器，而是容器环境被 CF 判成了「需要交互」。
+
+### 13.3 抓屏定位（决定性证据）
+
+在容器里请求 glados 的同时对 Xvfb 抓屏（`import -window root`）：
+
+- 桩页面加载正常，**挂件完整渲染成桌面尺寸 300x65**
+- 显示「Verify you are human」+ Cloudflare logo，**复选框是空的**
+- 也就是：CF 要求交互，而当时默认 `TURNSTILE_AUTO_CLICK=0` —— 代码从不点击，只能等 30 秒超时
+
+对照组：同一 sitekey 在 WSL 上 CF 直接静默签发（3-5 秒出 token，从未需要点击）。
+
+### 13.4 结论与修法
+
+「0 点击通过率最高」这个结论**只在开发者本机成立**：CF 会根据出口信誉 / 环境信号决定
+「静默签发」还是「要求交互」。所以默认值不能写死成「永不点击」。
+
+修法——**先被动、后点击**：
+
+```
+先静等 TURNSTILE_CLICK_DELAY_MS（默认 4000ms）只轮询 token
+  → CF 自己签了：直接返回，一个点击都没发（靶站 A、WSL 上的站点）
+  → 没签：按 TURNSTILE_CLICK_INTERVAL_MS（默认 800ms）点击，
+          最多 TURNSTILE_CLICK_MAX_ATTEMPTS（默认 20）次
+```
+
+实测（Oracle 容器，默认值、不带任何 env）：
+
+| 目标 | 结果 |
+|---|---|
+| glados.one | PASS 5.3s / 3.9s |
+| cuttly | PASS 5.1s / 3.6s |
+| 靶站 A | PASS 3.6s |
+
+### 13.5 顺带发现的另一个坑
+
+`applied_for_mode(request.mode == "turnstile", ...)` 的第一个参数叫 `randomize`，桩模式恒为
+`true`，于是每次请求都随机挑一个 **Android 移动端 profile**（日志里的 `Honor 90`、
+`Infinix Hot 30`）。`TURNSTILE_DEVICE_PROFILE=desktop` 这条分支在桩模式下是死代码。
+目前因为桩模式 `NO_EMU=all` 关掉了设备覆盖，实际不生效、不影响结果，但日志会误导人，
+后续要么让 `randomize` 尊重 `TURNSTILE_DEVICE_PROFILE`，要么把这行日志改成如实描述。

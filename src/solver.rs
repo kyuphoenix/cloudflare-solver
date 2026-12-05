@@ -1487,7 +1487,12 @@ fn wait_turnstile_with_clicker(
     wait_expression: &str,
     timeout: Duration,
 ) -> Result<json::Value, String> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    // 先给 CF 一个「静默签发」的机会：这段时间内只轮询 token，不点击。
+    // 自动通过的站点（靶站 A、WSL 上的 glados/cuttly）通常 3-5 秒就出 token，
+    // 正好赶在第一条点击之前返回，等于完全没点过。
+    let click_delay = Duration::from_millis(turnstile_click_delay_ms());
     let click_interval = Duration::from_millis(turnstile_click_interval_ms());
     let click_timeout = turnstile_click_action_timeout(timeout);
     let max_attempts = turnstile_click_max_attempts();
@@ -1509,7 +1514,10 @@ fn wait_turnstile_with_clicker(
             break;
         }
 
-        if attempts < max_attempts && last_click.elapsed() >= click_interval {
+        if started.elapsed() >= click_delay
+            && attempts < max_attempts
+            && last_click.elapsed() >= click_interval
+        {
             attempts += 1;
             if click_turnstile_like_puppeteer(cdp, click_timeout) {
                 last_click = Instant::now();
@@ -1582,15 +1590,30 @@ fn click_turnstile_like_puppeteer(cdp: &mut DevTools, timeout: Duration) -> bool
 }
 
 fn turnstile_auto_click_enabled() -> bool {
-    // 默认关：实测 0 点击在靶站 / glados / cuttly 上都是 3-5 秒拿到 token，
-    // 而开启默认点击（过去是 30ms x 240）会把 CDP 点到不响应。
-    // 需要交互型挂件时显式 TURNSTILE_AUTO_CLICK=1。
-    env_bool("TURNSTILE_AUTO_CLICK", false)
+    // 默认开，但**先被动后点击**（见 turnstile_click_delay_ms）。
+    //
+    // 为什么不干脆关掉：同一个 sitekey、同一份代码，在不同环境里 CF 的判定不一样 ——
+    //   * WSL 原生 / WSLg：CF 直接静默签 token（0 点击 3-5 秒过）
+    //   * 容器 / Xvfb（Oracle aarch64 实测）：CF 返回「Verify you are human」未勾选态，
+    //     不点就永远等不到 token，症状是 30 秒 websocket read timed out。
+    //     抓屏证据：挂件渲染正常、桌面尺寸，只是停在未勾选。
+    // 所以「默认 0 点击」只在开发者自己的机器上成立，部署到容器就会挂。
+    // 现在的策略：先静等 TURNSTILE_CLICK_DELAY_MS（默认 4000ms）让 CF 自己签，
+    // 等不到再按 800ms 间隔点，最多 20 次。自动通过的站点一个点击都不会发。
+    env_bool("TURNSTILE_AUTO_CLICK", true)
 }
 
 fn iuam_auto_click_enabled() -> bool {
     // IUAM 保持原有默认（true），不受 turnstile 默认改动影响
     env_bool("IUAM_AUTO_CLICK", true)
+}
+
+fn turnstile_click_delay_ms() -> u64 {
+    env::var("TURNSTILE_CLICK_DELAY_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(4000)
+        .clamp(0, 60_000)
 }
 
 fn turnstile_click_interval_ms() -> u64 {
