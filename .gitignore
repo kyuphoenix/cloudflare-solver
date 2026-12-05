@@ -2,3 +2,6 @@
 api.txt
 *.log
 .env
+
+# Turnstile widget 密钥，勿提交
+.tsw/

@@ -31,6 +31,19 @@ PORT=460 N=10 URL=https://example.com SITEKEY=0x... bash tools/ltest2.sh
 | `fp-dump.js` + `fp-*.json` | 26 项指纹快照，Linux/Windows 对拍 |
 | `webgl-probe.js` | 单独验 WebGL 可用性 |
 | `bisect*.sh` | 启动旗标二分（结论：旗标是累加效应，不是单一元凶） |
+| `stub-probe.js` | 独立复现桩页面，直接看 `window.turnstile` / iframe / token 是否起来 |
+| `matrix.sh` | 桩模式矩阵：sitekey × headless/headed |
+| `ab-headed.sh` / `ab-action.sh` / `recheck.sh` | 单变量对照：headless 开关、action/cData |
+
+## 自建 Turnstile 靶站
+
+`test-sites/` 下有两个可部署到 CF Worker 的测试站，Turnstile 配置全走环境变量：
+
+- `site-a` —— 无 action / 无 cData，服务端不校验
+- `site-b` —— 带 `action` + `cData` 且服务端强校验
+
+用途：把「打桩失败是站特殊 / 环境 / 参数」这三种可能拆开，且**反复打不会污染自己的出口 IP**。
+部署与实验矩阵见 `test-sites/README.md`，部署后先跑 `node tools/test-sites/check.mjs <worker地址>` 自检。
 
 ## 已知坑
 
