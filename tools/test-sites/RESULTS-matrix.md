@@ -173,3 +173,40 @@ WSL2 Debian 13，Docker 26.1.5，`docker build --network host`（bridge 下载�
 `solve_turnstile` 的点击目标是按「div 宽 290-310px」找的（`find_turnstile_click_targets`），
 即使把假页面挂件固定成真实的 300x65，Turnstile 渲染后仍覆盖了容器尺寸，找不到目标。
 这种场景目前只能走真页面模式（实测 16s 稳定通过）。
+
+---
+
+# cuttly 打桩实测（同一会话内的衰减）
+
+用「桩模式 + desktop profile + 极简旗标 + no=fp,ua,headers」打 cuttly：
+
+| 配置 | 结果 |
+| --- | --- |
+| solver 桩路径（默认 no=fp,ua,headers） | 0/3，全是 30s `websocket read timed out`，0 点击 |
+| solver 桩路径（`TURNSTILE_NO_EMU=all`，等同探针环境） | 0/3 |
+| solver 桩路径（`NO_EMU=all` + 轮询式点击 2000ms×6） | 0/3，2 次点击 |
+| 独立探针（桌面、无指纹注入） | 1/2（run2 12.5s，token 752 字符，bodyLen=1020） |
+| 独立探针，几分钟后同一配置 | **0/4**（bodyLen 全部 259，挂件不再渲染） |
+
+对照（这些是稳定的）：
+
+| 对照 | 结果 |
+| --- | --- |
+| solver 桩 + dummy `1x…AA` @ cuttly 域名 | **PASS 6.9s** → 假页面在 cuttly 域名下加载正常 |
+| 探针 + solver 自己 dump 的 cuttly 假页面 | **2/2 PASS，约 10s** → 假页面本身无辜 |
+| solver 桩 @ ts-test-a（同配置） | **3/3 PASS，3.1-3.9s** |
+
+## 结论
+
+1. **cuttly 的打桩通过率在本次会话内从「能过」衰减到 0**（探针 1/2 → 0/4），
+   与「反复打同一 sitekey 会把出口 IP 打脏」的判断一致。现在的 cuttly 数字不可用于判断代码好坏。
+2. **排除项已经很清楚**：不是假页面（dump 出来喂探针 2/2）、不是旗标、不是指纹脚本、
+   不是 CDP 覆盖（`NO_EMU=all` 仍失败）、不是等待方式（阻塞 await 与轮询式都失败）。
+3. 唯一还没分离的差异是 **solver 用 `Target.createBrowserContext` + 受限 Fetch patterns
+   + 25ms 高频 token 轮询**，而探针是直连 page target + `*` 模式 + 2.5s 轮询。
+4. **可信结论只在受控靶站上**：桩路径 3/3（3s）、真页面 A 3/3（4.3s）、B 2/2（16.7s）。
+
+## 建议
+
+cuttly 现阶段不要再打。要判断打桩对真站的真实能力，得换一条干净出口 IP
+（代理），或者干脆用靶站做结论 —— 靶站已经能稳定区分「机制不通」和「站点敏感」。
