@@ -1,0 +1,322 @@
+# Turnstile 打桩 / 真页面 攻坚记录
+
+> 本文记录这一轮从「WSL 一直过不了」到「靶站 8/8 全过」的全过程：
+> 用过的方法、踩到的坑、每个坑的根因与解法、以及仍然没解决的东西。
+>
+> 相关代码提交：`e6c1c40` → `460b17a` → `e6ef02f` → `984b32d` → `643355b` → `db1ba51` → `709ada9`
+
+---
+
+## 0. TL;DR
+
+| 结论 | 依据 |
+| --- | --- |
+| **headless 是硬门槛** | 受控矩阵：headless **0/15** 拿到 token，headed **15/15**，零例外 |
+| **默认改成有头** | `should_run_headless()` 反转，`HEADLESS=1` 才无头 |
+| **容器里用 Xvfb 替代显示器** | 镜像装 `xvfb`，entrypoint 在 `HEADLESS=0` 时起 `:99` |
+| **打桩能过，但必须「桌面 profile + 极简旗标 + 关掉 UA/headers/指纹」** | 靶站 A：**3/3，3.1-3.9s**，`/verify` 全 true |
+| **真页面模式覆盖交互型挂件** | 靶站 A 3/3（4.3s）、B 2/2（16.7s） |
+| **cuttly 的打桩数字已不可信** | 探针通过率在同一会话内 1/2 → 0/4（`bodyLen` 退回 259） |
+
+---
+
+## 1. 方法论：为什么结论可信
+
+这一轮最大的教训不是某个 bug，而是**「怎么测」**。前期大量时间浪费在拿真站做实验上，得出了一堆互相矛盾的结论。
+
+### 1.1 三条纪律
+
+1. **单变量**。每次只改一个东西：旗标集、headless 开关、action/cData、视口、CDP 覆盖……
+2. **受控靶站**。自建两个 Cloudflare Worker（`tools/test-sites/`），sitekey 是自己的，
+   可以反复打而不会把出口 IP 打脏。
+3. **轮转交错**。多格矩阵不要「跑完 A 全部再跑 B」，而是
+   「A/B/C 各跑一次 → 再来一轮」。这样时间轴上的 CF 降级对所有格均匀作用，
+   不会偏袒先跑的格子。
+
+### 1.2 为什么必须自建靶站
+
+真站（cuttly）有两个不可控因素：
+
+- **站点信誉**：同一 sitekey 反复从同一 IP 请求，CF 会逐步降级直到直接不渲染挂件。
+  实测：这次会话里 cuttly 探针从 1/2 掉到 0/4，`bodyLen` 从 1020 退回 259。
+- **页面干扰**：cuttly 是广告落地页，点击会命中 `target=_blank` 广告链接把页面切到后台。
+
+靶站把这两个变量都消除了，所以靶站上的数字才能归因到代码。
+
+### 1.3 一个关键的观测指纹
+
+排查过程中最有用的信号是 **`bodyLen`（挂件容器内 HTML 长度）**：
+
+| `bodyLen` | 含义 |
+| --- | --- |
+| **259 ~ 268** | 只有空容器，Turnstile 拒绝渲染/签 token |
+| **1020 ~ 1084** | 挂件真的渲染出来了，随后会签 token |
+
+这个数字比「有没有 token」更快、更早地告诉我们 CF 的态度。
+凡是 `bodyLen` 卡在 259 的，都是**环境/信誉**问题；凡是 `bodyLen` 上到 1000+ 却拿不到 token 的，
+才是**代码/等待逻辑**问题。
+
+---
+
+## 2. 用过的工具与脚本（`tools/`）
+
+### 2.1 自建靶站
+
+| 文件 | 作用 |
+| --- | --- |
+| `test-sites/worker.js` | 一份实现，两个站差异全在环境变量 |
+| `test-sites/site-a/` | non-interactive、无 action/cData、服务端不校验 |
+| `test-sites/site-b/` | managed、带 `action=test-login` + `cData=trace-v1`、服务端强校验 |
+| `test-sites/check.mjs` | 部署自检：用假 token 的错误码类型判断 secret 是否配对 |
+| `test-sites/README.md` / `RESULTS-matrix.md` | 部署说明 / 实测数据 |
+
+已部署：
+
+- https://ts-test-a.850183221.workers.dev — sitekey `0x4AAAAAAGg8trPhRqBSgTLj`
+- https://ts-test-b.850183221.workers.dev — sitekey `0x4AAAAAAGg8t0iSYSdezuny`
+
+关键设计：`POST /verify` 会把 **siteverify 的原始返回**一并回传，并单独给出
+`actionMatch` / `cdataMatch`。这样能区分：
+
+- 「token 根本没拿到」→ 卡在签发阶段
+- 「token 拿到了但站点不认」→ 卡在校验阶段
+
+### 2.2 探针
+
+| 脚本 | 作用 |
+| --- | --- |
+| `stub-probe.js` | **独立**复现打桩（假页面 + Fetch 拦截 + fulfill api.js），不经过 solver |
+| `events-probe.js` | 加载真实页面，读页面记录的 `__tsEvents`，拿完整 token 并调 `/verify` |
+| `ts-action-probe.js` | hook `turnstile.render`，抓真实站点的 action/cData |
+| `state-probe.js` | 在真实页面里跑 solver 的 `REAL_PAGE_JS_STATE`，看是否抛异常 |
+| `page-dump.js` / `noclick-probe.js` / `fp-dump.js` / `webgl-probe.js` | 页面结构 / 零点击 / 指纹快照 / WebGL |
+
+### 2.3 压测与矩阵
+
+| 脚本 | 作用 |
+| --- | --- |
+| `ltest.sh` / `ltest2.sh` | 打固定 url / 任意 url，只统计通过率与耗时 |
+| `matrix.sh` / `matrix2.sh` | sitekey × headless 矩阵、打桩 vs 真页面矩阵 |
+| `stub-bisect-emu.sh` / `stub-bisect2.sh` | 用 `TURNSTILE_NO_EMU` 分组二分 CDP 覆盖 |
+| `stub-flags-test.sh` / `stub-desktop-test.sh` / `stub-nofp-test.sh` | 旗标 / 桌面 profile / 指纹脚本 单变量 |
+| `cuttly-*.sh` | cuttly 的对照与衰减测量 |
+| `final-check.sh` | 最终 8/8 确认 |
+
+### 2.4 启动脚本
+
+| 脚本 | 作用 |
+| --- | --- |
+| `wsl-start.sh` | WSL 有头 + real 模式 |
+| `win-start.sh` | Windows（git-bash） |
+| `stub-start.sh` | 打桩模式（循环参数可覆盖） |
+| `native-ab.sh` / `native-b.sh` | WSL 原生跑靶站 / 单站 |
+
+---
+
+## 3. 问题清单：现象 → 根因 → 解法
+
+> 每一条都是实测确认过的，不是推测。
+
+### 3.1 真页面模式（cuttly）
+
+| # | 现象 | 根因 | 解法 |
+| --- | --- | --- | --- |
+| 1 | 每次请求白等满 25s | `Page.domContentEventFired` 是一次性事件，先触发被消费后再 `wait_for_event` 只会干等到超时 | 改成轮询 `document.readyState`（幂等） |
+| 2 | 29s 预算不够 | 一次干净通过要 14-25s，余量只有 4s | real 模式默认预算放宽到 90s |
+| 3 | 窗口在两个尺寸间跳变，挂件被反复重置 | `--window-size` 写成 `1380x1000`（Chrome 要 `WIDTH,HEIGHT` 逗号格式）被静默忽略，随后 `Browser.setWindowBounds` 又改尺寸 | 用逗号格式固定窗口；`setWindowBounds` 默认不动 |
+| 4 | 每次点击耗时 10.3s | 2 个 `Input.dispatchMouseEvent` 各打满 5s CDP 超时 | 由 #5/#6 消除 |
+| 5 | 点击预算恒为 0，**一次点击都不发生**，必然超时 | `TURNSTILE_REAL_MAX_CLICKS` 的 `unwrap_or(0)`（一次批量替换改错了位置） | 默认改 8 |
+| 6 | 点击后状态永远停在 `interactive` | 点击命中了 cuttly 的 `target=_blank` 广告链接，**用户手势**触发的新标签抢走前台 → `visibilityState=hidden` → Turnstile 暂停验算 | 每次点击后 `Page.bringToFront`，判定窗内每 2s 纠正 |
+| 7 | 冷启动第一次必挂 | 前 4 次点击时挂件还没起来（`unsolved`），每轮却白等 8s，51s 后才 interactive，预算已耗尽 | 判定窗按状态分流：只有 `interactive` 那一下等 8s，其余 2s |
+| 8 | 自动签发的挂件被点击「点坏了」 | 靶站 A/B 0 点击 3-12s 就签 token，连点 8 次反而拿不到 | 新增 `TURNSTILE_REAL_PASSIVE_MS`（默认 15s）：先静等只看 token，过窗才动鼠标 |
+
+修复后真页面模式：**21/22 = 95%，多数 26s**（Windows 6/6，18-21s）。
+
+### 3.2 headless 与容器
+
+| # | 现象 | 根因 | 解法 |
+| --- | --- | --- | --- |
+| 9 | Linux 上通过率远低于 Windows | headless 是强自动化信号：挂件直接走到 `render,error`（A）或 `render,before-interactive`（B），CF 不签 token | 默认改成 headed；受控矩阵 headless 0/15 vs headed 15/15 |
+| 10 | 容器里没显示器，headed 起不来 | 无 X server | 镜像装 `xvfb`，`docker/entrypoint.sh` 在 `HEADLESS=0` 时起 `Xvfb :99 -screen 0 1920x1080x24` |
+| 11 | `docker build` 卡在下载 Chrome（`curl exit 56`） | WSL2 容器 bridge 传大文件会断 | 用 `docker build --network host`；Dockerfile 里改成下载失败自动降级到 Debian chromium，不再中断构建 |
+
+容器实测：headed+Xvfb → 靶站 A 4.9s/4.1s、B 16.4s；headless → 90s 超时。
+
+### 3.3 打桩模式
+
+| # | 现象 | 根因 | 解法 |
+| --- | --- | --- | --- |
+| 12 | 打桩全 0，`websocket read timed out` | 默认点击参数是**每 30ms 一下、最多 240 下**，7 秒点 240 次把 CDP 点到不响应 | 收敛点击参数（实测建议 ≥1000ms、≤15 次） |
+| 13 | 靶站上打桩也 0/6，而独立探针 3/3 | 假页面 + **多层 CDP 身份覆盖叠加**成可检测的不一致（UA 覆盖 + client hints 头 + 指纹脚本 + 设备度量） | 新增 `TURNSTILE_NO_EMU` 分组开关；桩模式默认 `fp,ua,headers` |
+| 14 | 移动指纹 + 假页面 + 真 sitekey 拿不到 token | 移动模拟与假页面组合更易被识别（`bodyLen` 停在 268） | 新增 `TURNSTILE_DEVICE_PROFILE=desktop` |
+| 15 | 极简旗标被硬绑在 real 模式上，桩路径用不到 | `clean_profile` 一个变量管两件事 | 拆出 `TURNSTILE_MINIMAL_FLAGS` 独立开关 |
+
+**走过场的排除项**（都做过单变量，都不是原因）：假页面结构、启动旗标、`device.js` 指纹脚本、
+窗口/屏幕尺寸不一致、等待方式（阻塞 `awaitPromise` vs 25ms 轮询）。
+
+### 3.4 工具自身的 bug（排查过程中被自己坑过）
+
+| # | 现象 | 根因 | 解法 |
+| --- | --- | --- | --- |
+| 16 | 第一版矩阵打桩格全部 `no-output` | 探针连 browser 端再 `attachToTarget`，但 `Fetch.*` 命令**漏传 sessionId** | 所有页面域命令都带 sessionId |
+| 17 | 同上，事件被处理两遍 | 同时挂了 `ws.onmessage` 和 `ws.on('message')` | 只留一个 handler |
+| 18 | 桩页面 token 读不到（`len=0`） | 探针读 `window.__tsToken`，而 solver 假页面用 `__tsTokens` | 兼容三种约定：`__tsToken` / `__tsTokens` / `input[name=ts-response]` |
+| 19 | 靶站「找不到挂件」 | 靶站容器是 `<div id="widget">`，solver 靠 `.cf-turnstile` 定位 | 改成与 cuttly 同构：`id="turnstile-container" class="cf-turnstile" data-sitekey=…` |
+| 20 | 脚本变量在 wsl 里被吞（`$s` 为空） | `wsl -- bash -c '...$var...'` 透传会丢变量 | 一律写成脚本文件执行 |
+| 21 | 脚本里的 `cd()` 覆盖了 shell 内建 `cd` | 函数名撞名 | 改名 `cc_arg` |
+
+---
+
+## 4. 关键实测数据
+
+### 4.1 headless vs headed（10 格 × 3 次 = 30 次，轮转交错）
+
+| cell | render | token | 耗时 ms |
+| --- | --- | --- | --- |
+| `real-A-headed` | 3/3 | **3/3** | 7913 / 8397 / 8481 |
+| `real-A-headless` | 3/3 | **0/3** | — |
+| `real-B-headed` | 3/3 | **3/3** | 5607 / 8108 / 10842 |
+| `real-B-headless` | 3/3 | **0/3** | — |
+| `stub-A-headed` | 3/3 | **3/3** | 7578 / 7623 / 10095 |
+| `stub-A-headless` | 3/3 | **0/3** | — |
+| `stub-B-headed` | 3/3 | **3/3** | 5096 / 7606 / 7574 |
+| `stub-B-headless` | 3/3 | **0/3** | — |
+
+**headless 合计 0/15，headed 15/15，零例外。**
+
+### 4.2 action / cData 的作用位置（site-B 服务端强校验）
+
+| 打桩时传的 | token | `/verify` | siteverify 回传 |
+| --- | --- | --- | --- |
+| 不传 | **3/3 拿到** | **0/3 通过** | `action:""` `cdata:""` |
+| `action=test-login` `cData=trace-v1` | **3/3 拿到** | **3/3 通过** | 回传一致 |
+
+→ **action / cData 只影响站点侧校验，不影响 CF 是否签发。**
+
+### 4.3 最终确认（8/8）
+
+| 路径 | 站 | 结果 |
+| --- | --- | --- |
+| 桩模式（desktop + minimal + `no=fp,ua,headers`） | ts-test-a | **PASS 3.9 / 3.1 / 3.3s**，`/verify` 全 true |
+| 真页面（移动指纹 + minimal） | ts-test-a | **PASS 4.5 / 4.2 / 4.3s**，`/verify` 全 true |
+| 真页面 | ts-test-b | **PASS 16.6 / 16.8s**，`/verify` 全 true |
+
+### 4.4 cuttly 打桩的衰减（同一会话内）
+
+| 阶段 | 结果 |
+| --- | --- |
+| 会话早期 | 探针 PASS 5s |
+| 中期 | 1/3、1/2 |
+| 末期 | **0/4**（`bodyLen` 全部退回 259） |
+
+三个对照排除了代码因素：dummy `1xAA` @ cuttly 域名 → PASS 6.9s；
+**探针 + solver 自己 dump 的 cuttly 假页面 → 2/2 PASS ~10s**；同配置打靶站 → 3/3。
+
+---
+
+## 5. 被推翻的结论（重要：别再重复这些弯路）
+
+| 曾经的说法 | 实际 |
+| --- | --- |
+| 「WebGL / 字体 / GPU 是 Linux 过不了的原因」 | **错**。26 个指纹字段全是无辜的，null WebGL 也能过 |
+| 「`rch` 请求永远不返回」 | **错**。`rchStatus=200` 在全部运行里都成立，差别在返回**内容**（`bodyLen` 259 vs 1020） |
+| 「cuttly 是 invisible 模式，不需要点击」 | **错**。真实页面需要点击（95% 靠点击达成）；零点击实测 0/5 |
+| 「打桩对真 sitekey 原理上不可行」 | **错**。靶站上 3/3，3 秒拿到 token 且 `/verify` 通过 |
+| 「cuttly 这个站特殊」 | **无依据**。headless 单独就足以让任何站失败 |
+| 「headless 是元凶」→ 撤回 → 再确认 | 先被 n=1 的过拟合骗了，撤回；随后受控矩阵（0/15 vs 15/15）确认它**确实**是决定性变量 |
+| 「点击预算是 8」 | **错**。代码里是 `unwrap_or(0)`，cuttly 的 95% 是靠启动脚本显式传 8 才成立的 |
+
+---
+
+## 6. 当前默认行为
+
+| 项 | 默认 | 说明 |
+| --- | --- | --- |
+| `HEADLESS` | **关（有头）** | headless 会让 Turnstile 变「要求交互」；容器里由 entrypoint 起 Xvfb |
+| `timeOut` | real 模式 90s，其他 29s | |
+| `TURNSTILE_REAL_MAX_CLICKS` | 8 | 被动窗过期后的点击预算 |
+| `TURNSTILE_REAL_PASSIVE_MS` | 15000 | 先静等只看 token，过窗才动鼠标 |
+| `TURNSTILE_NO_EMU`（桩模式） | `fp,ua,headers` | 关掉指纹脚本、UA 覆盖、额外请求头 |
+| `TURNSTILE_REAL_WINDOW` | `1380x1000` | 自动转成 Chrome 的逗号格式 |
+| `XVFB_SCREEN` | `1920x1080x24` | 必须不小于 `TURNSTILE_REAL_WINDOW` |
+
+### 新增开关一览
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `TURNSTILE_MINIMAL_FLAGS` | 极简启动旗标（不再绑在 real 模式上） |
+| `TURNSTILE_DEVICE_PROFILE=desktop` | 桌面指纹（Windows UA / `sec-ch-ua ?0` / Win32 / 1920×1080 / 无触控） |
+| `TURNSTILE_NO_EMU=metrics,ua,headers,fp,locale,tz,media,touch\|all` | 分组关闭 CDP 覆盖（排查用） |
+| `TURNSTILE_DUMP_PAGE=1` | 把生成的假页面写到 `/tmp/stub-page.html` |
+| `TURNSTILE_REAL_PASSIVE_MS` | 真实页面模式的被动等待窗口 |
+| `TURNSTILE_REAL_MAX_CLICKS` | 真实页面模式的点击预算 |
+
+---
+
+## 7. 未解决 / 已知限制
+
+### 7.1 桩模式 × 交互型挂件（site-b）不通
+
+一次点击都没发生。`find_turnstile_click_targets` 按「`div` 宽 290-310px」找点击目标，
+即使把假页面挂件固定成真实的 300×65，**Turnstile 渲染后仍覆盖了容器尺寸**，找不到目标。
+这种场景目前只能走真页面模式（靶站 B 实测 16.7s 稳定通过）。
+
+### 7.2 cuttly 打桩 0/3，且最后一个差异没分离
+
+已排除：假页面（dump 出来喂探针 2/2 过）、启动旗标、`device.js`、CDP 覆盖（`NO_EMU=all` 仍 0/3）、
+等待方式（阻塞 `awaitPromise` 与 25ms 轮询都失败）。
+
+唯一未分离的差异：
+
+- solver 走 `Target.createBrowserContext` + **受限 Fetch patterns**（`host` / `*challenges.cloudflare.com*` / `*turnstile*`）+ **25ms 高频 token 轮询**
+- 探针是直连 page target + `*` patterns + 2.5s 轮询
+
+这个差异**只在 cuttly 这种敏感站上放大**，在靶站上两种都用不出差别。
+
+### 7.3 cuttly 的数字目前不可用
+
+出口 IP 已被自己打脏（探针 1/2 → 0/4，`bodyLen` 退回 259）。
+要真正评估打桩对真站的能力，需要换一条干净出口（代理）。
+
+### 7.4 被动窗带来的延迟没在 cuttly 上验证
+
+`TURNSTILE_REAL_PASSIVE_MS=15000` 把 cuttly 的首次点击从 ~2s 推迟到 15s，
+总耗时可能从 26s 涨到 ~40s。**这一改动还没在 cuttly 上回归验证过。**
+
+### 7.5 容器内存
+
+WSL 只有 1.9GB。headed Chrome + Xvfb 比 headless 吃更多内存，
+矩阵压力大时出现过 `no-cdp`（chrome 启动超时）。已用「每轮之间 sleep 2s」缓解，
+但低内存设备上仍需调小 `BROWSERS` / `TABS`。
+
+---
+
+## 8. 复现步骤
+
+```bash
+# 1) 靶站（已部署，如需重建见 tools/test-sites/README.md）
+node tools/test-sites/check.mjs https://ts-test-a.850183221.workers.dev
+
+# 2) 最终确认：桩路径 + 真页面
+bash tools/final-check.sh          # 在 WSL 里跑
+
+# 3) 矩阵（sitekey × headless）
+bash tools/matrix2.sh
+
+# 4) 排查 CDP 覆盖
+bash tools/stub-bisect-emu.sh
+
+# 5) 容器（WSL 里）
+docker build --network host -t turnstile-solver .
+docker run -d -p 407:407 -e API_KEY=t -e HEADLESS=0 -e TURNSTILE_PAGE_MODE=real turnstile-solver
+```
+
+### 一个通用排查顺序（下次遇到「拿不到 token」按这个走）
+
+1. 看 `bodyLen`：259~268 = 环境/信誉问题；1020+ 且无 token = 代码/等待问题
+2. 换 **headed**（最常见）
+3. 换 **干净出口 IP**（信誉）
+4. 减旗标（`TURNSTILE_MINIMAL_FLAGS=1`）
+5. 减 CDP 覆盖（`TURNSTILE_NO_EMU=all` 再逐组加回）
+6. 换桌面 profile（`TURNSTILE_DEVICE_PROFILE=desktop`）
+7. 换受控靶站对比，确认是「机制」还是「站点」
