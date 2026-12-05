@@ -51,9 +51,14 @@ services:
       # IP_FETCH_TIMEOUT_MS: "2500"
 
       # ===== 浏览器 =====================================================
-      # 无头模式：默认 headless=true。容器里没有 X server，别设成 0，否则 Chrome 起不来。
+      # 默认有头（headed）。实测 headless 会让 Turnstile 从「静默签 token」变成
+      # 「要求交互」（headless 0/15、headed 15/15），所以程序默认改成了有头。
+      # 容器里没有显示器，但镜像的 entrypoint 会在 HEADLESS=0 时自动起 Xvfb，
+      # 所以下面这两行都可以直接用：
+      #   HEADLESS: "0"   + TURNSTILE_PAGE_MODE: "real"   → 容器内有头，走真页面
+      #   HEADLESS: "1"                                    → 无头，省内存但过不了 CF
       # 变量名两种大小写都认：HEADLESS 或 headless（任何一个生效即可）
-      # HEADLESS: "1"
+      # HEADLESS: "0"
       # 启动时先拉起每台 Chrome（日志里出现 [Warning] Browser prewarm failed 就是这里失败）。
       # 设 0 可以跳过预热，让第一次请求承担启动开销。默认 1
       # PREWARM_BROWSER: "1"

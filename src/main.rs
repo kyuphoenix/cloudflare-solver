@@ -85,14 +85,22 @@ fn env_bool(name: &str, default_value: bool) -> bool {
 }
 
 fn should_run_headless() -> bool {
-    // accept either casing of the var
-    !matches!(
-        env::var("headless")
-            .ok()
-            .or_else(|| env::var("HEADLESS").ok())
-            .as_deref(),
-        Some("0") | Some("false") | Some("no") | Some("off")
-    )
+    // 默认 **有头**。
+    //
+    // 实测（tools/test-sites/RESULTS-matrix.md）：同一批 sitekey、同一条出口 IP、
+    // 轮转交错执行，headless 合计 0/15 拿到 token，headed 合计 15/15。
+    // headless 下挂件会直接走到 render,error / render,before-interactive，
+    // CF 不签 token —— 也就是说无头本身就是一个强自动化信号。
+    //
+    // 容器里没有显示器：镜像的 entrypoint 会在 HEADLESS=0 时自动起 Xvfb；
+    // 确实想走无头的（比如省内存）显式设 HEADLESS=1 即可。
+    match env::var("headless").ok().or_else(|| env::var("HEADLESS").ok()) {
+        Some(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => false,
+    }
 }
 
 fn start_browser_prewarm(service: Arc<solver::SolverPool>) {

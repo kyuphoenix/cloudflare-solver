@@ -44,6 +44,21 @@ docker build -t turnstile-solver .
 docker run -d -p 407:407 -e API_KEY=<你的密钥> turnstile-solver
 ```
 
+> **WSL2 下构建：** 如果卡在下载 Chrome for Testing（`curl exit 56`），加 `--network host`
+> 绕开容器 bridge 的大文件传输问题；实在下不下来会白动降级到 Debian chromium：
+> ```
+> docker build --network host -t turnstile-solver .
+> ```
+>
+> **有头（headed）模式：** 镜像里内置了 `xvfb`，entrypoint 在 `HEADLESS=0` 时会自动
+> 起一个 1920x1080 的虚拟屏幕并把 `DISPLAY=:99` 传下去。所以要在容器里跑真页面模式：
+> ```
+> docker run -d -p 407:407 -e API_KEY=<你的密钥> \
+>   -e HEADLESS=0 -e TURNSTILE_PAGE_MODE=real turnstile-solver
+> ```
+> 实测（`tools/test-sites/RESULTS-matrix.md`）：同一份镜像，headless 拿不到 Turnstile token，
+> headed + Xvfb 正常拿到。屏幕尺寸可用 `XVFB_SCREEN` 调。
+
 或者直接用仓库里的 `docker-compose.yml` —— 它拉取 GitHub Actions 构建好的多架构镜像
 （`ghcr.io/kyuphoenix/cloudflare-solver:latest`），不在本地编译：
 
@@ -227,7 +242,7 @@ cookie jar 里读 `cf_clearance`。
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| HEADLESS / headless | 开 | 无头模式；容器里没有 X server，别设成 0 |
+| HEADLESS / headless | 关（有头） | 默认有头。实测 headless 会让 Turnstile 从「静默签 token」变成「要求交互」（headless 0/15、headed 15/15），所以默认改成有头。容器里需要显示器：镜像的 entrypoint 会在 `HEADLESS=0` 时自动起 Xvfb。确实想走无头（省内存）就显式设 `HEADLESS=1` |
 | PREWARM_BROWSER | 1 | 启动时预热每台 Chrome；0 = 跳过，首次请求承担启动开销 |
 | CHROME_BIN / CHROME_PATH | 自动探测 | 浏览器路径，镜像内已内置 `/opt/chrome/chrome` |
 | DEVICE_TIMEZONE | Asia/Kolkata | 浏览器时区（指纹的一部分） |
