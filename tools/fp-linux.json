@@ -1,0 +1,97 @@
+{
+  "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+  "platform": "Linux x86_64",
+  "vendor": "Google Inc.",
+  "hardwareConcurrency": 2,
+  "deviceMemory": 2,
+  "languages": [
+    "en-US",
+    "en"
+  ],
+  "language": "en-US",
+  "maxTouchPoints": 0,
+  "pluginsLen": 5,
+  "plugins": [
+    "PDF Viewer::internal-pdf-viewer",
+    "Chrome PDF Viewer::internal-pdf-viewer",
+    "Chromium PDF Viewer::internal-pdf-viewer",
+    "Microsoft Edge PDF Viewer::internal-pdf-viewer",
+    "WebKit built-in PDF::internal-pdf-viewer"
+  ],
+  "mimeTypesLen": 2,
+  "pdfViewerEnabled": true,
+  "webdriver": false,
+  "cookieEnabled": true,
+  "onLine": true,
+  "dnt": null,
+  "screen": {
+    "w": 2560,
+    "h": 1600,
+    "aw": 2560,
+    "ah": 1600,
+    "cd": 24,
+    "pd": 24,
+    "dpr": 1,
+    "ori": "landscape-primary"
+  },
+  "innerWH": [
+    1050,
+    857
+  ],
+  "outerWH": [
+    1050,
+    1000
+  ],
+  "tz": "Asia/Shanghai",
+  "tzOffset": -480,
+  "locale": "en-US",
+  "fontsFound": [
+    "DejaVu Sans",
+    "DejaVu Serif",
+    "DejaVu Sans Mono"
+  ],
+  "fontsCount": 3,
+  "canvasText": "sYJRAlECQQIRsIIkoh8lECVQ5yUQAavOd9FqrmD8XJRAHZZABKw63DmxalECUQL5Evh/AAAA//+ByTKoAAAABklEQVQDAI55ObLLL6ajAAAAAElFTkSuQmCC",
+  "canvasGeom": "06W5hBVR4bb7zGEiJliARpVBtkBXHWSQ70lNW0EWqA5S0M2oVMqzQHWQ8u5JZVSQBf4DAAD//+Yd3LUAAAAGSURBVAMA53QwiJIX74IAAAAASUVORK5CYII=",
+  "canvasCJK": "6wQQSJ0P3sEJIJDBD0DP8iPkRiARusQeuxFAIN3QkzgCAQQSoUvssRsBBNINPYkjEPgFAAD//+AWnQwAAAAGSURBVAMAWZu0UW3kdokAAAAASUVORK5CYII=",
+  "cjkWidth": 96.015625,
+  "cjkWidthFn": 60.009765625,
+  "webgl": "ERR Cannot read properties of null (reading 'getExtension')",
+  "webgl2ok": false,
+  "audio": "pending",
+  "mediaDevices": true,
+  "chrome": [
+    "loadTimes",
+    "csi",
+    "app"
+  ],
+  "chromeRuntime": false,
+  "notification": "default",
+  "permissions": true,
+  "storageEstimate": true,
+  "gpu": true,
+  "connection": {
+    "eff": "4g",
+    "rtt": 100,
+    "dl": 1.45
+  },
+  "appVersion": "5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+  "pdfViewer": true,
+  "userAgentData": {
+    "brands": [
+      {
+        "brand": "Chromium",
+        "version": "159"
+      },
+      {
+        "brand": "Not/A)Brand",
+        "version": "8"
+      }
+    ],
+    "mobile": false,
+    "platform": "Linux"
+  },
+  "audioFp": "124.04347776696522",
+  "chromeVersion": "Chrome/159.0.8154.6",
+  "platformOS": "linux"
+}

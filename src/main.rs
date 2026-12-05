@@ -13,11 +13,22 @@ use std::time::Duration;
 
 const TURNSTILE_UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// 总预算。打桩模式很快（命中即返回），但真页面模式要走完
+/// 导航 → 提交表单 → 等挂件 → 多轮点击 → 等 CF 判定，实测一次干净通过需要 15~25s，
+/// 29s 只剩 4s 余量，任一环节碰上网络抖动就直接超时。
+/// TURNSTILE_PAGE_MODE=real 时把默认值放宽到 90s；显式设置 timeOut 仍然覆盖它。
+fn default_timeout_ms() -> usize {
+    let real = std::env::var("TURNSTILE_PAGE_MODE")
+        .map(|value| value.eq_ignore_ascii_case("real"))
+        .unwrap_or(false);
+    if real { 90_000 } else { 29_000 }
+}
+
 fn main() {
     let port = env_usize("PORT", 407) as u16;
     let browsers = env_usize("BROWSERS", 2).clamp(1, 16);
     let tabs = env_usize("TABS", 10).clamp(1, 50);
-    let timeout = Duration::from_millis(env_usize("timeOut", 29_000) as u64);
+    let timeout = Duration::from_millis(env_usize("timeOut", default_timeout_ms()) as u64);
     let headless = should_run_headless();
 
     tui::banner(port, browsers, tabs);
