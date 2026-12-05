@@ -193,15 +193,24 @@ impl ChromeWorker {
         args.push("--disable-extensions".to_string());
         args.push("about:blank".to_string());
 
-        args.extend([
-            "--disable-blink-features=AutomationControlled".to_string(),
-            "--ignore-certificate-errors".to_string(),
-            "--ignore-certificate-errors-spki-list".to_string(),
-            "--hide-scrollbars".to_string(),
-            "--disable-notifications".to_string(),
-            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
-            "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
-        ]);
+        // 这几个是无条件追加的（real 模式也有）。其中
+        // --disable-blink-features=AutomationControlled 是经典的可检测信号：
+        // 它会让 navigator.webdriver 的取值路径和真实 Chrome 不同。
+        // 独立探针一个都不加，所以留一个开关用来分离变量。
+        let no_extra_flags = std::env::var("TURNSTILE_NO_EXTRA_FLAGS")
+            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        if !no_extra_flags {
+            args.extend([
+                "--disable-blink-features=AutomationControlled".to_string(),
+                "--ignore-certificate-errors".to_string(),
+                "--ignore-certificate-errors-spki-list".to_string(),
+                "--hide-scrollbars".to_string(),
+                "--disable-notifications".to_string(),
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+                "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+            ]);
+        }
 
         if !clean_profile {
             args.extend([
