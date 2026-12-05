@@ -1891,7 +1891,17 @@ fn host_pattern_from_url(url: &str) -> String {
 // normally just the target host + cloudflare/turnstile urls, but iuam-with-auth-proxy
 // needs "*" so the auth challenge on every request reaches our handler
 fn fetch_enable_params(request: &SolveJob, host_pattern: &str) -> String {
-    let patterns = if request.mode == "iuam" && proxy_needs_cdp_auth(request.proxy.as_ref()) {
+    // TURNSTILE_FETCH_ALL=1：拦截所有请求（而不是只拦 host + CF + turnstile）。
+    // 动机：只拦这三类时，从假页面 origin 发出去的**其他**请求会真的走网络；
+    // 若其中有一条挂住，渲染进程就会一直等它，症状正好是 CDP evaluate 长时间无响应
+    // （实测 cuttly 打桩 120s 都没回一个字节）。
+    // 独立探针用的是 "*"：非 CF 请求直接失败，不会有悬挂请求 —— 这是它与 solver 最大的差异。
+    let fetch_all = std::env::var("TURNSTILE_FETCH_ALL")
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    let patterns = if fetch_all
+        || (request.mode == "iuam" && proxy_needs_cdp_auth(request.proxy.as_ref()))
+    {
         vec!["*".to_string()]
     } else {
         vec![
