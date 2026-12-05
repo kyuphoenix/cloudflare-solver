@@ -427,3 +427,72 @@ docker run -d -p 407:407 -e API_KEY=t -e HEADLESS=0 -e TURNSTILE_PAGE_MODE=real 
 | `TURNSTILE_FETCH_ALL=1` | 桩模式拦截**所有**请求（与独立探针一致），非 CF 请求直接失败 |
 | `TURNSTILE_NO_EXTRA_FLAGS=1` | 不追加 `--disable-blink-features=AutomationControlled`、`--ignore-certificate-errors*` 等常驻旗标 |
 | `TURNSTILE_TOKEN_POLL_MS` | 桩模式 token 轮询间隔（默认 400ms，clamp 100-10000） |
+
+---
+
+## 11. 最终结论：三层身份伪造就是元凶（默认值已改）
+
+### 11.1 glados.one 打桩测试（用户指定的新目标）
+
+`https://glados.one/console/checkin` / `0x4AAAAAAFF5pkT0bg7fX7nw`
+
+| 配置 | 结果 |
+| --- | --- |
+| 旧默认（`NO_EMU=fp,ua,headers`） | **0/4**（30s `websocket read timed out`） |
+| `bare`（`NO_EMU=all` + `NO_EXTRA_FLAGS=1` + `FETCH_ALL=1`） | **4/4 PASS**（3.1-6.3s） |
+
+### 11.2 为什么会这样
+
+桩路径一直在同时伪造**三层身份**：
+
+1. **启动旗标**（~45 个 `--disable-*` + `--disable-blink-features=AutomationControlled`）
+2. **CDP 覆盖**（UA override + `sec-ch-ua` 请求头 + `device.js` 指纹脚本 + 设备度量 + locale/tz/media/touch）
+3. **移动设备指纹**（412×915 + Android UA）
+
+单独关掉任何一层都不够（实测每一层单独关都仍失败），**三层全关才过**。
+这与之前「启动旗标是累加效应」的结论一致 —— 假页面上任何一层伪造都是可检测的不一致。
+
+另外还有第四个坑：**默认自动点击（30ms × 240 次）** 会把 CDP 点到不响应。
+
+### 11.3 新的默认值（实测 16/17 通过）
+
+| 项 | 新默认 | 依据 |
+| --- | --- | --- |
+| `TURNSTILE_MINIMAL_FLAGS` | **默认开**（`TURNSTILE_FULL_FLAGS=1` 才用完整集） | 完整旗标集让 CF 推向「要求交互」 |
+| `TURNSTILE_EXTRA_FLAGS` | **默认关**（不追加 AutomationControlled / ignore-certificate-errors / hide-scrollbars 等） | 桩模式必须关；real 模式关掉后 B 站 16.7s → 4.0s |
+| `TURNSTILE_DEVICE_PROFILE` | **默认 desktop**（`=mobile` 可切回） | 移动模拟 + 假页面 + 真 sitekey 拿不到 token |
+| `TURNSTILE_NO_EMU`（桩） | **默认 `all`** | 关掉全部 CDP 覆盖才稳 |
+| `TURNSTILE_FETCH_ALL`（桩） | **默认开** | 非 CF 请求直接失败，避免挂住拖死渲染进程 |
+| `TURNSTILE_AUTO_CLICK` | **默认关**（IUAM 仍为开） | 0 点击就能 3-5 秒拿到 token |
+| `TURNSTILE_CLICK_INTERVAL_MS` | 800（原来 30） | 开启点击时也不至于点死 |
+| `TURNSTILE_CLICK_MAX_ATTEMPTS` | 20（原来 240） | 同上 |
+
+### 11.4 验证结果
+
+**桩模式（全新默认值，不传任何调参）**
+
+| 目标 | 结果 |
+| --- | --- |
+| 自建靶站 A | **5/5**，3.5-5.1s |
+| glados.one（真站） | **5/6**，3.5-4.3s |
+| cuttly（真站） | **6/6**，3.1-4.3s |
+
+合计 **16/17 = 94%**，全部 3-5 秒（旧默认是 0/N 且 30 秒超时）。
+
+**真页面模式（全新默认值）**
+
+| 目标 | 结果 |
+| --- | --- |
+| 自建靶站 A | **2/2**，5.0s（冷启动首次 47.8s） |
+| 自建靶站 B | **2/2**，4.0s（旧默认 16.7s，**快 4 倍**） |
+
+### 11.5 一个重要的附带结论
+
+`--disable-blink-features=AutomationControlled` 和 `--hide-scrollbars` 这两个「业界标配」的
+反检测旗标，在本项目里是**净负面**的：
+
+- 桩模式：加了就拿不到 token
+- real 模式：去掉后 B 站从 16.7s 降到 4.0s
+
+所以「堆反检测旗标」本身就是特征。这与最初读到的 `Cloudflare-challenge` 仓库注释一致：
+*piling on `--disable-*` / stealth flags only adds a detectable fingerprint.*

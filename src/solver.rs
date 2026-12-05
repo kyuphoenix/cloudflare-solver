@@ -720,8 +720,12 @@ pub fn run_solve_on_cdp(
     //   这是叠加效应：假页面 + 一层层 CDP 身份覆盖会累积成可检测的不一致。
     //   实测 ts-test-a：默认(full)=FAIL 30s，no=fp,ua,headers → PASS 5.3s。
     // 真实页面模式不会走到这里（run_solve_on_cdp 一开始就分流了），IUAM 也不受影响。
+    // 实测：桩模式把**所有** CDP 覆盖都关掉才稳（"all"）。
+    //   NO_EMU=fp,ua,headers 时 cuttly 仍 0/3（30s 超时）；
+    //   改成 all 之后 靶站A 3/3、glados 3/3、cuttly 3/3，全部 3-5 秒。
+    // 真实页面模式不会走到这里（run_solve_on_cdp 一开始就分流）。
     let default_skip = if request.mode == "turnstile" {
-        "fp,ua,headers"
+        "all"
     } else {
         ""
     };
@@ -1578,19 +1582,23 @@ fn click_turnstile_like_puppeteer(cdp: &mut DevTools, timeout: Duration) -> bool
 }
 
 fn turnstile_auto_click_enabled() -> bool {
-    env_bool("TURNSTILE_AUTO_CLICK", true)
+    // 默认关：实测 0 点击在靶站 / glados / cuttly 上都是 3-5 秒拿到 token，
+    // 而开启默认点击（过去是 30ms x 240）会把 CDP 点到不响应。
+    // 需要交互型挂件时显式 TURNSTILE_AUTO_CLICK=1。
+    env_bool("TURNSTILE_AUTO_CLICK", false)
 }
 
 fn iuam_auto_click_enabled() -> bool {
-    env_bool("IUAM_AUTO_CLICK", turnstile_auto_click_enabled())
+    // IUAM 保持原有默认（true），不受 turnstile 默认改动影响
+    env_bool("IUAM_AUTO_CLICK", true)
 }
 
 fn turnstile_click_interval_ms() -> u64 {
     env::var("TURNSTILE_CLICK_INTERVAL_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(30)
-        .clamp(10, 1000)
+        .unwrap_or(800)
+        .clamp(100, 10_000)
 }
 
 fn turnstile_click_action_timeout(total_timeout: Duration) -> Duration {
@@ -1605,7 +1613,7 @@ fn turnstile_click_max_attempts() -> usize {
     env::var("TURNSTILE_CLICK_MAX_ATTEMPTS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(240)
+        .unwrap_or(20)
         .clamp(1, 1000)
 }
 
@@ -1896,9 +1904,11 @@ fn fetch_enable_params(request: &SolveJob, host_pattern: &str) -> String {
     // 若其中有一条挂住，渲染进程就会一直等它，症状正好是 CDP evaluate 长时间无响应
     // （实测 cuttly 打桩 120s 都没回一个字节）。
     // 独立探针用的是 "*"：非 CF 请求直接失败，不会有悬挂请求 —— 这是它与 solver 最大的差异。
+    // 桩模式默认拦所有请求（与独立探针一致），非 CF 请求直接失败，
+    // 避免有请求挂住把渲染进程拖死。TURNSTILE_FETCH_ALL=0 可关掉。
     let fetch_all = std::env::var("TURNSTILE_FETCH_ALL")
         .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
+        .unwrap_or(request.mode == "turnstile");
     let patterns = if fetch_all
         || (request.mode == "iuam" && proxy_needs_cdp_auth(request.proxy.as_ref()))
     {

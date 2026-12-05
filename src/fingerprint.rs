@@ -125,9 +125,12 @@ pub fn applied_for_mode(
     // TURNSTILE_DEVICE_PROFILE=desktop：桩路径（假页面）必须用桌面指纹。
     // 实测同一个假页面 + 同一个真 sitekey：桌面 1380x1000 → 5s 拿到 token；
     // 移动模拟（412x915 + Android UA）→ 挂件只停在 268 字节的空容器，永不签 token。
-    let desktop = std::env::var("TURNSTILE_DEVICE_PROFILE")
-        .map(|value| value.eq_ignore_ascii_case("desktop"))
-        .unwrap_or(false);
+    // 默认桌面指纹。实测移动模拟 + 假页面 + 真 sitekey 拿不到 token
+    // （挂件只停在 268 字节的空容器）。TURNSTILE_DEVICE_PROFILE=mobile 可切回移动。
+    let desktop = match std::env::var("TURNSTILE_DEVICE_PROFILE") {
+        Ok(value) => !value.eq_ignore_ascii_case("mobile"),
+        Err(_) => true,
+    };
     if desktop {
         // Windows 10/11 都报 10.0.0，复用 android_major 这个位置作为 NT 版本号
         return Ok(apply_profile(
