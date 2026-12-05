@@ -117,3 +117,59 @@ WSL2 Debian 13，Docker 26.1.5，`docker build --network host`（bridge 下载�
   实测 headless 0/15、headed 15/15。
 - `TURNSTILE_REAL_PASSIVE_MS=15000`：先被动等，不上来就点。
 - `TURNSTILE_REAL_MAX_CLICKS=8`：被动窗过期后的点击预算。
+
+---
+
+# 桩路径排查（定位到根因）
+
+补测发现：**solver 的打桩路径在自建靶站上也是 0/6**（29s 超时），
+而同一站、同一机器用独立探针 `stub-probe.js` 是 3/3（5-10s）。
+所以缺口在 solver 自己的桩路径配置，不在 CF、不在靶站。
+
+## 逐层排除（每一步都是单变量）
+
+| 假设 | 做法 | 结果 |
+| --- | --- | --- |
+| 假页面本身有问题 | 把 solver 生成的假页面 dump 出来喂给能过的探针 | **token=1，5.06s** → 假页面没问题 |
+| 启动旗标累加 | `TURNSTILE_MINIMAL_FLAGS=1` | 仍 0/5 |
+| 指纹脚本 device.js | `TURNSTILE_NO_FP=1` | 仍 0/5 |
+| 窗口与屏幕不一致 | `TURNSTILE_REAL_WINDOW=1920x1080` 对齐 | 仍 0/5 |
+| CDP 覆盖叠加 | `TURNSTILE_NO_EMU=<组>` 分组关 | 见下 |
+
+## CDP 覆盖分组的二分结果
+
+| `TURNSTILE_NO_EMU` | 结果 |
+| --- | --- |
+| （不关） | FAIL 30s |
+| `all` | **PASS 4.4s** |
+| `metrics` / `ua` / `headers` / `locale,tz` / `media,touch` 单独关 | 全部 FAIL |
+| `ua,headers` | FAIL |
+| `ua,headers,metrics` | **PASS 5.6s** |
+| `fp,ua,headers` | **PASS 5.3s** |
+
+→ 又是**累加效应**：假页面 + 一层层 CDP 身份覆盖（UA 覆盖、client hints 请求头、
+指纹脚本、设备度量…）会累积成可检测的不一致。关掉 UA+headers 是必要的，
+但还要再关掉 fp 或 metrics 之一才能过。
+
+## 落地的默认值
+
+桩模式（`mode=turnstile` 且非 real）默认 `TURNSTILE_NO_EMU=fp,ua,headers`。
+真实页面模式不会走到这段（`run_solve_on_cdp` 一开始就分流），IUAM 也不受影响。
+
+配合新增的 `TURNSTILE_DEVICE_PROFILE=desktop`：移动指纹 + 假页面 + 真 sitekey
+同样拿不到 token（`bodyLen` 停在 268），桌面指纹可以。
+
+## 最终确认（8/8 全过）
+
+| 路径 | 站 | 结果 |
+| --- | --- | --- |
+| 桩模式（desktop + minimal flags + no=fp,ua,headers） | ts-test-a | **PASS 3.9 / 3.1 / 3.3s**，`/verify` 全 true |
+| 真页面模式（移动指纹 + minimal flags） | ts-test-a | **PASS 4.5 / 4.2 / 4.3s**，`/verify` 全 true |
+| 真页面模式 | ts-test-b | **PASS 16.6 / 16.8s**，`/verify` 全 true |
+
+## 仍未通的
+
+**桩模式 × managed/交互型挂件（site-b）**：一次点击都没发生。
+`solve_turnstile` 的点击目标是按「div 宽 290-310px」找的（`find_turnstile_click_targets`），
+即使把假页面挂件固定成真实的 300x65，Turnstile 渲染后仍覆盖了容器尺寸，找不到目标。
+这种场景目前只能走真页面模式（实测 16s 稳定通过）。

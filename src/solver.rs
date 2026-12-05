@@ -671,11 +671,18 @@ pub fn run_solve_on_cdp(
             .map(|s| Arc::from(s.as_str())),
     });
 
+    // 调试：把生成的假页面 dump 出来，方便和能通过的独立探针做对照
+    if std::env::var("TURNSTILE_DUMP_PAGE").is_ok() {
+        let _ = std::fs::write("/tmp/stub-page.html", page_html.as_bytes());
+        println!("[StubPage] dumped to /tmp/stub-page.html ({} bytes)", page_html.len());
+    }
+
     let fingerprint = crate::fingerprint::fingerprint_script(&applied);
     let headers = crate::fingerprint::headers_json(&applied);
     // screen orientation flips with aspect ratio: landscape (90deg) if wider than tall, else portrait
     let device_metrics = format!(
-        "{{\"mobile\":true,\"width\":{},\"height\":{},\"deviceScaleFactor\":{},\"screenWidth\":{},\"screenHeight\":{},\"positionX\":0,\"positionY\":0,\"dontSetVisibleSize\":false,\"screenOrientation\":{{\"angle\":{},\"type\":{}}}}}",
+        "{{\"mobile\":{},\"width\":{},\"height\":{},\"deviceScaleFactor\":{},\"screenWidth\":{},\"screenHeight\":{},\"positionX\":0,\"positionY\":0,\"dontSetVisibleSize\":false,\"screenOrientation\":{{\"angle\":{},\"type\":{}}}}}",
+        if applied.mobile { "true" } else { "false" },
         applied.profile.width,
         applied.profile.height,
         applied.profile.device_pixel_ratio,
@@ -690,7 +697,12 @@ pub fn run_solve_on_cdp(
     );
 
     let user_agent_params = crate::fingerprint::user_agent_override_json(&applied);
-    let touch_params = "{\"enabled\":true,\"maxTouchPoints\":5}".to_string();
+    // 桌面 profile 不能开触控模拟，否则 navigator.maxTouchPoints 会暴露移动特征
+    let touch_params = if applied.mobile {
+        "{\"enabled\":true,\"maxTouchPoints\":5}".to_string()
+    } else {
+        "{\"enabled\":false}".to_string()
+    };
     let locale_params = "{\"locale\":\"en-US\"}".to_string();
     let timezone_params = format!("{{\"timezoneId\":{}}}", json::string(&device_timezone_id()));
     let emulated_media_params =
@@ -701,20 +713,56 @@ pub fn run_solve_on_cdp(
     let host_pattern = host_pattern_from_url(&request.url);
     let fetch_params = fetch_enable_params(request, &host_pattern);
     let enable_dom = should_enable_dom(request, timeout);
-    let mut setup_calls = vec![
-        ("Page.enable", "{}"),
-        ("Network.enable", "{}"),
-        ("Network.setCacheDisabled", &cache_params),
-        ("Emulation.setTouchEmulationEnabled", &touch_params),
-        ("Emulation.setLocaleOverride", &locale_params),
-        ("Emulation.setTimezoneOverride", &timezone_params),
-        ("Emulation.setEmulatedMedia", &emulated_media_params),
-        ("Network.setUserAgentOverride", &user_agent_params),
-        ("Network.setExtraHTTPHeaders", &extra_headers_params),
-        ("Emulation.setDeviceMetricsOverride", &device_metrics),
-        ("Page.addScriptToEvaluateOnNewDocument", &fingerprint_params),
-        ("Fetch.enable", &fetch_params),
-    ];
+    // 诊断开关：TURNSTILE_NO_EMU=metrics,ua,headers,fp,locale,tz,media,touch（或 all）
+    // 用来把「假页面 + 某一路 CDP 覆盖」的组合逐个排除
+    // 桩模式的默认值（实测结论）：关掉「UA 覆盖 + 额外请求头 + 指纹脚本」。
+    //   关掉 UA/headers 是必要的，但单独关不够；再关 fp 或 metrics 之一才能过 ——
+    //   这是叠加效应：假页面 + 一层层 CDP 身份覆盖会累积成可检测的不一致。
+    //   实测 ts-test-a：默认(full)=FAIL 30s，no=fp,ua,headers → PASS 5.3s。
+    // 真实页面模式不会走到这里（run_solve_on_cdp 一开始就分流了），IUAM 也不受影响。
+    let default_skip = if request.mode == "turnstile" {
+        "fp,ua,headers"
+    } else {
+        ""
+    };
+    let skip: Vec<String> = std::env::var("TURNSTILE_NO_EMU")
+        .unwrap_or_else(|_| default_skip.to_string())
+        .split(',')
+        .map(|item| item.trim().to_ascii_lowercase())
+        .filter(|item| !item.is_empty())
+        .collect();
+    let skip_all = skip.iter().any(|item| item == "all");
+    let want = |name: &str| !skip_all && !skip.iter().any(|item| item == name);
+
+    let mut setup_calls: Vec<(&'static str, &str)> = Vec::new();
+    setup_calls.push(("Page.enable", "{}"));
+    setup_calls.push(("Network.enable", "{}"));
+    setup_calls.push(("Network.setCacheDisabled", &cache_params));
+    if want("touch") {
+        setup_calls.push(("Emulation.setTouchEmulationEnabled", &touch_params));
+    }
+    if want("locale") {
+        setup_calls.push(("Emulation.setLocaleOverride", &locale_params));
+    }
+    if want("tz") {
+        setup_calls.push(("Emulation.setTimezoneOverride", &timezone_params));
+    }
+    if want("media") {
+        setup_calls.push(("Emulation.setEmulatedMedia", &emulated_media_params));
+    }
+    if want("ua") {
+        setup_calls.push(("Network.setUserAgentOverride", &user_agent_params));
+    }
+    if want("headers") {
+        setup_calls.push(("Network.setExtraHTTPHeaders", &extra_headers_params));
+    }
+    if want("metrics") {
+        setup_calls.push(("Emulation.setDeviceMetricsOverride", &device_metrics));
+    }
+    setup_calls.push(("Fetch.enable", &fetch_params));
+    if want("fp") {
+        setup_calls.push(("Page.addScriptToEvaluateOnNewDocument", &fingerprint_params));
+    }
     if enable_dom {
         setup_calls.insert(3, ("DOM.enable", "{}"));
     }
@@ -746,6 +794,29 @@ pub fn run_solve_on_cdp(
             .as_millis(),
     };
     let solve_started = Instant::now();
+
+    // 桩页诊断：假页面里挂件到底渲染成什么样（DEBUG 才打）
+    if request.mode == "turnstile" && std::env::var("DEBUG").is_ok() {
+        const PROBE: &str = r#"
+        (function(){
+          var d = document.querySelectorAll('.cf-turnstile');
+          var w = d.length ? d[0] : null;
+          return JSON.stringify({
+            api: !!(window.turnstile && window.turnstile.render),
+            widgets: d.length,
+            tokens: (window.__tsTokens || []).filter(function(t){return t && t.length > 10;}).length,
+            h: w ? Math.round(w.getBoundingClientRect().height) : -1,
+            html: w ? w.innerHTML.length : -1,
+            iframes: document.querySelectorAll('iframe').length,
+            ready: document.readyState
+          });
+        })()
+        "#;
+        match real_page_eval(cdp, PROBE, Duration::from_secs(3)) {
+            Ok(v) => println!("[StubPage] {}", v),
+            Err(e) => println!("[StubPage] probe failed: {}", e),
+        }
+    }
 
     let result = if request.mode == "turnstile" {
         solve_turnstile(
@@ -1717,8 +1788,12 @@ fn build_challenge_html(
             }
             options.push('}');
 
+            // 真实的 Turnstile 挂件就是 300x65。这里也固定成这个尺寸，两个原因：
+            // ① 尺寸真实，别让假页面的挂件拉成整页宽；
+            // ② 点击目标定位（find_turnstile_click_targets）靠的就是 290-310px 宽，
+            //    全宽的 div 它找不到，而 managed 模式的挂件是需要点击才能过的。
             widget_divs.push_str(&format!(
-                "<div id=\"cf-turnstile-{}-{}\" class=\"cf-turnstile\"></div>\n",
+                "<div id=\"cf-turnstile-{}-{}\" class=\"cf-turnstile\" style=\"width:300px;height:65px\"></div>\n",
                 i, attempt
             ));
             let render_call = format!(
