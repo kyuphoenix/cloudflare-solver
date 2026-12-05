@@ -149,7 +149,12 @@ impl ChromeWorker {
                 )
             })
             .unwrap_or(false);
-        let clean_profile = real_page_mode || minimal_flags_env;
+        // 默认极简：实测完整旗标集会让 Turnstile 从「静默签 token」变成「要求交互」。
+        // 需要旧行为设 TURNSTILE_FULL_FLAGS=1。
+        let full_flags = std::env::var("TURNSTILE_FULL_FLAGS")
+            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        let clean_profile = !full_flags || real_page_mode || minimal_flags_env;
 
         let mut args = vec![
             "--allow-pre-commit-input".to_string(),
@@ -197,9 +202,16 @@ impl ChromeWorker {
         // --disable-blink-features=AutomationControlled 是经典的可检测信号：
         // 它会让 navigator.webdriver 的取值路径和真实 Chrome 不同。
         // 独立探针一个都不加，所以留一个开关用来分离变量。
-        let no_extra_flags = std::env::var("TURNSTILE_NO_EXTRA_FLAGS")
+        // 默认**不追加**（实测反而更好）：
+        //   real 模式：靶站 A 5.4→5.8s（持平）、B 16.7→4.0s（快 4 倍）
+        //   桩模式：这组旗标 + CDP 覆盖叠加会让真 sitekey 拿不到 token
+        // 其中 --disable-blink-features=AutomationControlled 与 --hide-scrollbars
+        // 都是经典可检测信号（后者让 clientWidth == innerWidth）。
+        // 需要旧行为（比如要走自签证书的 MITM 代理）设 TURNSTILE_EXTRA_FLAGS=1。
+        let extra_flags = std::env::var("TURNSTILE_EXTRA_FLAGS")
             .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false);
+        let no_extra_flags = !extra_flags;
         if !no_extra_flags {
             args.extend([
                 "--disable-blink-features=AutomationControlled".to_string(),
