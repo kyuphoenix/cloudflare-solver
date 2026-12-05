@@ -1,47 +1,39 @@
-// 独立复现桩页面：不经过 solver，直接用 CDP 做一遍 Fetch 拦截 + 本地页面，
-// 看 window.turnstile / iframe 是否起来。用法: node tools/stub-probe.js <url> <sitekey>
+// 打桩探针：不经过 solver，直接用 CDP 复现「假页面 + Fetch 拦截 + fulfill api.js」，
+// 观测 window.turnstile / iframe / token 是否起来，以及 rch 请求是否返回。
+//
+// 用法: node tools/stub-probe.js <url> <sitekey> [action] [cdata]
+// env:  HEADLESS=0  有头（默认 headless=new）
+//       ITER=6      轮询次数（每次 2.5s）
+//       PROFILE_DIR 独立 user-data-dir
+//       TURNSTILE_JS  本地缓存的 api.js
+//
+// 注意：本探针连的是 browser 端再 attachToTarget，所以**所有页面域命令都必须带 sessionId**。
 const { spawn } = require('child_process');
+const fs = require('fs');
+const http = require('http');
 const WS = require('ws');
 
-const URL_ = process.argv[2] || 'https://cuttty.com/lFSRAlC';
-const SITEKEY = process.argv[3] || '0x4AAAAAAABnHbN4cNchLhd_';
+const URL_ = process.argv[2] || 'https://example.com/';
+const SITEKEY = process.argv[3] || '';
 const ACTION = process.argv[4] || '';
 const CDATA = process.argv[5] || '';
-const extra = (ACTION ? ',action:"' + ACTION + '"' : '') + (CDATA ? ',cData:"' + CDATA + '"' : '');
-console.log('[probe] sitekey=' + SITEKEY + ' action=' + (ACTION||'-') + ' cData=' + (CDATA||'-'));
-const CHROME = process.env.CHROME_BIN || '/opt/chromium-bin/chrome-linux64/chrome';
-const PORT = 9333;
+const JS_FILE = process.env.TURNSTILE_JS || '/tmp/turnstile-api.js';
+const ITER = Number(process.env.ITER || 6);
+const HEADED = process.env.HEADLESS === '0';
+const PORT = 9300 + Math.floor(Math.random() * 200);
+const PROFILE = process.env.PROFILE_DIR || `/tmp/spb-${process.pid}`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 (async () => {
-  const headed = process.env.HEADLESS === '0';
-  const args = ['--no-sandbox', `--remote-debugging-port=${PORT}`,
-    '--user-data-dir=' + (process.env.PROFILE_DIR || ('/tmp/stub-probe' + process.pid)), '--window-size=1380,1000', 'about:blank'];
-  if (!headed) args.unshift('--headless=new');
-  console.log('[probe] headed=' + headed);
-  const chrome = spawn(CHROME, args, { stdio: 'ignore', env: process.env });
-  await sleep(2500);
+  let js = '';
+  try { js = fs.readFileSync(JS_FILE, 'utf8'); }
+  catch (e) { console.log('[RESULT] token=0 render=0 reason=no-api-js'); process.exit(0); }
 
-  const targets = await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json();
-  const page = targets.find((t) => t.type === 'page');
-  const ws = new WS(page.webSocketDebuggerUrl);
-  const pending = new Map();
-  let id = 0;
-  const events = [];
-  ws.onmessage = (ev) => {
-    const msg = JSON.parse(ev.data);
-    if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
-    else if (msg.method) { events.push(msg); onEvent(msg); }
-  };
-  const call = (method, params = {}) => new Promise((res) => {
-    const mid = ++id; pending.set(mid, res); ws.send(JSON.stringify({ id: mid, method, params }));
-  });
-  await new Promise((r) => ws.onopen = r);
-
-  const PAGE_HTML = `<!DOCTYPE html><html><head><script>
+  const extra = (ACTION ? `,action:"${ACTION}"` : '') + (CDATA ? `,cData:"${CDATA}"` : '');
+  const PAGE = `<!DOCTYPE html><html><head><meta charset="utf-8"><title></title><script>
 window.__tsTokenPromise = new Promise(function(r){ window.__tsResolve = r; });
-window.__tsSetToken = function(t){ document.title='TOKEN:'+t; window.__tsResolve(t); };
+window.__tsSetToken = function(t){ document.title='TOKEN:'+t; window.__tsToken=t; window.__tsResolve(t); };
 window.__tsRender = function(){
   if (!window.turnstile || !window.turnstile.render) return setTimeout(window.__tsRender, 100);
   window.__tsWidget = window.turnstile.render('#c', { sitekey: '${SITEKEY}'${extra}, callback: window.__tsSetToken });
@@ -50,46 +42,139 @@ window.__tsRender = function(){
 <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=__tsRender&render=explicit" async defer></script>
 </body></html>`;
 
-  let fulfilledDoc = false, fulfilledJs = false, failedOther = 0;
-  function onEvent(msg) {
-    if (msg.method !== 'Fetch.requestPaused') return;
-    const p = msg.params;
+  const args = ['--no-sandbox', `--remote-debugging-port=${PORT}`,
+    `--user-data-dir=${PROFILE}`, '--window-size=1380,1000', 'about:blank'];
+  if (!HEADED) args.unshift('--headless=new');
+  const chrome = spawn(process.env.CHROME_BIN || '/opt/chromium-bin/chrome-linux64/chrome', args,
+    { stdio: 'ignore' });
+  const cleanup = () => { try { chrome.kill('SIGKILL'); } catch (e) {} };
+  process.on('exit', cleanup);
+
+  const getJson = (u) => new Promise((res) => http.get(u, (r) => {
+    let d = ''; r.on('data', (c) => (d += c)); r.on('end', () => res(d));
+  }).on('error', () => res('')));
+
+  let ver = null;
+  for (let i = 0; i < 120; i++) {
+    await sleep(200);
+    try { ver = JSON.parse(await getJson(`http://127.0.0.1:${PORT}/json/version`)); if (ver) break; } catch (e) {}
+  }
+  if (!ver) { console.log('[RESULT] token=0 render=0 reason=no-cdp'); cleanup(); process.exit(0); }
+
+  const ws = new WS(ver.webSocketDebuggerUrl);
+  let id = 0;
+  const pend = new Map();
+  const send = (m, p = {}, s) => new Promise((res, rej) => {
+    const mid = ++id;
+    if (s) pend.set(mid, { res, rej });
+    else pend.set(mid, { res: res, rej: () => {} });
+    ws.send(JSON.stringify({ id: mid, method: m, params: p, sessionId: s }));
+  });
+
+  let S = '';
+  let hitDoc = 0, hitJs = 0, hitRch = 0, rchStatus = null;
+
+  const b64 = (s) => Buffer.from(s).toString('base64');
+  const handlePaused = (p) => {
     const url = p.request.url;
-    const isDoc = p.resourceType === 'Document' && url.replace(/[?#].*$/, '').replace(/\/+$/, '').endsWith(URL_.replace(/[?#].*$/, '').replace(/\/+$/, ''));
-    const body = (txt, ct) => call('Fetch.fulfillRequest', {
-      requestId: p.requestId, responseCode: 200,
-      responseHeaders: [{ name: 'content-type', value: ct }],
-      body: Buffer.from(txt).toString('base64'),
-    });
-    console.log('[req]', p.resourceType, url.slice(0,110));
-    if (isDoc) { fulfilledDoc = true; body(PAGE_HTML, 'text/html'); }
-    else if (url.includes('challenges.cloudflare.com/turnstile') && url.includes('/api.js')) { fulfilledJs = true; body(TURNSTILE_JS, 'application/javascript'); }
-    else if (url.includes('challenges.cloudflare.com') || url.includes('/cdn-cgi/challenge-platform/')) call('Fetch.continueRequest', { requestId: p.requestId });
-    else { failedOther++; console.log('[fail]', url.slice(0,120)); call('Fetch.failRequest', { requestId: p.requestId, errorReason: 'Failed' }); }
-  }
+    const base = URL_.replace(/[?#].*$/, '').replace(/\/+$/, '');
+    const reqBase = url.split('?')[0].replace(/\/+$/, '');
+    const isDoc = p.resourceType === 'Document' && (reqBase === base || base.endsWith(reqBase));
 
-  const TURNSTILE_JS = require('fs').readFileSync('/tmp/turnstile-api.js', 'utf8');
-  console.log(`[probe] api.js len=${TURNSTILE_JS.length}`);
+    if (isDoc) {
+      hitDoc++;
+      send('Fetch.fulfillRequest', {
+        requestId: p.requestId, responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: 'text/html' }],
+        body: b64(PAGE),
+      }, S).catch(() => {});
+    } else if (url.includes('challenges.cloudflare.com/turnstile') && url.includes('/api.js')) {
+      hitJs++;
+      send('Fetch.fulfillRequest', {
+        requestId: p.requestId, responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: 'application/javascript' }],
+        body: b64(js),
+      }, S).catch(() => {});
+    } else if (url.includes('challenges.cloudflare.com')) {
+      if (url.includes('/cdn-cgi/challenge-platform/')) hitRch++;
+      send('Fetch.continueRequest', { requestId: p.requestId }, S).catch(() => {});
+    } else if (url.startsWith('chrome-extension://')) {
+      send('Fetch.continueRequest', { requestId: p.requestId }, S).catch(() => {});
+    } else {
+      send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'Failed' }, S).catch(() => {});
+    }
+  };
 
-  await call('Page.enable');
-  await call('Runtime.enable');
-  await call('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
-  await call('Page.navigate', { url: URL_ });
+  // 单一 message handler（上一版留了两个，事件被处理两遍）
+  ws.on('message', (raw) => {
+    let m;
+    try { m = JSON.parse(raw); } catch (e) { return; }
+    if (m.id && pend.has(m.id)) {
+      const p = pend.get(m.id); pend.delete(m.id);
+      if (m.error) p.rej(new Error(JSON.stringify(m.error))); else p.res(m.result);
+      return;
+    }
+    if (m.method === 'Fetch.requestPaused') handlePaused(m.params);
+    else if (m.method === 'Network.responseReceived') {
+      const r = m.params.response;
+      if (r && r.url && r.url.includes('/cdn-cgi/challenge-platform/')) rchStatus = r.status;
+    }
+  });
+  await new Promise((r) => (ws.onopen = r));
 
-  for (let i = 0; i < 12; i++) {
+  const t = await send('Target.createTarget', { url: 'about:blank' });
+  const att = await send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
+  S = att.sessionId;
+
+  await send('Page.enable', {}, S);
+  await send('Runtime.enable', {}, S);
+  await send('Network.enable', {}, S);
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, S);
+
+  const t0 = Date.now();
+  await send('Page.navigate', { url: URL_ }, S);
+
+  const ev = async (expr) => {
+    const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true }, S).catch(() => null);
+    return r && r.result ? r.result.value : '';
+  };
+
+  let tokenMs = 0, iframes = 0, bodyLen = -1, rendered = 0;
+  for (let i = 0; i < ITER; i++) {
     await sleep(2500);
-    const r = await call('Runtime.evaluate', {
-      expression: `JSON.stringify({title:document.title,ready:document.readyState,
-        ts: typeof window.turnstile, render: window.turnstile && typeof window.turnstile.render,
-        widget: typeof window.__tsWidget, iframes: document.querySelectorAll('iframe').length,
-        bodyLen: document.body ? document.body.innerHTML.length : -1})`,
-      returnByValue: true, timeout: 4000,
-    });
-    console.log(`[+${(i + 1) * 2.5}s] ${r.result && r.result.result ? r.result.result.value : JSON.stringify(r).slice(0, 200)}`);
-    if (r.result && r.result.result && /TOKEN:/.test(r.result.result.value)) { console.log('[probe] TOKEN 拿到'); break; }
+    const dump = await ev(`JSON.stringify({w:String(window.__tsWidget||''),tok:String(window.__tsToken||''),ifl:document.querySelectorAll('iframe').length,bl:document.body?document.body.innerHTML.length:-1})`);
+    if (!dump) continue;
+    let d;
+    try { d = JSON.parse(dump); } catch (e) { continue; }
+    if (d.w) rendered = 1;
+    iframes = d.ifl; bodyLen = d.bl;
+    if (d.tok) { tokenMs = Date.now() - t0; break; }
   }
-  const fin = await call('Runtime.evaluate', { expression: `JSON.stringify({iframes:document.querySelectorAll("iframe").length, bodyLen:document.body?document.body.innerHTML.length:-1, token:/TOKEN:/.test(document.title)})`, returnByValue: true });
-  console.log(`[RESULT] sitekey=${SITEKEY} headed=${headed} ${fin.result.result.value} doc=${fulfilledDoc} js=${fulfilledJs}`);
-  chrome.kill('SIGKILL');
+
+  // 拿到 token 后调 /verify，判断桩签出的 token 能否被服务端接受
+  // （尤其 site-B：会比对 action/cData）
+  let verify = '-', action = '', cdata = '', tokLen = 0;
+  if (tokenMs) {
+    const full = await ev(`String(window.__tsToken || '')`);
+    tokLen = full ? full.length : 0;
+    if (full && process.env.VERIFY !== '0') {
+      try {
+        const res = await fetch(new URL('/verify', URL_), {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ token: full }),
+        });
+        const j = await res.json();
+        verify = j.ok ? 1 : 0;
+        const sv = j.siteverify || {};
+        action = sv.action === undefined ? '' : String(sv.action);
+        cdata = sv.cdata === undefined ? '' : String(sv.cdata);
+        if (j.ok === false && sv['error-codes'] && sv['error-codes'].length)
+          verify = 'codes:' + sv['error-codes'].join('|');
+      } catch (e) { verify = 'err'; }
+    }
+  }
+
+  console.log(`[RESULT] token=${tokenMs ? 1 : 0} ms=${tokenMs} len=${tokLen} render=${rendered} verify=${verify} action=${JSON.stringify(action)} cdata=${JSON.stringify(cdata)} iframes=${iframes} bodyLen=${bodyLen} rch=${hitRch} rchStatus=${rchStatus === null ? '-' : rchStatus} doc=${hitDoc} js=${hitJs}`);
+  cleanup();
   process.exit(0);
 })();
