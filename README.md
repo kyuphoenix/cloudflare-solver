@@ -213,6 +213,10 @@ cookie jar 里读 `cf_clearance`。
 
 ## 环境变量
 
+> 排查记录、方法论、每个问题的根因与解法、以及已知限制，见
+> [`docs/turnstile-investigation.md`](docs/turnstile-investigation.md)。
+> 下次遇到「拿不到 token」先看那份文档的第 8 节排查顺序。
+
 全部可选，默认值即可开箱使用。`docker-compose.yml` 与 `.env.example` 里已列出全部变量（注释形式，
 取消注释即生效）。默认值编译进程序，不在镜像里，所以改 `docker-compose.yml` 不需要重新构建镜像。
 
