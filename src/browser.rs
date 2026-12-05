@@ -131,11 +131,25 @@ impl ChromeWorker {
         let enabled_features =
             "PdfOopif,NetworkService,NetworkServiceInProcess,WebRtcHideLocalIpsWithMdns";
 
-        // 真页面模式按"用户日常用 Chrome"来配：不关沙箱、不关 GPU、不动站点隔离。
-        // 这些旗标本来就是为了在 Linux 容器里跑而在 Windows 上无谓地降低了指纹真实度。
-        let clean_profile = std::env::var("TURNSTILE_PAGE_MODE")
+        // 极简旗标：按「用户日常用 Chrome」来配 —— 不关 GPU、不动站点隔离、不加一堆
+        // --disable-*。这些旗标本来就是为了在 Linux 容器里跑，但它们**叠加起来**会是一个
+        // 很强的自动化信号（实测：同一批 sitekey、同一出口 IP，完整旗标集下 Turnstile
+        // 从「静默签 token」变成「要求交互」）。
+        //
+        // 默认行为：real 页面模式自动开；其余模式用 TURNSTILE_MINIMAL_FLAGS=1 单独打开。
+        // 拆分这两个开关的目的就是能单变量测「桩路径 + 极简旗标」。
+        let real_page_mode = std::env::var("TURNSTILE_PAGE_MODE")
             .map(|value| value.eq_ignore_ascii_case("real"))
             .unwrap_or(false);
+        let minimal_flags_env = std::env::var("TURNSTILE_MINIMAL_FLAGS")
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false);
+        let clean_profile = real_page_mode || minimal_flags_env;
 
         let mut args = vec![
             "--allow-pre-commit-input".to_string(),
@@ -197,12 +211,11 @@ impl ChromeWorker {
                 "--enforce-webrtc-ip-permission-check".to_string(),
             ]);
         } else {
-            // 真页面模式必须显式固定窗口尺寸。不传 --window-size 时，Chrome 会用显示
-            // 服务器的默认大小（WSLg 上是 1265x1580，Xvfb 上又是另一个值），随后
+            // 窗口尺寸必须显式固定。不传 --window-size 时，Chrome 会用显示服务器的
+            // 默认大小（WSLg 上 1265x1580，Xvfb 上又另一个值），随后
             // Browser.setWindowBounds 又把它改成 1380x1000，两边互相拉扯，窗口在两个
             // 尺寸之间反复跳变。每一次 resize 都会让 Turnstile 挂件重新初始化，把已经
-            // 累积起来的点击状态打回 unsolved —— 日志里 win=1265x1580@32,74 与
-            // win=1265x1493@32,161 交替出现就是这个现象。
+            // 累积起来的点击状态打回 unsolved。
             // 注意：Chrome 的旗标格式是 WIDTH,HEIGHT（逗号），写成 1380x1000 会被静默忽略。
             let window = std::env::var("TURNSTILE_REAL_WINDOW")
                 .unwrap_or_else(|_| "1380x1000".to_string())

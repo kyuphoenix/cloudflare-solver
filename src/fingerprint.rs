@@ -33,6 +33,10 @@ pub struct ActiveProfile {
     pub user_agent: String,
     pub sec_ch_ua: String,
     pub sec_ch_ua_full_version_list: String,
+    /// true = 移动设备指纹（Android 竖屏）；false = 桌面指纹（Windows 横屏）。
+    /// 注意：桩路径（假页面）配移动指纹时，真 sitekey 拿不到 token，桌面指纹能拿到，
+    /// 所以这个开关是可测的、也被真实需要的。
+    pub mobile: bool,
 }
 
 pub fn load_profiles() -> Result<Vec<Profile>, String> {
@@ -99,31 +103,53 @@ pub fn applied_for_mode(
     browser_product: Option<&str>,
 ) -> Result<ActiveProfile, String> {
     let browser_chrome = browser_product.and_then(parse_chrome_version);
+    let (chrome_major, chrome_full) =
+        browser_chrome.unwrap_or_else(|| (148, "148.0.0.0".to_string()));
+
     if randomize {
         let (profile, _) = select_profile(None)?;
         let (chrome_major, chrome_full) = random_chrome_version();
         let android_major = 11 + pseudo_random_usize(5) as u32;
         let ua_model = profile.model.clone();
-        Ok(apply_profile(
+        return Ok(apply_profile(
             profile,
             ua_model,
             true,
             &chrome_full,
             chrome_major,
             android_major,
-        ))
-    } else {
-        let (chrome_major, chrome_full) =
-            browser_chrome.unwrap_or_else(|| (148, "148.0.0.0".to_string()));
-        Ok(apply_profile(
-            default_fingerprint_profile(),
-            "K".to_string(),
+            true,
+        ));
+    }
+
+    // TURNSTILE_DEVICE_PROFILE=desktop：桩路径（假页面）必须用桌面指纹。
+    // 实测同一个假页面 + 同一个真 sitekey：桌面 1380x1000 → 5s 拿到 token；
+    // 移动模拟（412x915 + Android UA）→ 挂件只停在 268 字节的空容器，永不签 token。
+    let desktop = std::env::var("TURNSTILE_DEVICE_PROFILE")
+        .map(|value| value.eq_ignore_ascii_case("desktop"))
+        .unwrap_or(false);
+    if desktop {
+        // Windows 10/11 都报 10.0.0，复用 android_major 这个位置作为 NT 版本号
+        return Ok(apply_profile(
+            desktop_fingerprint_profile(),
+            String::new(),
             false,
             &chrome_full,
             chrome_major,
-            16,
-        ))
+            10,
+            false,
+        ));
     }
+
+    Ok(apply_profile(
+        default_fingerprint_profile(),
+        "K".to_string(),
+        false,
+        &chrome_full,
+        chrome_major,
+        16,
+        true,
+    ))
 }
 
 fn random_chrome_version() -> (u32, String) {
@@ -164,12 +190,26 @@ fn apply_profile(
     chrome_full: &str,
     chrome_major: u32,
     android_major: u32,
+    mobile: bool,
 ) -> ActiveProfile {
-    let platform_version = format!("{}.0.0", android_major);
-    let user_agent = format!(
-        "Mozilla/5.0 (Linux; Android {}; {}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Mobile Safari/537.36",
-        android_major, ua_model, chrome_full
-    );
+    let (platform_version, user_agent) = if mobile {
+        (
+            format!("{}.0.0", android_major),
+            format!(
+                "Mozilla/5.0 (Linux; Android {}; {}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Mobile Safari/537.36",
+                android_major, ua_model, chrome_full
+            ),
+        )
+    } else {
+        (
+            // Windows 10/11 都报 10.0.0
+            format!("{}.0.0", android_major),
+            format!(
+                "Mozilla/5.0 (Windows NT {}.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Safari/537.36",
+                android_major, chrome_full
+            ),
+        )
+    };
 
     let sec_ch_ua = format!(
         "\"Chromium\";v=\"{}\", \"Google Chrome\";v=\"{}\", \"{}\";v=\"{}\"",
@@ -192,6 +232,7 @@ fn apply_profile(
         user_agent,
         sec_ch_ua,
         sec_ch_ua_full_version_list,
+        mobile,
     }
 }
 
@@ -211,11 +252,35 @@ fn default_fingerprint_profile() -> Profile {
     }
 }
 
+// 桌面 profile：桩路径（假页面）配移动指纹时，真 sitekey 拿不到 token
+// （实测 bodyLen 停在 268 = 只有容器），换成桌面指纹就能拿到。
+fn desktop_fingerprint_profile() -> Profile {
+    Profile {
+        name: "Windows Desktop".to_string(),
+        model: "".to_string(),
+        width: 1920,
+        height: 1080,
+        device_pixel_ratio: 1.0,
+        video_renderer:
+            "ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)".to_string(),
+        video_vendor: "Google Inc. (Intel)".to_string(),
+        oscpu: "Windows NT 10.0; Win64; x64".to_string(),
+        platform: "Win32".to_string(),
+        not_brand_name: "Not(A:Brand".to_string(),
+        not_brand_version: "99".to_string(),
+    }
+}
 pub fn headers_json(applied: &ActiveProfile) -> String {
     let mut fields = vec![
         ("sec-ch-ua", json::string(&applied.sec_ch_ua)),
-        ("sec-ch-ua-mobile", json::string("?1")),
-        ("sec-ch-ua-platform", json::string("\"Android\"")),
+        (
+            "sec-ch-ua-mobile",
+            json::string(if applied.mobile { "?1" } else { "?0" }),
+        ),
+        (
+            "sec-ch-ua-platform",
+            json::string(if applied.mobile { "\"Android\"" } else { "\"Windows\"" }),
+        ),
         ("user-agent", json::string(&applied.user_agent)),
         ("accept-language", json::string("en-US,en;q=0.9")),
     ];
@@ -248,7 +313,7 @@ pub fn user_agent_override_json(applied: &ActiveProfile) -> String {
     json::object(&[
         ("userAgent", json::string(&applied.user_agent)),
         ("acceptLanguage", json::string("en-US,en;q=0.9")),
-        ("platform", json::string("Android")),
+        ("platform", json::string(if applied.mobile { "Android" } else { "Win32" })),
         ("userAgentMetadata", user_agent_metadata_json(applied)),
     ])
 }
@@ -258,12 +323,12 @@ fn user_agent_metadata_json(applied: &ActiveProfile) -> String {
         ("brands", brands_json(applied)),
         ("fullVersionList", full_version_list_json(applied)),
         ("fullVersion", json::string(&applied.chrome_full)),
-        ("platform", json::string("Android")),
+        ("platform", json::string(if applied.mobile { "Android" } else { "Windows" })),
         ("platformVersion", json::string(&applied.platform_version)),
-        ("architecture", json::string("")),
+        ("architecture", json::string(if applied.mobile { "" } else { "x86" })),
         ("model", json::string(&applied.profile.model)),
-        ("mobile", "true".to_string()),
-        ("bitness", json::string("")),
+        ("mobile", if applied.mobile { "true" } else { "false" }.to_string()),
+        ("bitness", json::string(if applied.mobile { "" } else { "64" })),
         ("wow64", "false".to_string()),
     ])
 }
@@ -302,11 +367,11 @@ fn full_version_list_json(applied: &ActiveProfile) -> String {
 fn navigator_user_agent_data_json(applied: &ActiveProfile) -> String {
     json::object(&[
         ("brands", brands_json(applied)),
-        ("mobile", "true".to_string()),
-        ("platform", json::string("Android")),
+        ("mobile", if applied.mobile { "true" } else { "false" }.to_string()),
+        ("platform", json::string(if applied.mobile { "Android" } else { "Win32" })),
         ("platformVersion", json::string(&applied.platform_version)),
-        ("architecture", json::string("")),
-        ("bitness", json::string("")),
+        ("architecture", json::string(if applied.mobile { "" } else { "x86" })),
+        ("bitness", json::string(if applied.mobile { "" } else { "64" })),
         ("model", json::string(&applied.profile.model)),
         ("uaFullVersion", json::string(&applied.chrome_full)),
         ("fullVersion", json::string(&applied.chrome_full)),
@@ -318,10 +383,10 @@ fn navigator_user_agent_data_json(applied: &ActiveProfile) -> String {
 pub fn fingerprint_script(applied: &ActiveProfile) -> String {
     let history_len = 2 + pseudo_random_usize(4);
     // navigator.appVersion is the UA minus the leading "Mozilla/"
-    let app_version = format!(
-        "5.0 (Linux; Android {}; {}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{} Mobile Safari/537.36",
-        applied.android_major, applied.ua_model, applied.chrome_full
-    );
+    let app_version = match applied.user_agent.strip_prefix("Mozilla/") {
+        Some(rest) => rest.to_string(),
+        None => applied.user_agent.clone(),
+    };
 
     let js_template = include_str!("device.js");
     js_template

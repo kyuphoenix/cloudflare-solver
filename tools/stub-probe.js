@@ -31,7 +31,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   catch (e) { console.log('[RESULT] token=0 render=0 reason=no-api-js'); process.exit(0); }
 
   const extra = (ACTION ? `,action:"${ACTION}"` : '') + (CDATA ? `,cData:"${CDATA}"` : '');
-  const PAGE = `<!DOCTYPE html><html><head><meta charset="utf-8"><title></title><script>
+  const PAGEFILE = process.env.PAGE_FILE || '';
+  const PAGE = PAGEFILE ? fs.readFileSync(PAGEFILE, 'utf8') : `<!DOCTYPE html><html><head><meta charset="utf-8"><title></title><script>
 window.__tsTokenPromise = new Promise(function(r){ window.__tsResolve = r; });
 window.__tsSetToken = function(t){ document.title='TOKEN:'+t; window.__tsToken=t; window.__tsResolve(t); };
 window.__tsRender = function(){
@@ -129,6 +130,19 @@ window.__tsRender = function(){
   await send('Page.enable', {}, S);
   await send('Runtime.enable', {}, S);
   await send('Network.enable', {}, S);
+
+  // MOBILE=1：模拟 solver 那套移动设备指纹（竖屏 + Android UA），
+  // 用来判断「假页面 + 真实 sitekey」失败是不是移动模拟造成的
+  if (process.env.MOBILE === '1') {
+    const ua = 'Mozilla/5.0 (Linux; Android 14; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36';
+    await send('Network.setUserAgentOverride', { userAgent: ua, acceptLanguage: 'en-US,en;q=0.9', platform: 'Linux armv81' }, S).catch(() => {});
+    await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }, S).catch(() => {});
+    await send('Emulation.setDeviceMetricsOverride', {
+      mobile: true, width: 412, height: 915, deviceScaleFactor: 2.625,
+      screenWidth: 412, screenHeight: 915,
+    }, S).catch(() => {});
+    console.log('[probe] MOBILE emulation on');
+  }
   await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, S);
 
   const t0 = Date.now();
@@ -142,7 +156,13 @@ window.__tsRender = function(){
   let tokenMs = 0, iframes = 0, bodyLen = -1, rendered = 0;
   for (let i = 0; i < ITER; i++) {
     await sleep(2500);
-    const dump = await ev(`JSON.stringify({w:String(window.__tsWidget||''),tok:String(window.__tsToken||''),ifl:document.querySelectorAll('iframe').length,bl:document.body?document.body.innerHTML.length:-1})`);
+    // 兼容两种约定：独立探针的 __tsToken，和 solver 假页面的 __tsTokens / ts-response
+    const dump = await ev(`JSON.stringify({
+      w: String(window.__tsWidget || (window.__tsWidgetIds && window.__tsWidgetIds[0] && window.__tsWidgetIds[0][0]) || ''),
+      tok: String(window.__tsToken || ((window.__tsTokens || []).filter(function(t){return t && t.length > 10;})[0]) || (document.querySelector('input[name="ts-response"]') || {}).value || ''),
+      ifl: document.querySelectorAll('iframe').length,
+      bl: document.body ? document.body.innerHTML.length : -1
+    })`);
     if (!dump) continue;
     let d;
     try { d = JSON.parse(dump); } catch (e) { continue; }
