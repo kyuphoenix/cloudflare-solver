@@ -892,7 +892,7 @@ fn turnstile_click_probe_timeout(total_timeout: Duration) -> Duration {
     let millis = env::var("TURNSTILE_CLICK_TIMEOUT_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
+        .unwrap_or(8);
     Duration::from_millis(millis).min(total_timeout)
 }
 
@@ -997,6 +997,7 @@ const REAL_PAGE_JS_STATE: &str = r#"
   return (el.getAttribute('data-captcha') || '-') + '|el=' + Math.round(r.x) + ',' + Math.round(r.y) + ',' + Math.round(r.width) + ',' + Math.round(r.height)
     + '|iframe=' + (fr ? Math.round(fr.x) + ',' + Math.round(fr.y) + ',' + Math.round(fr.width) + ',' + Math.round(fr.height) : '-')
     + '|screen=' + offset + '|vv=' + vp + '|win=' + win + '|scroll=' + sc
+    + '|vis=' + document.visibilityState + '|focus=' + document.hasFocus()
     + '|nested=' + (nested.length ? nested.join(';') : 'none');
 })()
 "#;
@@ -1017,6 +1018,7 @@ const REAL_PAGE_JS_TOKEN: &str = r#"
 
 // cuttty 的「Continue with Ads」表单 action 指向本站路径，但没有 name=to 之类的标记，
 // 所以优先级：① action 与本页路径相同 ② 带 data-ladder-target / id 含 free ③ 第一个带 _token 的
+
 const REAL_PAGE_JS_SUBMIT: &str = r#"
 (() => {
   const forms = Array.prototype.slice.call(document.querySelectorAll('form'));
@@ -1039,6 +1041,21 @@ const REAL_PAGE_JS_SUBMIT: &str = r#"
   return 'submitted|' + (form.getAttribute('action') || '') + '|score=' + ranked[0][0];
 })()
 "#;
+
+/// 轮询 document.readyState 直到 interactive/complete。
+/// 不用 CDP 的 Page.domContentEventFired：那是一次性事件，被消费掉之后再等待只会白等到超时。
+fn real_page_wait_ready(cdp: &mut DevTools, deadline: Instant) -> bool {
+    const READY_PROBE: &str = "(() => document.readyState || 'loading')()";
+    while Instant::now() < deadline {
+        if let Ok(state) = real_page_eval(cdp, READY_PROBE, Duration::from_millis(1500)) {
+            if state.contains("interactive") || state.contains("complete") {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
+}
 
 fn real_page_eval(cdp: &mut DevTools, expression: &str, timeout: Duration) -> Result<String, String> {
     let value = evaluate_value_with_navigation_retry(cdp, expression, timeout)?;
@@ -1081,14 +1098,18 @@ fn solve_turnstile_real_page(
     let navigation_started = Instant::now();
     let navigate_params = format!("{{\"url\":{}}}", json::string(&request.url));
     cdp.call("Page.navigate", &navigate_params, timeout)?;
-    let _ = cdp.wait_for_event("Page.domContentEventFired", Duration::from_secs(25));
-    std::thread::sleep(Duration::from_millis(2500));
+    // 不要用 Page.domContentEventFired 等待：CDP 事件是一次性的，若在等待开始前就已
+    // 触发并被消费，wait_for_event 会一路干等到超时。原来这里能白等满 25s，把默认
+    // 29s 预算一口气吃光 —— 这就是"Windows 偶尔过、Linux 一直不过"的真身：一个竞态，
+    // 不是指纹。改为轮询 document.readyState，天然幂等。
+    real_page_wait_ready(cdp, Instant::now() + Duration::from_secs(12));
+    std::thread::sleep(Duration::from_millis(1200));
 
     // 新开的标签页可能被挤到窗口可视区外，Page.bringToFront 会把它变成活动页，
     // 否则 Input.dispatchMouseEvent 的坐标对不上真实可点区域
     if let Err(err) = cdp.call("Page.bringToFront", "{}", Duration::from_secs(5)) {
         if std::env::var("DEBUG").is_ok() {
-            println!("[RealPage] bringToFront failed: {}", err);
+            println!("[RealPage +{:>6}ms] bringToFront failed: {}", started_at.elapsed().as_millis(), err);
         }
     }
     std::thread::sleep(Duration::from_millis(300));
@@ -1107,13 +1128,21 @@ fn solve_turnstile_real_page(
         .unwrap_or_else(|| "{\"width\":1366,\"height\":900,\"deviceScaleFactor\":1,\"mobile\":false}".to_string());
     let _ = cdp.call("Emulation.setDeviceMetricsOverride", &viewport_params, Duration::from_secs(5));
 
-    // 真页面模式下窗口会被 Chrome 缩放挪动（1050x1001 @23,5 的变化会污染坐标），
-    // 顺手把窗口和视口尺寸对齐，让输入坐标系更稳定
-    let _ = cdp.call(
-        "Browser.setWindowBounds",
-        "{\"windowId\":1,\"bounds\":{\"width\":1380,\"height\":1000,\"windowState\":\"normal\"}}",
-        Duration::from_secs(3),
-    );
+    // 真页面模式下窗口会被 Chrome 缩放挪动（1050x1001 @23,5 的变化会污染坐标）。
+    // Browser.setWindowBounds 会在 WSLg / Xvfb 上把窗口随机挪走（实测 screen=
+    // 32,74 / 32,161 / 7,104 / 188,685 到处乱跳），每次挪动都触发 resize，
+    // 而 resize 会让 Turnstile 挂件重新初始化，把已累积的点击状态清零。
+    // 确需旧行为的可以设 TURNSTILE_REAL_SETBOUNDS=1。
+    let do_setbounds = std::env::var("TURNSTILE_REAL_SETBOUNDS")
+        .map(|value| value.trim() != "0")
+        .unwrap_or(true);
+    if do_setbounds {
+        let _ = cdp.call(
+            "Browser.setWindowBounds",
+            "{\"windowId\":1,\"bounds\":{\"width\":1380,\"height\":1000,\"windowState\":\"normal\"}}",
+            Duration::from_secs(3),
+        );
+    }
 
     let mut widget = String::new();
     let mut probe_until = Instant::now() + Duration::from_secs(8);
@@ -1128,11 +1157,11 @@ fn solve_turnstile_real_page(
     if widget.is_empty() {
         let outcome = real_page_eval(cdp, REAL_PAGE_JS_SUBMIT, Duration::from_secs(5)).unwrap_or_default();
         if std::env::var("DEBUG").is_ok() {
-            println!("[RealPage] submit -> {}", outcome);
+            println!("[RealPage +{:>6}ms] submit -> {}", started_at.elapsed().as_millis(), outcome);
         }
         if outcome.starts_with("submitted") {
-            let _ = cdp.wait_for_event("Page.domContentEventFired", Duration::from_secs(25));
-            std::thread::sleep(Duration::from_millis(900));
+            real_page_wait_ready(cdp, Instant::now() + Duration::from_secs(12));
+            std::thread::sleep(Duration::from_millis(600));
             probe_until = Instant::now() + Duration::from_secs(15);
             while widget.is_empty() && Instant::now() < probe_until && Instant::now() < deadline {
                 widget = real_page_eval(cdp, REAL_PAGE_JS_WIDGET, Duration::from_secs(5)).unwrap_or_default();
@@ -1150,10 +1179,19 @@ fn solve_turnstile_real_page(
     }
     if std::env::var("DEBUG").is_ok() {
         let frames = real_page_eval(cdp, REAL_PAGE_JS_FRAMES, Duration::from_secs(5)).unwrap_or_default();
-        println!("[RealPage] frames(before clicks) {}", frames);
+        println!("[RealPage +{:>6}ms] frames(before clicks) {}", started_at.elapsed().as_millis(), frames);
     }
 
     let mut clicks: u32 = 0;
+    // 点击预算。cuttty 这类「Continue with Ads」落地页是 invisible Turnstile（全程
+    // iframe=-），鼠标点击不但无效，还会命中页面上的广告链接：实测一下点把窗口
+    // 高度从 1000 变成 913（顶部冒出 infobar）、屏幕偏移 74→161、visibilityState
+    // 由 visible 变 hidden —— 自己被切到后台，Turnstile 就永远只回 interactive。
+    // 想恢复点击把 TURNSTILE_REAL_MAX_CLICKS 调大即可。
+    let max_clicks = env::var("TURNSTILE_REAL_MAX_CLICKS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
     while Instant::now() < deadline {
         if crate::shutdown::is_requested() {
             return Err("shutdown requested".to_string());
@@ -1188,9 +1226,21 @@ fn solve_turnstile_real_page(
         if !current.is_empty() {
             widget = current;
         }
+
+        // 挂件还在初始化（loading）时点击毫无意义，甚至会打断它。先等它离开 loading。
+        let _state = real_page_eval(cdp, REAL_PAGE_JS_STATE, Duration::from_millis(1500)).unwrap_or_default();
+        let caption = _state.split('|').next().unwrap_or("").trim().to_ascii_lowercase();
+        if caption == "loading" || caption.is_empty() {
+            std::thread::sleep(Duration::from_millis(400));
+            continue;
+        }
+        if clicks >= max_clicks {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
         if clicks < 3 && std::env::var("DEBUG").is_ok() {
             let state = real_page_eval(cdp, REAL_PAGE_JS_STATE, Duration::from_secs(5)).unwrap_or_default();
-            println!("[RealPage] state={} widget=\"{}\"", state, widget);
+            println!("[RealPage +{:>6}ms] state={} widget=\"{}\"", started_at.elapsed().as_millis(), state, widget);
         }
         if let Some((x, y, width)) = real_page_xyp(&widget) {
             let nanos = std::time::SystemTime::now()
@@ -1207,7 +1257,8 @@ fn solve_turnstile_real_page(
             let target_y = y + offset + jitter_y;
             if std::env::var("DEBUG").is_ok() {
                 println!(
-                    "[RealPage] click #{} widget=({:.0},{:.0} w{:.0}) input=({:.1},{:.1}) clicksDone={}",
+                    "[RealPage +{:>6}ms] click #{} widget=({:.0},{:.0} w{:.0}) input=({:.1},{:.1}) clicksDone={}",
+                    started_at.elapsed().as_millis(),
                     clicks + 1,
                     x,
                     y,
@@ -1223,19 +1274,28 @@ fn solve_turnstile_real_page(
                 x + width / 2.0,
                 y + 70.0
             );
-            let _ = cdp.call("Input.dispatchMouseEvent", &approach, Duration::from_secs(5));
+            let t_approach = Instant::now();
+            let approach_r = cdp.call("Input.dispatchMouseEvent", &approach, Duration::from_secs(5));
+            if std::env::var("DEBUG").is_ok() {
+                println!(
+                    "[RealPage +{:>6}ms] approach took {}ms err={:?}",
+                    started_at.elapsed().as_millis(),
+                    t_approach.elapsed().as_millis(),
+                    approach_r.as_ref().err()
+                );
+            }
             let backfill = format!(
                 "[RealPage] frames(before click {})",
                 clicks + 1
             );
             if clicks < 1 && std::env::var("DEBUG").is_ok() {
                 let frames = real_page_eval(cdp, REAL_PAGE_JS_FRAMES, Duration::from_secs(5)).unwrap_or_default();
-                println!("{} {}", backfill, frames);
+                println!("[RealPage +{:>6}ms] {} {}", started_at.elapsed().as_millis(), backfill, frames);
             }
             let pressed = cdp.click(target_x, target_y, Duration::from_secs(5));
             if std::env::var("DEBUG").is_ok() {
                 if let Err(err) = &pressed {
-                    println!("[RealPage] click error: {}", err);
+                    println!("[RealPage +{:>6}ms] click error: {}", started_at.elapsed().as_millis(), err);
                 }
             }
             clicks += 1;
@@ -1244,15 +1304,39 @@ fn solve_turnstile_real_page(
             std::thread::sleep(Duration::from_millis(250));
             let probe = real_page_eval(cdp, REAL_PAGE_JS_STATE, Duration::from_secs(5)).unwrap_or_default();
             if std::env::var("DEBUG").is_ok() {
-                println!("[RealPage] afterClick state={}", probe);
+                println!("[RealPage +{:>6}ms] afterClick state={}", started_at.elapsed().as_millis(), probe);
                 if clicks <= 3 {
                     let frames = real_page_eval(cdp, REAL_PAGE_JS_FRAMES, Duration::from_secs(5)).unwrap_or_default();
-                    println!("[RealPage] afterClick frames={}", frames);
+                    println!("[RealPage +{:>6}ms] afterClick frames={}", started_at.elapsed().as_millis(), frames);
                 }
             }
         }
-        // 第一下之后给 CF 一点时间判定，之后每轮只等 700ms 再看 token
-        std::thread::sleep(Duration::from_millis(if clicks <= 1 { 700 } else { 700 }));
+        // 点完就等：Turnstile 的判定是异步的，几百毫秒连发只会把挂件反复重置。
+        // 这里给一次点击最多 8s 的判定窗口。
+        //
+        // 最关键的一步：cuttty 的点击会命中 target=_blank 广告链接（用户手势触发的
+        // 新标签拦不住），新标签抢走前台 → 本页 document.visibilityState 变 hidden →
+        // Turnstile 暂停验算，状态就永远停在 interactive。所以点完必须把本页抢回前台，
+        // 并在等待期间持续纠正（日志实证：vis=hidden 与 vis=visible 交替出现）。
+        let _ = cdp.call("Page.bringToFront", "{}", Duration::from_secs(3));
+        let mut last_refront = Instant::now();
+        // 判定窗按点击前的状态分流：只有真正 interactive 的那一下值得等满 8 秒让 CF
+        // 算完；挂件还没起来（unsolved / loading）时 8 秒纯属白等 —— 冷启动那次就是
+        // 4 次点击各烧 8 秒，51 秒后才等到 interactive，点击预算已经被耗光。
+        let settle_secs = if caption == "interactive" { 8 } else { 2 };
+        let settle_until = std::cmp::min(Instant::now() + Duration::from_secs(settle_secs), deadline);
+        while Instant::now() < settle_until {
+            std::thread::sleep(Duration::from_millis(900));
+            if let Ok(tok) = real_page_eval(cdp, REAL_PAGE_JS_TOKEN, Duration::from_millis(1200)) {
+                if tok.len() > 20 {
+                    break;
+                }
+            }
+            if last_refront.elapsed() >= Duration::from_secs(2) {
+                let _ = cdp.call("Page.bringToFront", "{}", Duration::from_secs(3));
+                last_refront = Instant::now();
+            }
+        }
     }
 
     Err(format!(

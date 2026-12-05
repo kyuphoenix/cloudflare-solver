@@ -131,6 +131,12 @@ impl ChromeWorker {
         let enabled_features =
             "PdfOopif,NetworkService,NetworkServiceInProcess,WebRtcHideLocalIpsWithMdns";
 
+        // 真页面模式按"用户日常用 Chrome"来配：不关沙箱、不关 GPU、不动站点隔离。
+        // 这些旗标本来就是为了在 Linux 容器里跑而在 Windows 上无谓地降低了指纹真实度。
+        let clean_profile = std::env::var("TURNSTILE_PAGE_MODE")
+            .map(|value| value.eq_ignore_ascii_case("real"))
+            .unwrap_or(false);
+
         let mut args = vec![
             "--allow-pre-commit-input".to_string(),
             "--disable-background-networking".to_string(),
@@ -145,7 +151,6 @@ impl ChromeWorker {
             "--disable-hang-monitor".to_string(),
             "--disable-infobars".to_string(),
             "--disable-ipc-flooding-protection".to_string(),
-            "--disable-popup-blocking".to_string(),
             "--disable-prompt-on-repost".to_string(),
             "--disable-renderer-backgrounding".to_string(),
             "--disable-renderer-accessibility".to_string(),
@@ -174,13 +179,6 @@ impl ChromeWorker {
         args.push("--disable-extensions".to_string());
         args.push("about:blank".to_string());
 
-        // 真页面模式按"用户日常用 Chrome"来配：不关沙箱、不关 GPU、不动站点隔离。
-        // 这些旗标本来就是为了在 Linux 容器里跑而在 Windows 上无谓地降低了指纹真实度
-        // （Windows 上 Chrome 会直接提示"不受支持的命令行标记"）。
-        let clean_profile = std::env::var("TURNSTILE_PAGE_MODE")
-            .map(|value| value.eq_ignore_ascii_case("real"))
-            .unwrap_or(false);
-
         args.extend([
             "--disable-blink-features=AutomationControlled".to_string(),
             "--ignore-certificate-errors".to_string(),
@@ -198,6 +196,19 @@ impl ChromeWorker {
                 "--disable-accelerated-2d-canvas".to_string(),
                 "--enforce-webrtc-ip-permission-check".to_string(),
             ]);
+        } else {
+            // 真页面模式必须显式固定窗口尺寸。不传 --window-size 时，Chrome 会用显示
+            // 服务器的默认大小（WSLg 上是 1265x1580，Xvfb 上又是另一个值），随后
+            // Browser.setWindowBounds 又把它改成 1380x1000，两边互相拉扯，窗口在两个
+            // 尺寸之间反复跳变。每一次 resize 都会让 Turnstile 挂件重新初始化，把已经
+            // 累积起来的点击状态打回 unsolved —— 日志里 win=1265x1580@32,74 与
+            // win=1265x1493@32,161 交替出现就是这个现象。
+            // 注意：Chrome 的旗标格式是 WIDTH,HEIGHT（逗号），写成 1380x1000 会被静默忽略。
+            let window = std::env::var("TURNSTILE_REAL_WINDOW")
+                .unwrap_or_else(|_| "1380x1000".to_string())
+                .replace('x', ",")
+                .replace('X', ",");
+            args.push(format!("--window-size={}", window));
         }
 
         // 沙箱相关的旗标只有 Linux 需要；Windows 上带 --no-sandbox 会弹安全提示。
@@ -563,17 +574,27 @@ impl DevTools {
     // three separate Input.dispatchMouseEvent calls like a human pointer would
     // generate (move, press, hold, release)
     pub(crate) fn click(&mut self, x: f64, y: f64, timeout: Duration) -> Result<(), String> {
+        let dbg = std::env::var("DEBUG").is_ok();
+        let t0 = Instant::now();
         let move_params = format!(
             "{{\"type\":\"mouseMoved\",\"modifiers\":0,\"buttons\":0,\"button\":\"none\",\"x\":{},\"y\":{}}}",
             x, y
         );
-        self.call("Input.dispatchMouseEvent", &move_params, timeout)?;
+        let r = self.call("Input.dispatchMouseEvent", &move_params, timeout);
+        if dbg {
+            println!("[Input +{:>6}ms] mouseMoved({},{}) -> {:?}", t0.elapsed().as_millis(), x, y, r.as_ref().err());
+        }
+        r?;
 
         let press_params = format!(
             "{{\"type\":\"mousePressed\",\"modifiers\":0,\"clickCount\":1,\"buttons\":1,\"button\":\"left\",\"x\":{},\"y\":{}}}",
             x, y
         );
-        self.call("Input.dispatchMouseEvent", &press_params, timeout)?;
+        let r = self.call("Input.dispatchMouseEvent", &press_params, timeout);
+        if dbg {
+            println!("[Input +{:>6}ms] mousePressed -> {:?}", t0.elapsed().as_millis(), r.as_ref().err());
+        }
+        r?;
 
         // jittery press-to-release hold, 50-99ms, so the dwell time isn't a constant
         let nanos = SystemTime::now()
@@ -586,7 +607,11 @@ impl DevTools {
             "{{\"type\":\"mouseReleased\",\"modifiers\":0,\"clickCount\":1,\"buttons\":0,\"button\":\"left\",\"x\":{},\"y\":{}}}",
             x, y
         );
-        self.call("Input.dispatchMouseEvent", &release_params, timeout)?;
+        let r = self.call("Input.dispatchMouseEvent", &release_params, timeout);
+        if dbg {
+            println!("[Input +{:>6}ms] mouseReleased -> {:?}", t0.elapsed().as_millis(), r.as_ref().err());
+        }
+        r?;
 
         Ok(())
     }
