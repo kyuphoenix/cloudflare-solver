@@ -43,7 +43,7 @@ PORT=460 N=10 URL=https://example.com SITEKEY=0x... bash tools/ltest2.sh
 - `site-b` —— 带 `action` + `cData` 且服务端强校验
 
 用途：把「打桩失败是站特殊 / 环境 / 参数」这三种可能拆开，且**反复打不会污染自己的出口 IP**。
-部署与实验矩阵见 `test-sites/README.md`，部署后先跑 `node tools/test-sites/check.mjs <worker地址>` 自检。
+部署与实验矩阵见 `test-sites/README.md`；矩阵实测结果见 `test-sites/RESULTS-matrix.md`，部署后先跑 `node tools/test-sites/check.mjs <worker地址>` 自检。
 
 ## 已知坑
 

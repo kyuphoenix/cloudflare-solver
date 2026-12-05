@@ -1,0 +1,81 @@
+# 矩阵实验结果（2026-12-05）
+
+打桩 vs 真页面 × 靶站 A/B × headless/headed。
+
+**方法**：每格 3 次、**轮转交错**执行（第 1 轮跑完 10 个格再跑第 2 轮），
+让时间轴上的 CF 降级对所有格均匀作用，不偏袒先跑的格。`ITER=6`（每格最多 15s 判定）。
+打桩探针用极简旗标（仅 `--no-sandbox --window-size`，headed 时去掉 `--headless=new`）。
+
+## 主矩阵（10 格 × 3 次，共 30 次运行）
+
+| cell | render | token | verify | 耗时 ms |
+| --- | --- | --- | --- | --- |
+| `real-A-headed` | 3/3 | **3/3** | 3/3 | 7913 / 8397 / 8481 |
+| `real-A-headless` | 3/3 | **0/3** | — | — |
+| `real-B-headed` | 3/3 | **3/3** | 3/3 | 5607 / 8108 / 10842 |
+| `real-B-headless` | 3/3 | **0/3** | — | — |
+| `stub-A-headed` | 3/3 | **3/3** | — | 7578 / 7623 / 10095 |
+| `stub-A-headless` | 3/3 | **0/3** | — | — |
+| `stub-B-headed`（带 action+cData） | 3/3 | **3/3** | — | 5096 / 7606 / 7574 |
+| `stub-B-headless` | 3/3 | **0/3** | — | — |
+| `stubB2-headed`（不带 action/cData） | 3/3 | **3/3** | — | 5190 / 7558 / 7580 |
+| `stubB2-headless` | 3/3 | **0/3** | — | — |
+
+**headless 合计 0/15，headed 合计 15/15。零例外。**
+
+## 补测：action / cData 影响哪一步（site-B，服务端强校验）
+
+| 打桩时传的 | token | `/verify` | siteverify 回传 |
+| --- | --- | --- | --- |
+| 不传 action/cData | **3/3 拿到** | **0/3 通过** | `action:""` `cdata:""` |
+| `action=test-login` `cdata=trace-v1` | **3/3 拿到** | **3/3 通过** | `action:"test-login"` `cdata:"trace-v1"` |
+
+## 结论
+
+### 1. 站点不特殊，headless 才是决定因素
+
+同一套探针、同一批 sitekey、同一个出口 IP、轮转交错：
+
+- **headless → 15 格全部拿不到 token**（打桩和真页面都一样）
+- **headed → 15 格全部拿到 token**
+
+所以之前「cuttty 这个站特殊」的判断**没有依据**。cuttty headed 打桩只有 2/6，
+更可能是它自己的站点信誉/广告页干扰，不是「打桩原理不通」。
+
+### 2. 打桩完全可行，包括真 sitekey
+
+headed 下打桩在 A 站、B 站都是 3/3，token 773–816 字符，**5–10 秒，零点击**。
+此前「打桩对真 key 不行」的判断撤回。
+
+### 3. action / cData 只影响站点校验，不影响 token 签发
+
+B 站不传 action/cData 时，token **照样签得出来**（3/3），但 `/verify` 全拒。
+所以「桩必须知道正确 action/cData」这件事，取决于目标站点是否校验，
+与 CF 是否签发无关。
+
+### 4. 更正：`rch` 请求一直返回 200
+
+全部 30+ 次运行里 `rchStatus=200` 都成立 —— **不是「不返回」**。
+差别在返回内容：headless 下 `bodyLen` 只有 268（仅容器），headed 下涨到 1041–1084。
+此前「rch 卡住不返回」的结论是错的（当时只在等 `[req]` 出现，没读状态码）。
+
+headless 下真实挂件还会明确走到别的分支：
+
+| cell | `__tsEvents` |
+| --- | --- |
+| `real-A-headless` | `render,error`（挂件报错） |
+| `real-B-headless` | `render,before-interactive`（要求交互） |
+| 所有 headed | `render,token` |
+
+## 由此得到的两条硬约束
+
+1. **真页面模式绝不能跑 headless** —— 与 solver 现状一致（`HEADLESS=0`，95% / 26s）。
+2. **打桩模式可以复活，但必须 headed + 极简旗标**。目前 `clean_profile`（极简旗标）
+   被硬绑在 `TURNSTILE_PAGE_MODE=real` 上，桩路径用不到，这是下一步要解的耦。
+
+## 还没回答的
+
+- 靶场很轻（无广告、无站点信誉包袱）。cuttty headed 打桩 2/6 是否纯信誉问题，尚未验证。
+- solver 那 ~45 个 `--disable-*` 旗标在 **headed** 下是否也会把 CF 推向 interactive？
+  探针用的是极简旗标、5.6–8.5s 零点击；solver real 模式要 26s 且点 3 次。
+  这个差距很可能就是旗标造成的 —— 下一个该测的单变量。
