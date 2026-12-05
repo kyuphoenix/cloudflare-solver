@@ -79,3 +79,41 @@ headless 下真实挂件还会明确走到别的分支：
 - solver 那 ~45 个 `--disable-*` 旗标在 **headed** 下是否也会把 CF 推向 interactive？
   探针用的是极简旗标、5.6–8.5s 零点击；solver real 模式要 26s 且点 3 次。
   这个差距很可能就是旗标造成的 —— 下一个该测的单变量。
+
+---
+
+# Docker（容器内 headed via Xvfb）验证
+
+镜像：`debian:bookworm-slim` + Chrome for Testing 158 + `xvfb`，由 `docker/entrypoint.sh`
+在 `HEADLESS=0` 时自动起虚拟屏幕（默认 `XVFB_SCREEN=1920x1080x24`，`DISPLAY=:99`）。
+
+WSL2 Debian 13，Docker 26.1.5，`docker build --network host`（bridge 下载大文件会断）。
+
+| 容器模式 | 站 | 结果 |
+| --- | --- | --- |
+| `HEADLESS=0` + `TURNSTILE_PAGE_MODE=real`（Xvfb） | ts-test-a | **PASS 4.9s / 4.1s** |
+| `HEADLESS=0` + `TURNSTILE_PAGE_MODE=real`（Xvfb） | ts-test-b | **PASS 16.4s** |
+| `HEADLESS=1` | ts-test-a | **FAIL 90s**（8 clicks） |
+
+结论：**容器里 headed + Xvfb 与 WSL 原生 headed 行为一致**，headless 容器仍然拿不到 token。
+所以「headless 收不到 token」不是 WSLg 的特性，而是 headless 本身的问题，Xvfb 能替代真实显示器。
+
+## 期间修掉的两个真 bug
+
+1. **`TURNSTILE_REAL_MAX_CLICKS` 默认值误写成 0**
+   `clicks >= max_clicks` 恒成立 → 循环每轮直接 `continue`，**一次点击都不会发生**，
+   必然卡到超时。表现就是 `token not issued before timeout (0 clicks)`。
+   此前的 95% 是启动脚本里显式传了 `TURNSTILE_REAL_MAX_CLICKS=8` 才成立的，默认值是坏的。
+   已改为默认 8。
+
+2. **点击对「自动签发」的挂件有害**
+   靶站 A/B 在 0 点击下 3-12s 就签 token，而 solver 连点 8 次反而拿不到。
+   新增 `TURNSTILE_REAL_PASSIVE_MS`（默认 15000）：先静等只看 token，
+   过了窗口还没 token 才动鼠标。修后 A 9.9s、B 32.7s 均通过。
+
+## 当前默认行为
+
+- `HEADLESS` 默认**关闭**（有头）。headless 会把 Turnstile 推向「要求交互」——
+  实测 headless 0/15、headed 15/15。
+- `TURNSTILE_REAL_PASSIVE_MS=15000`：先被动等，不上来就点。
+- `TURNSTILE_REAL_MAX_CLICKS=8`：被动窗过期后的点击预算。

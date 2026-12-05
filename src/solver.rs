@@ -1187,11 +1187,13 @@ fn solve_turnstile_real_page(
     // iframe=-），鼠标点击不但无效，还会命中页面上的广告链接：实测一下点把窗口
     // 高度从 1000 变成 913（顶部冒出 infobar）、屏幕偏移 74→161、visibilityState
     // 由 visible 变 hidden —— 自己被切到后台，Turnstile 就永远只回 interactive。
-    // 想恢复点击把 TURNSTILE_REAL_MAX_CLICKS 调大即可。
+    // 想关掉点击（或调大预算）用 TURNSTILE_REAL_MAX_CLICKS 覆盖。
+    // 注意默认值必须是 8：写成 0 会让 `clicks >= max_clicks` 恒成立，
+    // 循环每轮直接 continue，一次点击都不会发生 —— 那是「永远卡到超时」的元凶。
     let max_clicks = env::var("TURNSTILE_REAL_MAX_CLICKS")
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+        .unwrap_or(8);
     while Instant::now() < deadline {
         if crate::shutdown::is_requested() {
             return Err("shutdown requested".to_string());
@@ -1227,10 +1229,34 @@ fn solve_turnstile_real_page(
             widget = current;
         }
 
+        // ===== 被动优先窗口 =====
+        // 有些挂件（invisible / 非交互配置）提交后 CF 自己就签 token，根本不需要点击；
+        // 这种场景下点击是**有害**的：会把 CF 正在做的验算重置掉。
+        // 实测靶站 A/B 在 0 点击下 3-10s 就拿到 token，而 solver 连点 8 次反而拿不到。
+        // 所以先静等 TURNSTILE_REAL_PASSIVE_MS（默认 15s）只看 token，
+        // 过了窗口还没 token 才动鼠标（cuttty 那种需要交互的站点走这条）。
+        let passive_ms = env::var("TURNSTILE_REAL_PASSIVE_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(15_000);
+        if started_at.elapsed() < Duration::from_millis(passive_ms) {
+            std::thread::sleep(Duration::from_millis(400));
+            continue;
+        }
+
         // 挂件还在初始化（loading）时点击毫无意义，甚至会打断它。先等它离开 loading。
-        let _state = real_page_eval(cdp, REAL_PAGE_JS_STATE, Duration::from_millis(1500)).unwrap_or_default();
+        let state_result = real_page_eval(cdp, REAL_PAGE_JS_STATE, Duration::from_millis(1500));
+        if std::env::var("DEBUG").is_ok() {
+            if let Err(err) = &state_result {
+                println!("[RealPage +{:>6}ms] state eval FAILED: {}", started_at.elapsed().as_millis(), err);
+            }
+        }
+        let _state = state_result.unwrap_or_default();
         let caption = _state.split('|').next().unwrap_or("").trim().to_ascii_lowercase();
         if caption == "loading" || caption.is_empty() {
+            if std::env::var("DEBUG").is_ok() && clicks == 0 && started_at.elapsed().as_millis() < 4000 {
+                println!("[RealPage +{:>6}ms] 状态为空，等待（state=\"{}\"）", started_at.elapsed().as_millis(), _state);
+            }
             std::thread::sleep(Duration::from_millis(400));
             continue;
         }

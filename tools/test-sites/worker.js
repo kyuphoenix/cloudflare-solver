@@ -66,7 +66,7 @@ function page(cfg) {
          background: #eef1f5; color: #55606f; margin-bottom: 18px; }
   .meta { font-size: 13px; color: #55606f; line-height: 1.9; margin-bottom: 20px; }
   .meta code { background: #eef1f5; padding: 1px 5px; border-radius: 4px; }
-  #widget { margin: 18px 0; min-height: 70px; }
+  #turnstile-container { margin: 18px 0; min-height: 70px; }
   button { font-size: 14px; padding: 9px 18px; border-radius: 7px; border: 1px solid #cfd6df;
            background: #14161a; color: #fff; cursor: pointer; }
   button:disabled { opacity: .45; cursor: not-allowed; }
@@ -88,7 +88,11 @@ function page(cfg) {
     &nbsp;&middot;&nbsp; cData <code>${cfg.enforceCdata ? '是' : '否'}</code>
   </div>
 
-  <div id="widget"></div>
+  <div id="turnstile-container" class="cf-turnstile"
+       data-sitekey="${esc(cfg.sitekey)}"
+       data-theme="${esc(cfg.theme)}"
+       data-language="${esc(cfg.language)}"
+       data-appearance="${esc(cfg.appearance)}"></div>
 
   <form id="f" method="post" action="/verify">
     <input type="hidden" id="cf-turnstile-response" name="cf-turnstile-response" value="">
@@ -125,7 +129,7 @@ function page(cfg) {
     opts['expired-callback'] = function () { log('expired', ''); };
     opts['before-interactive-callback'] = function () { log('before-interactive', ''); };
     opts['after-interactive-callback'] = function () { log('after-interactive', ''); };
-    window.__tsWidget = window.turnstile.render('#widget', opts);
+    window.__tsWidget = window.turnstile.render('#turnstile-container', opts);
     log('render', String(window.__tsWidget));
   };
 

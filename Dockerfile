@@ -39,7 +39,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libnss3 libnspr4 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 libcups2 libdrm2 \
     libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 \
     libcairo2 libasound2 libxshmfence1 libx11-xcb1 libxkbcommon0 \
+    xvfb libx11-6 libxext6 libxrender1 libxtst6 libxi6 libxss1 libxcursor1 libxinerama1 \
+    libgl1 libegl1 libglx-mesa0 \
     && rm -rf /var/lib/apt/lists/*
+
+# 有头（headed）模式所需：xvfb 提供虚拟 X server，其余是 Chrome 的 X/GL 依赖。
+# 实测 headless 拿不到 Turnstile token（0/15 vs headed 15/15），所以容器默认走有头，
+# 由 entrypoint 自动起 Xvfb。
 
 WORKDIR /app
 
@@ -64,15 +70,21 @@ RUN set -eux; \
         | head -n1 || true)"; \
       echo "==> Chrome for Testing (${arch}): ${url:-no build published}"; \
       if [ -n "$url" ]; then \
-        curl -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
-          -o /tmp/chrome.zip "$url"; \
-        mkdir -p /tmp/chrome-dl; \
-        unzip -q /tmp/chrome.zip -d /tmp/chrome-dl; \
-        rm -f /tmp/chrome.zip; \
-        bin="$(find /tmp/chrome-dl -maxdepth 2 -type f -name chrome | head -n1)"; \
-        test -n "$bin"; \
-        mv "$(dirname "$bin")" /opt/chrome; \
-        rm -rf /tmp/chrome-dl; \
+        # 大文件下载在 WSL2 / 容器 bridge 下容易被打断（curl exit 56）。
+        # 下不下来就降级到 Debian chromium，不要让整个构建直接断。
+        if curl -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
+             -o /tmp/chrome.zip "$url" \
+           && mkdir -p /tmp/chrome-dl \
+           && unzip -q /tmp/chrome.zip -d /tmp/chrome-dl; then \
+          rm -f /tmp/chrome.zip; \
+          bin="$(find /tmp/chrome-dl -maxdepth 2 -type f -name chrome | head -n1)"; \
+          if [ -n "$bin" ]; then mv "$(dirname "$bin")" /opt/chrome; fi; \
+          rm -rf /tmp/chrome-dl; \
+        else \
+          echo "warning: Chrome for Testing 下载失败，改用 Debian chromium" >&2; \
+          rm -f /tmp/chrome.zip; \
+          rm -rf /tmp/chrome-dl; \
+        fi; \
       fi; \
     fi; \
     if [ ! -x /opt/chrome/chrome ]; then \
@@ -103,13 +115,19 @@ RUN set -eux; \
 
 COPY --from=build /src/target/release/turnstile-solver /app/turnstile-solver
 COPY --from=build /src/src/devices.json /app/src/devices.json
+COPY docker/entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
 
-# optional runtime knobs: -e API_KEY=<key> gates the solve endpoints,
-#                          -e BROWSERS/-e TABS size the pool, -e DEBUG=1 for logs
+# 可选运行时旋钮：-e API_KEY=<key> 给 solve 接口加鉴权，
+#                 -e BROWSERS/-e TABS 定池子大小，-e DEBUG=1 出调试日志
+#
+# 默认有头（headed）：headless 拿不到 Turnstile token（实测 0/15 vs 15/15）。
+# 容器里没有显示器，entrypoint 会自动起 Xvfb；确实要无头就显式 -e HEADLESS=1。
 ENV CHROME_BIN=/opt/chrome/chrome
+ENV XVFB_SCREEN=1920x1080x24
 EXPOSE 407
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${PORT:-407}/health" || exit 1
 
-CMD ["/app/turnstile-solver"]
+ENTRYPOINT ["/app/entrypoint.sh"]
