@@ -40,7 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 \
     libcairo2 libasound2 libxshmfence1 libx11-xcb1 libxkbcommon0 \
     xvfb libx11-6 libxext6 libxrender1 libxtst6 libxi6 libxss1 libxcursor1 libxinerama1 \
-    libgl1 libegl1 libglx-mesa0 \
+    libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri \
     && rm -rf /var/lib/apt/lists/*
 
 # 有头（headed）模式所需：xvfb 提供虚拟 X server，其余是 Chrome 的 X/GL 依赖。
