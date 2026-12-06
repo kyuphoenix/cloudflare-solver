@@ -485,7 +485,11 @@ fn build_job(request: &HttpRequest, mode: &str) -> Result<SolveJob, HttpResponse
         },
         _ => None,
     };
-    SolveJob::from_params(mode, url, sitekey, proxy, action, cdata)
+    // timeout：客户端传秒（10-180），转成毫秒作为本次预算；不传/非法 = None（用默认）
+    let timeout_ms = param(request, "timeout")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|secs| secs.clamp(10, 180) * 1000);
+    SolveJob::from_params(mode, url, sitekey, proxy, action, cdata, timeout_ms)
         .map_err(|err| error_response(200, "ERROR_WRONG_PAGEURL", &err))
 }
 
@@ -501,13 +505,6 @@ fn submit_task(
         Ok(job) => job,
         Err(response) => return response,
     };
-    // timeout 参数（秒，10-180，默认 90）—— 目前仅做校验与记录，实际预算由 SolverPool 决定。
-    if let Some(seconds) = param(request, "timeout").and_then(|v| v.trim().parse::<u64>().ok()) {
-        let clamped = seconds.clamp(10, 180);
-        if env::var("DEBUG").is_ok() {
-            println!("[HTTP] task timeout request={}s clamped={}s", seconds, clamped);
-        }
-    }
     let task_id = tasks.submit(Arc::clone(service), job, owner.to_string());
     HttpResponse::json(
         200,

@@ -40,7 +40,8 @@ services:
       # TABS: "10"
 
       # ===== 超时与排队 =================================================
-      # 单次求解「每个阶段」的预算（毫秒），不是整条链路的硬上限；等 token / 等
+      # 默认失败时间（毫秒）。客户端请求没带 timeout 时用它；客户端可用 ?timeout=<秒> 覆盖。
+      # 单次求解「每个阶段」的预算，不是整条链路的硬上限；等 token / 等
       # cf_clearance cookie 这两段是绝对 deadline，最多等这么久。默认 29000。
       # ARM 小板子挑战 JS 慢可调大到 40000~60000。
       # 注意：反过来会撞 Cloudflare 代理的 100 秒源站响应上限（超了浏览器看到 524）。
@@ -49,6 +50,12 @@ services:
       # QUEUE_TIMEOUT_MS: "20000"
       # IUAM 模式下顺带探测出口 IP 的预算（毫秒），0 表示跳过。默认 2500
       # IP_FETCH_TIMEOUT_MS: "2500"
+
+      # ===== 默认代理 ===================================================
+      # 非空时，所有没显式传 proxy 的请求都走这个默认代理（http/https/socks4/socks5，
+      # 可带 user:pass@）。客户端请求里带了 proxy 则用客户端的，忽略默认。空 = 直连。
+      # DEFAULT_PROXY: "http://user:pass@host:port"
+      # DEFAULT_PROXY: "socks5://host:port"
 
       # ===== 浏览器 =====================================================
       # 默认有头（headed）。实测 headless 会让 Turnstile 从「静默签 token」变成

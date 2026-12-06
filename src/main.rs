@@ -31,6 +31,8 @@ fn main() {
     let tabs = env_usize("TABS", 10).clamp(1, 50);
     let timeout = Duration::from_millis(env_usize("timeOut", default_timeout_ms()) as u64);
     let headless = should_run_headless();
+    // 默认代理：DEFAULT_PROXY 非空时，所有没显式传 proxy 的请求都走它
+    let default_proxy = resolve_default_proxy();
 
     tui::banner(port, browsers, tabs);
 
@@ -50,6 +52,7 @@ fn main() {
         tabs,
         headless,
         turnstile_script,
+        default_proxy,
     ));
 
     // ctrl-c / sigterm -> set the flag so worker loops tear down cleanly
@@ -65,6 +68,26 @@ fn main() {
     }
 
     service.shutdown();
+}
+
+// 从 DEFAULT_PROXY 环境变量解析默认代理（http/https/socks4/socks5）。
+// 空值 = 不启用。解析失败打警告并忽略（不阻断启动）。
+fn resolve_default_proxy() -> Option<crate::proxy::ProxyConfig> {
+    let raw = env::var("DEFAULT_PROXY").ok()?;
+    let spec = raw.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    match crate::proxy::parse_proxy_string(spec) {
+        Ok(config) => {
+            println!("[System] 默认代理已启用：{}", config.chrome_proxy_server());
+            Some(config)
+        }
+        Err(err) => {
+            eprintln!("[Warning] DEFAULT_PROXY 解析失败，已忽略：{}", err);
+            None
+        }
+    }
 }
 
 fn env_usize(name: &str, default_value: usize) -> usize {

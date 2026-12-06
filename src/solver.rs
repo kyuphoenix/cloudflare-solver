@@ -25,6 +25,8 @@ pub struct SolveJob {
     pub sitekey: Vec<String>,
     pub cdata: Option<String>,
     pub action: Option<String>,
+    // 客户端单次请求的超时预算（毫秒）。None = 用池级默认（timeOut 环境变量）
+    pub timeout_ms: Option<u64>,
 }
 
 impl SolveJob {
@@ -37,6 +39,7 @@ impl SolveJob {
         proxy: Option<ProxyConfig>,
         action: Option<String>,
         cdata: Option<String>,
+        timeout_ms: Option<u64>,
     ) -> Result<Self, String> {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err("url must start with http:// or https://".to_string());
@@ -52,6 +55,7 @@ impl SolveJob {
             sitekey: sitekey_vec,
             cdata,
             action,
+            timeout_ms,
         })
     }
 }
@@ -178,6 +182,8 @@ pub struct SolverPool {
     headless: bool,
     next: AtomicUsize,
     turnstile_script: Mutex<Arc<str>>,
+    // 环境变量配置的默认代理；客户端请求没带 proxy 时用它
+    default_proxy: Option<ProxyConfig>,
 }
 
 struct WorkerEntry {
@@ -198,6 +204,7 @@ impl SolverPool {
         tabs_each: usize,
         headless: bool,
         turnstile_script: Arc<str>,
+        default_proxy: Option<ProxyConfig>,
     ) -> Self {
         let mut browsers = Vec::with_capacity(browsers_count);
         for _ in 0..browsers_count {
@@ -214,6 +221,7 @@ impl SolverPool {
             headless,
             next: AtomicUsize::new(0),
             turnstile_script: Mutex::new(turnstile_script),
+            default_proxy,
         }
     }
 
@@ -235,8 +243,29 @@ impl SolverPool {
 
     pub fn solve(
         &self,
-        request: SolveJob,
+        mut request: SolveJob,
     ) -> Result<SolveOutcome, SolveError> {
+        // 客户端没传代理时，回落到环境变量配置的默认代理
+        if request.proxy.is_none() {
+            request.proxy = self.default_proxy.clone();
+            if request.proxy.is_some() && std::env::var("DEBUG").is_ok() {
+                println!("[Solve] 未传代理，使用环境变量默认代理");
+            }
+        } else if std::env::var("DEBUG").is_ok() {
+            println!("[Solve] 使用客户端传入的代理");
+        }
+        // 客户端没传 timeout 时，用池级默认（timeOut 环境变量）
+        let timeout = request
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(self.timeout);
+        if std::env::var("DEBUG").is_ok() {
+            println!(
+                "[Solve] timeout={}ms ({})",
+                timeout.as_millis(),
+                if request.timeout_ms.is_some() { "客户端指定" } else { "默认" }
+            );
+        }
         let started_at = Instant::now();
         let slot = self.acquire_tab()?;
         let turnstile_script = match self.turnstile_script.lock() {
@@ -264,13 +293,13 @@ impl SolverPool {
         // restored when `slot` drops at end of fn
         let result = (|| -> Result<SolveOutcome, String> {
             let mut page_cdp =
-                DevTools::connect(&context_page.ws_url, self.timeout, self.headless)?;
+                DevTools::connect(&context_page.ws_url, timeout, self.headless)?;
             run_solve_on_cdp(
                 &mut page_cdp,
                 &request,
                 &turnstile_script,
                 product.as_deref(),
-                self.timeout,
+                timeout,
                 self.headless,
                 started_at,
             )

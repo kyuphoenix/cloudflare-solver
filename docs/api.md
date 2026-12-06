@@ -36,8 +36,19 @@ GET 用查询参数，POST 用 JSON body 里的同名字段。
 | sitekey | Turnstile 必填 | Turnstile sitekey（`0x4` 开头） |
 | action | 否 | 页面设置的 action |
 | cdata | 否 | 页面设置的 cData |
-| proxy | 否 | 代理串，如 `http://user:pass@host:port`、`socks5://host:port` |
-| timeout | 否 | 两阶段共享总预算，10–180 秒，默认 90（越界自动 clamp） |
+| proxy | 否 | 代理串，如 `http://user:pass@host:port`、`socks5://host:port`。**不传时**：若服务端配置了默认代理 `DEFAULT_PROXY`，则用该默认代理；未配置则直连。**传了**则用客户端指定的，忽略默认代理 |
+| timeout | 否 | 单次求解总预算，10–180 秒（越界自动 clamp）。**不传时**用服务端默认（`timeOut` 环境变量，桩模式 29s / 真页面 90s）；**传了**则覆盖本次预算 |
+
+---
+
+## 默认代理
+
+服务端可用环境变量 `DEFAULT_PROXY` 配置一个默认出口代理（`http://` / `https://` / `socks4://` / `socks5://`，
+可带 `user:pass@`）。规则：
+
+- `DEFAULT_PROXY` 非空 → 所有**没显式传 `proxy`** 的请求都走这个默认代理；
+- 请求里**传了 `proxy`** → 用客户端指定的代理，忽略默认代理（客户端优先）；
+- `DEFAULT_PROXY` 为空 → 直连。
 
 ---
 
