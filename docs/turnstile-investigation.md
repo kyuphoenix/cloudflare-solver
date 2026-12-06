@@ -616,3 +616,63 @@ GHCR 镜像（arm64，Oracle aarch64，4C/24G）跑桩模式：
 ```
 
 并补了单元测试 `fingerprint::tests::device_profile_follows_env` 锁住这些行为。
+
+---
+
+## 14. 桩模式下「改 UA」单独就是致命的（2026-12-05 实测）
+
+### 14.1 实验
+
+WSL 原生 + 有头 + 默认启动旗标，桩模式，只动 `TURNSTILE_NO_EMU`，
+让「UA 覆盖」成为唯一变量（每次 3 个目标各打一次）：
+
+| 配置 | UA 覆盖 | 其它覆盖 | 靶站 A | glados | cuttly | 合计 |
+|---|---|---|---|---|---|---|
+| 默认（`NO_EMU=all`） | ❌ | ❌ | PASS 7.4s | PASS 2.9s | PASS 3.5s | **3/3** |
+| 全开（`NO_EMU=`） | ✅ | ✅ | FAIL 29.8s | FAIL 29.3s | FAIL 29.3s | **0/3** |
+| 只关 fp（`NO_EMU=fp`） | ✅ | 除 fp 外全开 | FAIL 29.4s | FAIL 29.4s | FAIL 29.3s | **0/3** |
+| 关 fp+headers | ✅ | metrics+locale+tz+media+touch | FAIL 29.8s | FAIL 29.4s | FAIL 29.3s | **0/3** |
+| **只开 UA** | ✅ | **无** | FAIL 30.2s | FAIL 29.3s | FAIL 29.3s | **0/3** |
+
+结论：**UA 覆盖开 / 关，与通过率完全相关**（UA on → 0/12，UA off → 3/3）。
+而且「只开 UA」这一行是最干净的隔离实验 —— 只发一条
+`Network.setUserAgentOverride`，连 client hints 头和指纹脚本都没有，照样 0/3。
+
+所以「改 UA 打桩成功过吗」的答案是：**没有，一次都没有**。
+历史记录里 UA 开着的那几组（`NO_EMU=fp,ua,headers` 之前的各种组合）也全是 0/N。
+
+### 14.2 为什么 UA 覆盖比别的覆盖更致命
+
+`Network.setUserAgentOverride` 会同时改三处：
+
+1. 请求头 `User-Agent`
+2. JS 的 `navigator.userAgent`
+3. 若带 `userAgentMetadata`，还会改 `navigator.userAgentData` 和 `sec-ch-ua*`
+
+它改的都是**跨域可读、且被 CF 的挑战脚本大量采样**的表面。而桩页面本身是个
+没有真实站点上下文的文档 —— 真实站点上有大量「环境自洽」的旁证（同源 cookie、
+真实渲染的布局、站点自己的 JS 行为），假页面上一个都没有，于是任何一处
+身份不一致都更容易被单独揪出来。
+
+这也解释了为什么「三层身份伪造」是累加效应：单独关 UA 不够、单独关 fp 不够，
+必须全关。
+
+### 14.3 不是「改 UA 必死」
+
+IUAM（`cf_clearance`）路径的默认值是 `NO_EMU=`（全开，含 UA 覆盖），代码上并没有
+把它当成禁忌 —— 因为那条路径加载的是**真实页面**，环境自洽的旁证都在。
+本次实验只覆盖桩模式，IUAM 没有实测，不下结论。
+
+### 14.4 日志改为如实汇报
+
+`Applied device profile: ...` 这行以前是**无条件**打印的，但 `NO_EMU=all` 时
+一条覆盖都不会发出去 —— profile 算了、记了，却没用上，排查时会误以为桌面指纹已生效。
+
+现在改成在 `setup_calls` 组装完成之后打印，如实区分：
+
+```
+默认(未设)   Windows Desktop (desktop, Windows NT 10.0, Chrome 159) — 未应用（NO_EMU=all），浏览器使用自身的真实指纹
+只开UA       Windows Desktop (desktop, Windows NT 10.0, Chrome 159) — 已应用: ua
+关fp+headers Windows Desktop (desktop, Windows NT 10.0, Chrome 159) — 已应用: ua,metrics,locale,tz,media,touch
+全开         Windows Desktop (desktop, Windows NT 10.0, Chrome 159) — 已应用: ua,headers,fp,metrics,locale,tz,media,touch
+```

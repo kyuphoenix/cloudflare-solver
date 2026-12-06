@@ -302,7 +302,7 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| DEBUG | 关 | 设置为任意值即输出每次求解的日志与耗时 |
+| DEBUG | 关 | 设置为任意值即输出每次求解的日志与耗时。其中 `Device profile:` 一行会如实标明档位和**实际生效**的覆盖组（`已应用: ua,headers` / `未应用（NO_EMU=all）`），因为 profile 算出来不等于它会生效 |
 | DYNO | local | 只影响 `/health` 响应里的 `dyno` 字段 |
 | XVFB_SCREEN | 1920x1080x24 | 仅容器：entrypoint 起的虚拟屏幕尺寸，**必须不小于 `TURNSTILE_REAL_WINDOW`** |
 

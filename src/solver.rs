@@ -636,13 +636,6 @@ pub fn run_solve_on_cdp(
     let applied = crate::fingerprint::applied_for_mode(browser_product)?;
     let after_device = Instant::now();
 
-    if std::env::var("DEBUG").is_ok() {
-        println!(
-            "[Cloudflare Solver] Applied device profile: {}",
-            applied.describe()
-        );
-    }
-
     cdp.headless = headless;
     cdp.attempted_authentications.clear();
 
@@ -769,6 +762,30 @@ pub fn run_solve_on_cdp(
     }
     if enable_dom {
         setup_calls.insert(3, ("DOM.enable", "{}"));
+    }
+
+    // 如实汇报：profile 算出来 ≠ profile 生效。
+    // NO_EMU=all（桩模式默认）时上面那些 Emulation/Network 覆盖一条都不会发，
+    // 浏览器用的是它自己的真实 UA 和真实指纹。以前这里无条件打
+    // "Applied device profile: Windows Desktop"，排查时会让人以为桌面指纹已生效。
+    if std::env::var("DEBUG").is_ok() {
+        const EMU_GROUPS: [&str; 8] = [
+            "ua", "headers", "fp", "metrics", "locale", "tz", "media", "touch",
+        ];
+        let on: Vec<&str> = EMU_GROUPS.iter().copied().filter(|g| want(g)).collect();
+        if on.is_empty() {
+            println!(
+                "[Cloudflare Solver] Device profile: {} — 未应用（NO_EMU={}），浏览器使用自身的真实指纹",
+                applied.describe(),
+                if skip_all { "all".to_string() } else { skip.join(",") }
+            );
+        } else {
+            println!(
+                "[Cloudflare Solver] Device profile: {} — 已应用: {}",
+                applied.describe(),
+                on.join(",")
+            );
+        }
     }
 
     // fire the whole batch pipelined rather than one round-trip at a time
