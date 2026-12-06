@@ -586,10 +586,33 @@ GHCR 镜像（arm64，Oracle aarch64，4C/24G）跑桩模式：
 | cuttly | PASS 5.1s / 3.6s |
 | 靶站 A | PASS 3.6s |
 
-### 13.5 顺带发现的另一个坑
+### 13.5 顺带发现的另一个坑（已修）
 
 `applied_for_mode(request.mode == "turnstile", ...)` 的第一个参数叫 `randomize`，桩模式恒为
 `true`，于是每次请求都随机挑一个 **Android 移动端 profile**（日志里的 `Honor 90`、
 `Infinix Hot 30`）。`TURNSTILE_DEVICE_PROFILE=desktop` 这条分支在桩模式下是死代码。
-目前因为桩模式 `NO_EMU=all` 关掉了设备覆盖，实际不生效、不影响结果，但日志会误导人，
-后续要么让 `randomize` 尊重 `TURNSTILE_DEVICE_PROFILE`，要么把这行日志改成如实描述。
+
+当时因为桩模式 `NO_EMU=all` 关掉了设备覆盖，实际不生效、不影响通过率，但日志严重误导 ——
+排查容器问题时会误以为「桌面默认值已经生效了」。
+
+**已修复**：
+
+| 改动 | 之前 | 之后 |
+|---|---|---|
+| 档位来源 | `randomize` 入参（桩模式恒 true） | 只看 `TURNSTILE_DEVICE_PROFILE` |
+| `TURNSTILE_DEVICE_PROFILE` 取值 | `desktop` / `mobile`（桩模式下无效） | `desktop`（默认）/ `mobile` / `random` |
+| 无法识别的值 | 落到 desktop | 仍落到 desktop，但不再静默退回随机 |
+| 日志 | 硬写 `(Chrome X, Android Y)`，桌面档位也打 "Android 10" | `ActiveProfile::describe()` 如实描述 |
+| `mobile` 档位的 UA | `Android 16; K)`（占位符漏了） | `Android 16; Pixel 9 Pro)` |
+| `ActiveProfile.ua_model` | 只写不读，编译告警 | 删掉（UA 仍由 `apply_profile` 拼） |
+
+实测四个档位的日志：
+
+```
+[默认/desktop] Windows Desktop (desktop, Windows NT 10.0, Chrome 159)
+[mobile]       Pixel 9 Pro (mobile, Android 16, Chrome 159)
+[random]       Samsung Galaxy S21 FE (mobile, Android 11, Chrome 138, randomized)
+[bogus]        Windows Desktop (desktop, Windows NT 10.0, Chrome 159)
+```
+
+并补了单元测试 `fingerprint::tests::device_profile_follows_env` 锁住这些行为。

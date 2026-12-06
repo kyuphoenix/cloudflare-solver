@@ -24,7 +24,6 @@ pub struct Profile {
 #[derive(Clone, Debug)]
 pub struct ActiveProfile {
     pub profile: Profile,
-    pub ua_model: String,
     pub randomized: bool,
     pub chrome_major: u32,
     pub chrome_full: String,
@@ -37,6 +36,28 @@ pub struct ActiveProfile {
     /// 注意：桩路径（假页面）配移动指纹时，真 sitekey 拿不到 token，桌面指纹能拿到，
     /// 所以这个开关是可测的、也被真实需要的。
     pub mobile: bool,
+}
+
+impl ActiveProfile {
+    /// 日志用的一句话描述。必须和**实际生效**的指纹一致 ——
+    /// 以前日志硬写 "Android {n}"，桌面档位下会打出 "Android 10"（其实是 Windows NT 10.0），
+    /// 排查时严重误导。
+    pub fn describe(&self) -> String {
+        let kind = if self.mobile {
+            format!("mobile, Android {}", self.android_major)
+        } else {
+            format!("desktop, Windows NT {}.0", self.android_major)
+        };
+        let mut out = format!(
+            "{} ({}, Chrome {}",
+            self.profile.name, kind, self.chrome_major
+        );
+        if self.randomized {
+            out.push_str(", randomized");
+        }
+        out.push(')');
+        out
+    }
 }
 
 pub fn load_profiles() -> Result<Vec<Profile>, String> {
@@ -96,63 +117,81 @@ pub fn select_profile(requested: Option<&str>) -> Result<(Profile, usize), Strin
     Ok((profiles[index].clone(), profiles.len()))
 }
 
-// two modes: randomized (fresh phone + rolled versions per solve) or a fixed default.
-// browser_product is chrome's own UA so the non-random path can match the real binary.
-pub fn applied_for_mode(
-    randomize: bool,
-    browser_product: Option<&str>,
-) -> Result<ActiveProfile, String> {
+/// 设备指纹档位。唯一来源是 TURNSTILE_DEVICE_PROFILE，默认 desktop。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceProfileMode {
+    /// Windows 桌面指纹（UA / sec-ch-ua ?0 / Win32 / 1920x1080 / 无触控）
+    Desktop,
+    /// Android 竖屏指纹（固定 Pixel 9 Pro 兜底档案）
+    Mobile,
+    /// 从 devices.json 随机挑一台手机 + 随机 Chrome 版本（旧的桩模式行为）
+    Random,
+}
+
+pub fn device_profile_mode() -> DeviceProfileMode {
+    match std::env::var("TURNSTILE_DEVICE_PROFILE") {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "mobile" => DeviceProfileMode::Mobile,
+            "random" | "random-mobile" => DeviceProfileMode::Random,
+            // 空值 / 无法识别的值一律按默认桌面处理，不静默退回随机
+            _ => DeviceProfileMode::Desktop,
+        },
+        Err(_) => DeviceProfileMode::Desktop,
+    }
+}
+
+/// browser_product 是 Chrome 自己报的 UA，用来让指纹里的版本号和真实二进制一致。
+///
+/// 以前这里有个 randomize 入参，桩模式恒传 true，于是无论
+/// TURNSTILE_DEVICE_PROFILE 设成什么都没用 —— 每次都随机挑一台 Android 手机，
+/// 日志打出 "Honor 90 (Chrome 140, Android 12)"，把「默认桌面」的配置彻底盖掉。
+/// 现在档位只由 TURNSTILE_DEVICE_PROFILE 决定，日志也就不会说谎了。
+pub fn applied_for_mode(browser_product: Option<&str>) -> Result<ActiveProfile, String> {
     let browser_chrome = browser_product.and_then(parse_chrome_version);
     let (chrome_major, chrome_full) =
         browser_chrome.unwrap_or_else(|| (148, "148.0.0.0".to_string()));
 
-    if randomize {
-        let (profile, _) = select_profile(None)?;
-        let (chrome_major, chrome_full) = random_chrome_version();
-        let android_major = 11 + pseudo_random_usize(5) as u32;
-        let ua_model = profile.model.clone();
-        return Ok(apply_profile(
-            profile,
-            ua_model,
-            true,
-            &chrome_full,
-            chrome_major,
-            android_major,
-            true,
-        ));
-    }
-
-    // TURNSTILE_DEVICE_PROFILE=desktop：桩路径（假页面）必须用桌面指纹。
-    // 实测同一个假页面 + 同一个真 sitekey：桌面 1380x1000 → 5s 拿到 token；
-    // 移动模拟（412x915 + Android UA）→ 挂件只停在 268 字节的空容器，永不签 token。
-    // 默认桌面指纹。实测移动模拟 + 假页面 + 真 sitekey 拿不到 token
-    // （挂件只停在 268 字节的空容器）。TURNSTILE_DEVICE_PROFILE=mobile 可切回移动。
-    let desktop = match std::env::var("TURNSTILE_DEVICE_PROFILE") {
-        Ok(value) => !value.eq_ignore_ascii_case("mobile"),
-        Err(_) => true,
-    };
-    if desktop {
-        // Windows 10/11 都报 10.0.0，复用 android_major 这个位置作为 NT 版本号
-        return Ok(apply_profile(
+    match device_profile_mode() {
+        DeviceProfileMode::Random => {
+            let (profile, _) = select_profile(None)?;
+            let (chrome_major, chrome_full) = random_chrome_version();
+            let android_major = 11 + pseudo_random_usize(5) as u32;
+            let ua_model = profile.model.clone();
+            Ok(apply_profile(
+                profile,
+                ua_model,
+                true,
+                &chrome_full,
+                chrome_major,
+                android_major,
+                true,
+            ))
+        }
+        DeviceProfileMode::Desktop => Ok(apply_profile(
             desktop_fingerprint_profile(),
             String::new(),
             false,
             &chrome_full,
             chrome_major,
+            // Windows 10/11 都报 10.0，复用 android_major 这个位置作为 NT 版本号
             10,
             false,
-        ));
+        )),
+        DeviceProfileMode::Mobile => {
+            let profile = default_fingerprint_profile();
+            // ua_model 必须跟 profile.model 一致，否则 UA 会变成 "Android 16; K"
+            let ua_model = profile.model.clone();
+            Ok(apply_profile(
+                profile,
+                ua_model,
+                false,
+                &chrome_full,
+                chrome_major,
+                16,
+                true,
+            ))
+        }
     }
-
-    Ok(apply_profile(
-        default_fingerprint_profile(),
-        "K".to_string(),
-        false,
-        &chrome_full,
-        chrome_major,
-        16,
-        true,
-    ))
 }
 
 fn random_chrome_version() -> (u32, String) {
@@ -226,7 +265,6 @@ fn apply_profile(
 
     ActiveProfile {
         profile,
-        ua_model,
         randomized,
         chrome_major,
         chrome_full: chrome_full.to_string(),
@@ -608,4 +646,47 @@ fn fallback_profiles() -> Vec<Profile> {
             not_brand_version: "24".to_string(),
         },
     ]
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHROME_UA: &str =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+
+    // 一个测试里顺序切档位，避免多测试并行改环境变量互相踩
+    #[test]
+    fn device_profile_follows_env() {
+        std::env::set_var("TURNSTILE_DEVICE_PROFILE", "desktop");
+        let desktop = applied_for_mode(Some(CHROME_UA)).unwrap();
+        assert!(!desktop.mobile, "desktop 档位必须是桌面指纹");
+        assert!(!desktop.randomized);
+        assert!(desktop.user_agent.contains("Windows NT 10.0"));
+        assert_eq!(desktop.profile.width, 1920);
+        assert_eq!(desktop.chrome_major, 159, "版本号必须跟真实二进制一致");
+        assert!(desktop.describe().contains("desktop, Windows NT 10.0"));
+
+        std::env::set_var("TURNSTILE_DEVICE_PROFILE", "mobile");
+        let mobile = applied_for_mode(Some(CHROME_UA)).unwrap();
+        assert!(mobile.mobile, "mobile 档位必须是移动指纹");
+        assert!(!mobile.randomized);
+        assert!(mobile.user_agent.contains("Android 16"));
+        // 曾经这里传的是占位符 "K"，UA 会变成 "Android 16; K)"
+        assert!(mobile.user_agent.contains("Pixel 9 Pro"));
+        assert!(!mobile.user_agent.contains("; K)"));
+
+        std::env::set_var("TURNSTILE_DEVICE_PROFILE", "random");
+        let random = applied_for_mode(Some(CHROME_UA)).unwrap();
+        assert!(random.mobile);
+        assert!(random.randomized, "random 档位必须标记为随机");
+        assert!(random.describe().contains("randomized"));
+
+        // 无法识别的值必须落到默认桌面，不能静默退回随机
+        std::env::set_var("TURNSTILE_DEVICE_PROFILE", "bogus");
+        assert_eq!(device_profile_mode(), DeviceProfileMode::Desktop);
+
+        std::env::remove_var("TURNSTILE_DEVICE_PROFILE");
+        let default = applied_for_mode(Some(CHROME_UA)).unwrap();
+        assert!(!default.mobile, "不设变量时默认必须是桌面");
+    }
 }

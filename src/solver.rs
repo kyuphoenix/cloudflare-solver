@@ -633,13 +633,13 @@ pub fn run_solve_on_cdp(
     }
 
     let device_started = Instant::now();
-    let applied = crate::fingerprint::applied_for_mode(request.mode == "turnstile", browser_product)?;
+    let applied = crate::fingerprint::applied_for_mode(browser_product)?;
     let after_device = Instant::now();
 
     if std::env::var("DEBUG").is_ok() {
         println!(
-            "[Cloudflare Solver] Applied device profile: {} (Chrome {}, Android {})",
-            applied.profile.name, applied.chrome_major, applied.android_major
+            "[Cloudflare Solver] Applied device profile: {}",
+            applied.describe()
         );
     }
 

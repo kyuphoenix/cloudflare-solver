@@ -270,7 +270,7 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 | TURNSTILE_MINIMAL_FLAGS | 1 | 极简启动旗标：只用必需项，不堆 `--disable-*`。实测完整旗标集会累积成可检测特征 |
 | TURNSTILE_FULL_FLAGS | 0 | 设为 1 恢复到原来那套 ~45 个旗标（一般不需要） |
 | TURNSTILE_EXTRA_FLAGS | 0 | 设为 1 追加 `--disable-blink-features=AutomationControlled`、`--ignore-certificate-errors*`、`--hide-scrollbars`、webrtc 等。**实测这些是净负面**：桩模式加了拿不到 token，真页面模式关掉后靶站 B 从 16.7s 降到 4.0s。只有要走自签证书的 MITM 代理才需要 |
-| TURNSTILE_DEVICE_PROFILE | desktop | `desktop`（Windows UA / `sec-ch-ua ?0` / 1920x1080 / 无触控）或 `mobile`（Android 竖屏）。移动指纹 + 假页面 + 真 sitekey 拿不到 token |
+| TURNSTILE_DEVICE_PROFILE | desktop | 三档：`desktop`（Windows UA / `sec-ch-ua ?0` / 1920x1080 / 无触控）、`mobile`（Android 竖屏，固定 Pixel 9 Pro 档案）、`random`（从 `devices.json` 随机挑手机 + 随机 Chrome 版本）。移动指纹 + 假页面 + 真 sitekey 拿不到 token，所以默认桌面。无法识别的值按 `desktop` 处理 |
 | TURNSTILE_NO_EMU | 桩模式 all，真页面不生效 | 分组关闭 CDP 覆盖，逗号分隔：`fp,ua,headers,metrics,locale,tz,media,touch` 或 `all`。桩模式默认全关 |
 | TURNSTILE_FETCH_ALL | 桩模式 1 | 桩模式拦截所有请求（非 CF 请求直接失败），避免有请求挂住把渲染进程拖死 |
 
