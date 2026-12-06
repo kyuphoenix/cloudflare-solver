@@ -7,13 +7,9 @@
 > 为什么默认有头：实测无头（headless）下 Turnstile 会从「静默签 token」变成「要求交互」，
 > 拿不到 token（headless 0/15、headed 15/15）。详见下文「工作原理」。
 
-本仓库解决 Turnstile 与 IUAM；如果是 Cloudflare 的托管式挑战（managed challenge）中间页，
-请改用 [Cloudflare-challenge](https://github.com/B00H0O/Cloudflare-challenge)。
-
 > 所有示例都假设服务端设置了 `API_KEY`（见 [鉴权](#鉴权与部署)）。若 `API_KEY` 未设置，服务是开放的，
 > 去掉 `Authorization` 头即可。求解是**异步**的：先提交拿 `taskId`，再轮询 `/result`。
 
-## Turnstile
 ## Turnstile
 
 ```
