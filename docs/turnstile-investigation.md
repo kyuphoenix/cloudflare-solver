@@ -676,3 +676,48 @@ IUAM（`cf_clearance`）路径的默认值是 `NO_EMU=`（全开，含 UA 覆盖
 关fp+headers Windows Desktop (desktop, Windows NT 10.0, Chrome 159) — 已应用: ua,metrics,locale,tz,media,touch
 全开         Windows Desktop (desktop, Windows NT 10.0, Chrome 159) — 已应用: ua,headers,fp,metrics,locale,tz,media,touch
 ```
+
+---
+
+## 15. real 模式去站点化（2026-12-05）
+
+### 15.1 删掉了什么
+
+real 模式（`TURNSTILE_PAGE_MODE=real`）原来有一段 cuttty 专属逻辑：
+
+| 位置 | 内容 | 处理 |
+|---|---|---|
+| `REAL_PAGE_JS_SUBMIT` 常量 | 表单打分硬编码 `data-ladder-target`、`id` 含 `free`、`name="to"` 扣分 | **删除** |
+| 「落地页没挂件就提交页面自带表单」整段 | 只为 cuttty 的「Continue with Ads」选择页存在 | **换成通用启发式** |
+| 各处注释里的 cuttty 描述 | viewport / 点击预算 / bringToFront / 被动窗口 | 中性化 |
+
+### 15.2 换成什么
+
+cuttty 这类站点的落地页确实需要「先提交一个表单才出挂件」，这是**通用形态**（选择页 /
+过渡页），不该被当成站点专属丢掉。所以改成一个不含任何站点特征的启发式
+（`REAL_PAGE_JS_SUBMIT_FORM`）：
+
+> 落地页没有挂件时，提交「**action 指回当前页面路径**」的那个**可见 POST 表单**。
+> 命中零个或多个都不动手（宁可报 no widget，也不乱点）。
+
+为什么用「action 指回本页」而不是「恰好一个可见 POST 表单」：cuttty 页面上有 3 个可见
+POST 表单 —— 两个语言切换（`action=/locale`，带 `name="to"`）+ 一个
+`#free-submit-form`（`action=` 当前路径）。跳去别的路径的表单天然被排除，
+只剩真正「提交给本页处理」的那个。这是语义判据，不是特征匹配。
+
+### 15.3 实测（WSL 原生 + 有头）
+
+| 目标 | real 模式 | 说明 |
+|---|---|---|
+| cuttty | **2/2 PASS**（17.6s / 17.7s） | 走通用表单提交 → 挂件页 → 点击 |
+| 靶站 A | **2/2 PASS**（4.0s / 4.6s） | 落地页直接有挂件，不触发提交 |
+| glados | 0/2（no widget） | 登录后才出挂件，real 模式只加载落地页，与本次改动无关 |
+
+桩模式回归 6/6（A / glados / cuttty 全过，3.0-4.1s），单测通过。
+
+### 15.4 仍然存在的通用能力缺口
+
+real 模式只加载 `url` 指向的**一个页面**，没有：cookie 注入、登录动作、
+「等某选择器出现再操作」。所以「登录后才出现的 Turnstile」「需要先点几下才展开的挂件」
+仍然处理不了 —— 这是能力缺口，不是站点专属逻辑能补的。要支持得给 `SolveJob` 加字段
+（cookies / headers / 前置动作），属于另一件事。

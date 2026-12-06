@@ -1056,7 +1056,7 @@ fn real_page_mode() -> bool {
         .unwrap_or(false)
 }
 
-// 真实页面模式下只需要三个探针：挂件坐标、token、以及"页面自带 POST 表单"（cuttty 形态）
+// 真实页面模式下的探针：挂件坐标、token。都是通用选择器，不针对任何具体站点。
 // viewport 下的 x,y,宽 —— 高度可能为 0（挂件刚 create、默认 0x0 时点不中），所以只要求宽度
 const REAL_PAGE_JS_WIDGET: &str = r#"
 (() => {
@@ -1138,31 +1138,37 @@ const REAL_PAGE_JS_TOKEN: &str = r#"
 })()
 "#;
 
-// cuttty 的「Continue with Ads」表单 action 指向本站路径，但没有 name=to 之类的标记，
-// 所以优先级：① action 与本页路径相同 ② 带 data-ladder-target / id 含 free ③ 第一个带 _token 的
-
-const REAL_PAGE_JS_SUBMIT: &str = r#"
+// 落地页本身没有挂件时，有一种常见形态：页面是一个「选择页」，需要先提交一个表单
+// （POST 回本页路径）才会跳到真正带挂件的页面。
+// 这里**不认任何站点专属特征**，只用通用语义：提交「action 指回当前页面路径」的那个
+// 可见 POST 表单。跳去别的路径的表单（语言切换 /locale、搜索 /search 之类）天然被排除。
+// 命中零个或多个都不动手 —— 宁可报 no widget，也不乱点。
+const REAL_PAGE_JS_SUBMIT_FORM: &str = r#"
 (() => {
-  const forms = Array.prototype.slice.call(document.querySelectorAll('form'));
-  const here = location.href.replace(/[?#].*$/, '').replace(/\/+$/, '');
-  const score = (form) => {
-    const action = (form.getAttribute('action') || '').replace(/[?#].*$/, '').replace(/\/+$/, '');
-    let s = 0;
-    if (action === here) s += 100;
-    if (action.endsWith(here)) s += 50;
-    if (form.hasAttribute('data-ladder-target')) s += 30;
-    if (/free/i.test(form.id || '')) s += 20;
-    if (form.querySelector('input[name="_token"]')) s += 10;
-    if (form.querySelector('input[name="to"]')) s -= 200;
-    return s;
+  const norm = (u) => {
+    try { return new URL(u, location.href).pathname.replace(/\/+$/, ''); }
+    catch (e) { return ''; }
   };
-  const ranked = forms.map((form) => [score(form), form]).sort((a, b) => b[0] - a[0]);
-  if (!ranked.length || ranked[0][0] < 15) return 'none';
-  const form = ranked[0][1];
+  const herePath = location.pathname.replace(/\/+$/, '');
+  const forms = Array.prototype.slice.call(document.querySelectorAll('form')).filter((form) => {
+    const method = (form.getAttribute('method') || 'get').toLowerCase();
+    if (method !== 'post') return false;
+    const r = form.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return false;
+    const style = window.getComputedStyle(form);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    // action 必须指回当前页面路径（空 action 视为提交给本页）
+    const action = form.getAttribute('action');
+    if (action === null || action === '') return true;
+    return norm(action) === herePath;
+  });
+  if (forms.length !== 1) return 'skip|self-post-forms=' + forms.length;
+  const form = forms[0];
   if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit();
-  return 'submitted|' + (form.getAttribute('action') || '') + '|score=' + ranked[0][0];
+  return 'submitted|' + (form.getAttribute('action') || '');
 })()
 "#;
+
 
 /// 轮询 document.readyState 直到 interactive/complete。
 /// 不用 CDP 的 Page.domContentEventFired：那是一次性事件，被消费掉之后再等待只会白等到超时。
@@ -1201,8 +1207,8 @@ fn real_page_xyp(value: &str) -> Option<(f64, f64, f64)> {
     Some((x, y, width))
 }
 
-/// TURNSTILE_PAGE_MODE=real：真页面 + 真鼠标点击 + 不伪造 UA。
-/// 远端 solver 的打桩方案会被 Turnstile 判 600010，这条路才是过 cuttty 的那条。
+/// TURNSTILE_PAGE_MODE=real：加载真实页面 + 真鼠标点击 + 不伪造 UA。
+/// 适用于交互型（managed）挂件 —— 桩页面点不到复选框的那种。
 fn solve_turnstile_real_page(
     cdp: &mut DevTools,
     request: &SolveJob,
@@ -1237,8 +1243,8 @@ fn solve_turnstile_real_page(
     std::thread::sleep(Duration::from_millis(300));
     let navigation_ms = navigation_started.elapsed().as_millis();
 
-    // 小窗口下 cuttty 会渲染成移动端布局，挂件被藏进 .cf-turnstile-mobile 的折叠块里；
-    // 桌面布局才把复选框摆出来。这里放大可视区域（CDP 的 emulation 只改视口，不改 UA）。
+    // 小窗口下有些站点会渲染成移动端布局，把挂件藏进折叠块里；桌面布局才把复选框
+    // 摆出来。这里放大可视区域（CDP 的 emulation 只改视口，不改 UA）。
     let viewport_params = env::var("TURNSTILE_REAL_VIEWPORT")
         .ok()
         .and_then(|value| {
@@ -1267,7 +1273,7 @@ fn solve_turnstile_real_page(
     }
 
     let mut widget = String::new();
-    let mut probe_until = Instant::now() + Duration::from_secs(8);
+    let probe_until = Instant::now() + Duration::from_secs(8);
     while widget.is_empty() && Instant::now() < probe_until && Instant::now() < deadline {
         widget = real_page_eval(cdp, REAL_PAGE_JS_WIDGET, Duration::from_secs(5)).unwrap_or_default();
         if widget.is_empty() {
@@ -1275,17 +1281,18 @@ fn solve_turnstile_real_page(
         }
     }
 
-    // 落地页还没有挂件（cuttty 需要先 POST 一次 _token）→ 提交页面自带的表单
+    // 落地页还没有挂件：可能是「选择页」形态，需要先提交它自带的表单才会跳到挂件页。
+    // 通用启发式（见 REAL_PAGE_JS_SUBMIT_FORM）：只提交「恰好一个可见 POST 表单」的情况。
     if widget.is_empty() {
-        let outcome = real_page_eval(cdp, REAL_PAGE_JS_SUBMIT, Duration::from_secs(5)).unwrap_or_default();
+        let outcome = real_page_eval(cdp, REAL_PAGE_JS_SUBMIT_FORM, Duration::from_secs(5)).unwrap_or_default();
         if std::env::var("DEBUG").is_ok() {
-            println!("[RealPage +{:>6}ms] submit -> {}", started_at.elapsed().as_millis(), outcome);
+            println!("[RealPage +{:>6}ms] submit-form -> {}", started_at.elapsed().as_millis(), outcome);
         }
         if outcome.starts_with("submitted") {
             real_page_wait_ready(cdp, Instant::now() + Duration::from_secs(12));
             std::thread::sleep(Duration::from_millis(600));
-            probe_until = Instant::now() + Duration::from_secs(15);
-            while widget.is_empty() && Instant::now() < probe_until && Instant::now() < deadline {
+            let after_submit_until = Instant::now() + Duration::from_secs(15);
+            while widget.is_empty() && Instant::now() < after_submit_until && Instant::now() < deadline {
                 widget = real_page_eval(cdp, REAL_PAGE_JS_WIDGET, Duration::from_secs(5)).unwrap_or_default();
                 if widget.is_empty() {
                     std::thread::sleep(Duration::from_millis(500));
@@ -1305,10 +1312,10 @@ fn solve_turnstile_real_page(
     }
 
     let mut clicks: u32 = 0;
-    // 点击预算。cuttty 这类「Continue with Ads」落地页是 invisible Turnstile（全程
-    // iframe=-），鼠标点击不但无效，还会命中页面上的广告链接：实测一下点把窗口
-    // 高度从 1000 变成 913（顶部冒出 infobar）、屏幕偏移 74→161、visibilityState
-    // 由 visible 变 hidden —— 自己被切到后台，Turnstile 就永远只回 interactive。
+    // 点击预算。有些落地页是 invisible Turnstile（全程 iframe=-），鼠标点击不但无效，
+    // 还可能命中页面上的广告链接：实测一下点把窗口高度从 1000 变成 913（顶部冒出
+    // infobar）、屏幕偏移 74→161、visibilityState 由 visible 变 hidden —— 自己被切到
+    // 后台，Turnstile 就永远只回 interactive。
     // 想关掉点击（或调大预算）用 TURNSTILE_REAL_MAX_CLICKS 覆盖。
     // 注意默认值必须是 8：写成 0 会让 `clicks >= max_clicks` 恒成立，
     // 循环每轮直接 continue，一次点击都不会发生 —— 那是「永远卡到超时」的元凶。
@@ -1356,7 +1363,7 @@ fn solve_turnstile_real_page(
         // 这种场景下点击是**有害**的：会把 CF 正在做的验算重置掉。
         // 实测靶站 A/B 在 0 点击下 3-10s 就拿到 token，而 solver 连点 8 次反而拿不到。
         // 所以先静等 TURNSTILE_REAL_PASSIVE_MS（默认 15s）只看 token，
-        // 过了窗口还没 token 才动鼠标（cuttty 那种需要交互的站点走这条）。
+        // 过了窗口还没 token 才动鼠标（需要交互的站点走这条）。
         let passive_ms = env::var("TURNSTILE_REAL_PASSIVE_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
@@ -1462,8 +1469,8 @@ fn solve_turnstile_real_page(
         // 点完就等：Turnstile 的判定是异步的，几百毫秒连发只会把挂件反复重置。
         // 这里给一次点击最多 8s 的判定窗口。
         //
-        // 最关键的一步：cuttty 的点击会命中 target=_blank 广告链接（用户手势触发的
-        // 新标签拦不住），新标签抢走前台 → 本页 document.visibilityState 变 hidden →
+        // 最关键的一步：点击可能命中 target=_blank 的链接（用户手势触发的新标签拦不住），
+        // 新标签抢走前台 → 本页 document.visibilityState 变 hidden →
         // Turnstile 暂停验算，状态就永远停在 interactive。所以点完必须把本页抢回前台，
         // 并在等待期间持续纠正（日志实证：vis=hidden 与 vis=visible 交替出现）。
         let _ = cdp.call("Page.bringToFront", "{}", Duration::from_secs(3));
