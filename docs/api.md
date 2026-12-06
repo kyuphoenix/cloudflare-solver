@@ -77,8 +77,8 @@ curl -X POST "http://localhost:407/turnstile" -H "Authorization: Bearer $API_KEY
 | 参数 | 必填 | 说明 |
 |------|------|------|
 | url | 是 | 需要获取 cf_clearance 的目标页面地址 |
-| proxy | 否 | 代理串 |
-| timeout | 否 | 10–180 秒，默认 90 |
+| proxy | 否 | 代理串。不传时用服务端 `DEFAULT_PROXY`（若已配置），否则直连；传了用客户端的 |
+| timeout | 否 | 单次求解总预算，10–180 秒（越界 clamp）。不传用服务端默认（`timeOut`）；传了覆盖本次预算 |
 
 ```bash
 curl "http://localhost:407/cf_clearance?url=https://example.com&proxy=http://user:pass@host:port" \

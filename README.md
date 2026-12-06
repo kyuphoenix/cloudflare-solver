@@ -161,6 +161,11 @@ curl "http://localhost:407/turnstile?url=https://example.com&sitekey=0x4AAAAAAA.
 curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
 ```
 
+请求参数：`url`、`sitekey` 必填，可选 `action`、`cdata`、`proxy`、`timeout`（秒，10-180）。
+
+- `proxy`：不传时，若服务端设了 `DEFAULT_PROXY` 环境变量就走该默认代理，否则直连；传了则用客户端的。
+- `timeout`：不传时用服务端默认（`timeOut` 环境变量，桩模式 29s / 真页面 90s）；传了则覆盖本次预算。
+
 > **完整接口文档（参数、响应结构、错误码、Python/Node/cURL 示例）见
 > [`docs/api.md`](docs/api.md)。**
 
