@@ -1,7 +1,11 @@
 # Cloudflare Solver
 
-用真实的无头 Chrome 通过 Turnstile 与 IUAM 挑战：直接用 CDP 协议，不带 driver、不带 node、
-零 Rust 依赖。单个约 800 KB 的可执行文件，返回 `1.` 开头的 token 或 `cf_clearance` cookie。
+用真实的 Chrome（默认**有头**，容器内由 Xvfb 提供虚拟屏幕）通过 Turnstile 与 IUAM 挑战：
+直接用 CDP 协议，不带 driver、不带 node、零 Rust 依赖。单个约 850 KB 的可执行文件，
+返回 `1.` 开头的 token 或 `cf_clearance` cookie。
+
+> 为什么默认有头：实测无头（headless）下 Turnstile 会从「静默签 token」变成「要求交互」，
+> 拿不到 token（headless 0/15、headed 15/15）。详见下文「工作原理」。
 
 本仓库解决 Turnstile 与 IUAM；如果是 Cloudflare 的托管式挑战（managed challenge）中间页，
 请改用 [Cloudflare-challenge](https://github.com/B00H0O/Cloudflare-challenge)。
@@ -9,6 +13,7 @@
 > 所有示例都假设服务端设置了 `API_KEY`（见 [鉴权](#鉴权与部署)）。若 `API_KEY` 未设置，服务是开放的，
 > 去掉 `Authorization` 头即可。求解是**异步**的：先提交拿 `taskId`，再轮询 `/result`。
 
+## Turnstile
 ## Turnstile
 
 ```
