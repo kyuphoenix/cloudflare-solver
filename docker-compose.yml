@@ -76,21 +76,45 @@ services:
       # TURNSTILE_CLICK_TIMEOUT_MS: "0"
       # 单次点击动作（移动/按下/抬起）的预算（毫秒），受上一项上限约束。默认 250
       # TURNSTILE_CLICK_ACTION_TIMEOUT_MS: "250"
-      # 两次点击之间的间隔（毫秒），clamp 10..1000。默认 30
-      # TURNSTILE_CLICK_INTERVAL_MS: "30"
-      # 最多点几次，clamp 1..1000。默认 240
-      # TURNSTILE_CLICK_MAX_ATTEMPTS: "240"
-      # 是否启用自动点击兜底（0 关闭）。默认 1
+      # 两次点击之间的间隔（毫秒），clamp 100..10000。默认 800
+      # TURNSTILE_CLICK_INTERVAL_MS: "800"
+      # 最多点几次，clamp 1..1000。默认 20
+      # TURNSTILE_CLICK_MAX_ATTEMPTS: "20"
+      # 是否启用自动点击兜底（0 关闭）。默认 1，但「先被动后点击」：
+      # 先静等 TURNSTILE_CLICK_DELAY_MS 让 CF 自己签，等不到才点。
+      # CF 静默签发的站点一个点击都不会发。
       # TURNSTILE_AUTO_CLICK: "1"
-      # IUAM 模式是否自动点击，不填则跟随 TURNSTILE_AUTO_CLICK。默认跟随
+      # 首次点击前的静默窗口（毫秒），clamp 0..60000。默认 4000。别设成 0。
+      # TURNSTILE_CLICK_DELAY_MS: "4000"
+      # 桩模式 token 轮询间隔（毫秒），clamp 100..10000。默认 400
+      # TURNSTILE_TOKEN_POLL_MS: "400"
+      # IUAM 模式是否自动点击，不填则跟随 TURNSTILE_AUTO_CLICK。默认 1
       # IUAM_AUTO_CLICK: "1"
       # 一次请求给多个 sitekey 时的并行渲染数，clamp 1..8。默认 1
       # TURNSTILE_PARALLELISM: "1"
       # 多个 widget 渲染之间的错峰间隔（毫秒），上限 500。默认 0
       # TURNSTILE_STAGGER_MS: "0"
 
+      # ===== 真页面模式（TURNSTILE_PAGE_MODE=real 时生效）===============
+      # 加载真实页面并点真实挂件，而不是打桩。交互型（managed）挂件只有这条路走得通。
+      # 容器内有头跑真页面：HEADLESS=0 + TURNSTILE_PAGE_MODE=real
+      # TURNSTILE_PAGE_MODE: "real"
+      # 先静等只看 token 的窗口（毫秒），过了才动鼠标。默认 15000
+      # TURNSTILE_REAL_PASSIVE_MS: "15000"
+      # 点击预算。设成 0 会导致一次点击都不发生、必然超时。默认 8
+      # TURNSTILE_REAL_MAX_CLICKS: "8"
+      # 窗口尺寸 / 视口 / 点击坐标偏移 / 是否 setWindowBounds
+      # TURNSTILE_REAL_WINDOW: "1380x1000"
+      # TURNSTILE_REAL_VIEWPORT: "1366x900"
+      # TURNSTILE_REAL_CLICK_OFFSET: "33"
+      # TURNSTILE_REAL_SETBOUNDS: "1"
+
       # ===== 调试 =======================================================
       # 任意值即开启：每次求解打日志与分阶段耗时。默认关闭
       # DEBUG: "1"
       # 仅用于 /health 响应里的 "dyno" 字段（Heroku 风格），默认 local
       # DYNO: "local"
+      # 把生成的桩页面 dump 到 /tmp/stub-page.html，用于对照排查。默认关闭
+      # TURNSTILE_DUMP_PAGE: "0"
+      # 仅容器：entrypoint 起的虚拟屏幕尺寸，必须不小于 TURNSTILE_REAL_WINDOW
+      # XVFB_SCREEN: "1920x1080x24"

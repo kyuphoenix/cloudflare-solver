@@ -1,0 +1,246 @@
+# 接口文档
+
+Cloudflare Solver 的 HTTP 接口。求解是**异步**的：提交任务立即拿到 `taskId`，再轮询 `/result` 取结果。
+
+> 当前实现只覆盖 **Cloudflare 打码**（Turnstile token / cf_clearance）。
+> reCAPTCHA、账户计费/余额/限额**未实现**（见文末「未实现的部分」）。
+
+## 接口地址
+
+部署后默认监听容器内 `407` 端口，对外地址取决于你的映射，例如：
+
+```
+http://localhost:407
+```
+
+## 认证方式
+
+设置 `API_KEY` 后，除 `/health` 外的端点都需要凭据。任选其一：
+
+- 请求头 `Authorization: Bearer <令牌>`
+- 请求头 `X-API-Key: <令牌>`
+- 查询参数 `?api_key=<令牌>`
+
+支持 GET 和 POST（POST 用 JSON body）。`API_KEY` 未设置 = 开放接口（启动时会打印警告）。
+支持逗号分隔多 key 轮换：`API_KEY="new-key,old-key"`。
+
+key 错误或缺失 → `401`，响应体 `{"errorId":1,"errorCode":"ERROR_KEY_DOES_NOT_EXIST","errorDescription":"Unauthorized"}`。
+
+## 通用参数
+
+GET 用查询参数，POST 用 JSON body 里的同名字段。
+
+| 参数 | 必填 | 说明 |
+|------|------|------|
+| url | 是 | 出现验证码的页面地址（http/https） |
+| sitekey | Turnstile 必填 | Turnstile sitekey（`0x4` 开头） |
+| action | 否 | 页面设置的 action |
+| cdata | 否 | 页面设置的 cData |
+| proxy | 否 | 代理串，如 `http://user:pass@host:port`、`socks5://host:port` |
+| timeout | 否 | 两阶段共享总预算，10–180 秒，默认 90（越界自动 clamp） |
+
+---
+
+## GET/POST /turnstile
+
+提交 Turnstile 任务，**立即**返回 `taskId`：
+
+```json
+{"errorId": 0, "taskId": "18ee9164f540b6a4..."}
+```
+
+```bash
+curl "http://localhost:407/turnstile?url=https://example.com&sitekey=0x4AAAAAAA..." \
+  -H "Authorization: Bearer $API_KEY"
+
+# POST JSON
+curl -X POST "http://localhost:407/turnstile" -H "Authorization: Bearer $API_KEY" \
+  -H "content-type: application/json" \
+  -d '{"url":"https://example.com","sitekey":"0x4AAAAAAA..."}'
+```
+
+## GET/POST /cf_clearance
+
+提交 cf_clearance 任务（加载真实页面、通过整页 Cloudflare 挑战），返回 `taskId`。
+
+| 参数 | 必填 | 说明 |
+|------|------|------|
+| url | 是 | 需要获取 cf_clearance 的目标页面地址 |
+| proxy | 否 | 代理串 |
+| timeout | 否 | 10–180 秒，默认 90 |
+
+```bash
+curl "http://localhost:407/cf_clearance?url=https://example.com&proxy=http://user:pass@host:port" \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+> **重要：** cf_clearance 绑定解题时的出口 IP 和 User-Agent。重放请求必须走**同一个代理**、
+> 带**同一个 User-Agent**，否则仍会 403。不传 proxy 时 Cookie 绑定在打码节点自身的出口上，
+> 你的机器无法使用。
+
+## GET/POST /result?id=taskId
+
+轮询任务结果，建议每 1 秒一次。结果保留 10 分钟，且按 API key 隔离（不同 key 看不到彼此任务）。
+
+**处理中：**
+
+```json
+{"errorId": 0, "status": "processing"}
+```
+
+**Turnstile 成功：**
+
+```json
+{"errorId": 0, "status": "ready",
+ "solution": {"token": "0.xxxx..."},
+ "elapsed_time": 4.23}
+```
+
+**cf_clearance 成功：**
+
+```json
+{"errorId": 0, "status": "ready",
+ "solution": {
+   "cf_clearance": {"name": "cf_clearance", "value": "u1Lq...", "domain": "", "path": "/"},
+   "userAgent": "Mozilla/5.0 ...",
+   "user_agent": "Mozilla/5.0 ...",
+   "ip": "1.2.3.4"
+ },
+ "elapsed_time": 12.5}
+```
+
+> `cf_clearance.domain` 目前返回空串（内部只保存 cookie 的 name/value，拿不到 domain）。
+
+**失败（不扣任何东西，可直接重试）：**
+
+```json
+{"errorId": 1, "errorCode": "ERROR_CAPTCHA_UNSOLVABLE", "errorDescription": "..."}
+```
+
+```bash
+curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
+```
+
+## GET/POST /balance
+
+查询账户余额与限额。**当前不做计费系统**，所有字段返回 0（占位），仅保证接口形状兼容：
+
+```json
+{"errorId": 0, "balance": 0, "quota_total": 0, "quota_used": 0,
+ "daily_limit": 0, "daily_used": 0, "rpm_limit": 0,
+ "concurrency_limit": 0, "in_flight": 0, "expires_at": null}
+```
+
+## GET /health
+
+公开端点（无需凭据），供容器 healthcheck 与负载均衡探活：
+
+```json
+{"status": "ok", "dyno": "local", "capacity": 20, "available": 20, "active": 0}
+```
+
+`capacity` = BROWSERS × TABS（并行求解上限）。
+
+---
+
+## 调用示例
+
+### Python
+
+```python
+import time
+import requests
+
+API = "http://localhost:407"
+HEADERS = {"Authorization": "Bearer sk-你的令牌"}
+
+
+def solve_token(url: str, sitekey: str, timeout: int = 90) -> str:
+    task = requests.get(f"{API}/turnstile",
+                        params={"url": url, "sitekey": sitekey, "timeout": timeout},
+                        headers=HEADERS, timeout=15).json()
+    if task.get("errorId"):
+        raise RuntimeError(task)
+    deadline = time.time() + timeout + 30
+    while time.time() < deadline:
+        time.sleep(1)
+        result = requests.get(f"{API}/result", params={"id": task["taskId"]},
+                              headers=HEADERS, timeout=15).json()
+        if result.get("status") == "processing":
+            continue
+        if result.get("errorId") == 0:
+            return result["solution"]["token"]
+        raise RuntimeError(result)
+    raise TimeoutError("not solved in time")
+
+
+print(solve_token("https://example.com", "0x4AAAAAAA..."))
+```
+
+### Node.js
+
+```javascript
+const API = "http://localhost:407";
+const headers = { Authorization: "Bearer sk-你的令牌" };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function solveToken(url, sitekey, timeout = 90) {
+  const q = new URLSearchParams({ url, sitekey, timeout });
+  const task = await (await fetch(API + "/turnstile?" + q, { headers })).json();
+  if (task.errorId) throw new Error(JSON.stringify(task));
+  for (let i = 0; i < timeout + 30; i++) {
+    await sleep(1000);
+    const r = await (await fetch(API + "/result?id=" + task.taskId, { headers })).json();
+    if (r.status === "processing") continue;
+    if (r.errorId === 0) return r.solution.token;
+    throw new Error(JSON.stringify(r));
+  }
+  throw new Error("timeout");
+}
+
+solveToken("https://example.com", "0x4AAAAAAA...").then(console.log);
+```
+
+### cURL
+
+```bash
+# Turnstile
+curl "http://localhost:407/turnstile?url=https://example.com&sitekey=0x4AAAAAAA..." \
+  -H "Authorization: Bearer $API_KEY"
+
+# cf_clearance
+curl "http://localhost:407/cf_clearance?url=https://example.com&timeout=60" \
+  -H "Authorization: Bearer $API_KEY"
+
+# 轮询结果
+curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
+
+# 余额
+curl "http://localhost:407/balance" -H "Authorization: Bearer $API_KEY"
+```
+
+---
+
+## 错误码
+
+| errorCode | HTTP | 说明 |
+|-----------|------|------|
+| ERROR_KEY_DOES_NOT_EXIST | 401 | 令牌无效或缺失 |
+| ERROR_WRONG_PAGEURL | 200 | 缺少 url / sitekey 或格式错误；也用于未知路径（404 时 errorCode 同此） |
+| ERROR_WRONG_CAPTCHA_ID | 200 | taskId 不存在、不属于当前 key，或结果已过期 |
+| ERROR_CAPTCHA_UNSOLVABLE | 200 | 打码失败，可直接重试 |
+| ERROR_NO_SLOT_AVAILABLE | 200 | 暂无可用求解槽位，稍后重试 |
+
+> 所有错误都是 `{"errorId":1,"errorCode":"...","errorDescription":"..."}` 形状。
+
+---
+
+## 未实现的部分
+
+以下在目标文档里存在，但**当前实现没有**：
+
+- **reCAPTCHA v3 / Enterprise**：无 `/recaptcha_v3`、`/recaptcha_enterprise` 端点。
+- **计费 / 余额 / 限额**：`/balance` 只返回占位 0，不做真实记账；没有 `billing_units`。
+- **组合计费**（clearance + 原验证码扣 2 次）：不做。
+- **前置 Cloudflare 验证 + 组合求解**：`/turnstile` 遇到整页 CF 验证时不会自动先取 clearance，
+  请改用 `/cf_clearance`，或自行先取 clearance 再提交。

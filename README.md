@@ -6,29 +6,28 @@
 本仓库解决 Turnstile 与 IUAM；如果是 Cloudflare 的托管式挑战（managed challenge）中间页，
 请改用 [Cloudflare-challenge](https://github.com/B00H0O/Cloudflare-challenge)。
 
-> 所有示例都假设服务端设置了 `API_KEY`（见 [鉴权](#鉴权)）。若 `API_KEY` 未设置，服务是开放的，
-> 去掉 `X-API-Key` 头即可。
+> 所有示例都假设服务端设置了 `API_KEY`（见 [鉴权](#鉴权与部署)）。若 `API_KEY` 未设置，服务是开放的，
+> 去掉 `Authorization` 头即可。求解是**异步**的：先提交拿 `taskId`，再轮询 `/result`。
 
 ## Turnstile
 
 ```
-$ curl -X POST http://localhost:407/turnstile \
-    -H "X-API-Key: $API_KEY" \
-    -H "content-type: application/json" \
-    -d '{"url":"https://bypass.city","sitekey":"0x4AAAAAAAGzw6rXeQWJ_y2P"}'
+$ curl "http://localhost:407/turnstile?url=https://bypass.city&sitekey=0x4AAAAAAAGzw6rXeQWJ_y2P" \
+    -H "Authorization: Bearer $API_KEY"
+{"errorId":0,"taskId":"18ee9164f540b6a4..."}
 
-{"token":"1.kMLfH4VM8kCMPXvMy-QcrmUMz4HA4cM44y6qmbYfCgDF16nE1Dh2ExaYPB...","elapsed":"2.94s","status":"completed"}
+$ curl "http://localhost:407/result?id=18ee9164f540b6a4..." -H "Authorization: Bearer $API_KEY"
+{"errorId":0,"status":"ready","solution":{"token":"1.kMLfH4VM8kCMPXvMy-QcrmUMz4HA4cM44y6qmbYfCgDF16nE1Dh2ExaYPB..."},"elapsed_time":2.94}
 ```
 
-## IUAM
+## IUAM / cf_clearance
 
 ```
-$ curl -X POST http://localhost:407/iuam \
-    -H "X-API-Key: $API_KEY" \
-    -H "content-type: application/json" \
-    -d '{"url":"https://nowsecure.nl"}'
+$ curl "http://localhost:407/cf_clearance?url=https://nowsecure.nl" -H "Authorization: Bearer $API_KEY"
+{"errorId":0,"taskId":"18ee916a0b1c2d3e..."}
 
-{"headers":{"Cookie":"cf_clearance=155jEz2BCC8oFRCOu0x8...","User-Agent":"Mozilla/5.0 (Linux; Android 16; K) AppleWebKit/537.36 ..."},"ip":"45.152.31.27","elapsed":"2.87s","status":"completed"}
+$ curl "http://localhost:407/result?id=18ee916a0b1c2d3e..." -H "Authorization: Bearer $API_KEY"
+{"errorId":0,"status":"ready","solution":{"cf_clearance":{"name":"cf_clearance","value":"155jEz2BCC8oFRCOu0x8...","domain":"","path":"/"},"userAgent":"Mozilla/5.0 ...","ip":"45.152.31.27"},"elapsed_time":2.87}
 ```
 
 ## 运行
@@ -133,27 +132,39 @@ Package settings，把可见性改成 Public（公开仓库不会自动把镜像
 
 ## API
 
-两个端点，模式写在路径里（不需要 `mode` 字段）。另有 legacy 端点 `POST /cloudflare`，在 body 里
-传 `"mode":"turnstile"|"iuam"`，适合只想用一个路由的场景。
+求解是**异步**的：提交任务立即拿到 `taskId`，再轮询 `/result` 取结果。
 
-`GET /health` 返回容量信息：`{"status","dyno","capacity","available","active"}`。
+| 端点 | 作用 |
+|------|------|
+| `GET/POST /turnstile` | 提交 Turnstile 任务，返回 `taskId` |
+| `GET/POST /cf_clearance` | 提交 cf_clearance 任务（整页 Cloudflare 挑战），返回 `taskId` |
+| `GET/POST /result?id=` | 轮询任务结果（`processing` / `ready` / 失败） |
+| `GET/POST /balance` | 余额与限额（当前不做计费，返回占位 0） |
+| `GET /health` | 公开端点，返回容量信息 |
 
-### 鉴权
+认证三选一：`Authorization: Bearer <key>`、`X-API-Key: <key>`、`?api_key=<key>`。
+`API_KEY` 未设置 = 开放接口（启动时打印警告）。`/health` 始终公开。
 
-设置 `API_KEY` 后，所有求解端点都需要凭据。支持两种请求头：
+```bash
+# 提交 → 拿 taskId
+curl "http://localhost:407/turnstile?url=https://example.com&sitekey=0x4AAAAAAA..." \
+  -H "Authorization: Bearer $API_KEY"
 
+# 轮询 → 拿 token
+curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
 ```
-curl -X POST http://localhost:407/turnstile -H "X-API-Key: $API_KEY" ...
-curl -X POST http://localhost:407/turnstile -H "Authorization: Bearer $API_KEY" ...
-```
 
-key 错误或缺失 → `401`，带 `WWW-Authenticate: Bearer`，响应体
-`{"success":false,"message":"Unauthorized"}`。比较过程是常量时间的。
+> **完整接口文档（参数、响应结构、错误码、Python/Node/cURL 示例）见
+> [`docs/api.md`](docs/api.md)。**
 
-- `GET /health` 保持公开，方便容器 healthcheck 与负载均衡探活，无需下发密钥。
-- `API_KEY` 未设置（或为空）= 开放的 API，与之前一致；服务启动时会打印警告。
-- 逗号分隔的多个值全部有效，便于无停机轮换：`API_KEY="new-key,old-key"`，客户端切换完成后再删掉旧 key。
-- 鉴权在读取请求体之前完成，未通过校验的请求不会被缓冲 body。
+### 鉴权与部署
+
+设置 `API_KEY` 后，所有求解端点都需要凭据。比较过程是常量时间的；鉴权在读取请求体之前完成，
+未通过校验的请求不会被缓冲 body。
+
+- `GET /health` 保持公开，方便容器 healthcheck 与负载均衡探活。
+- `API_KEY` 未设置（或为空）= 开放的 API；服务启动时会打印警告。
+- 逗号分隔的多个值全部有效，便于无停机轮换：`API_KEY="new-key,old-key"`。
 
 ```
 docker run -d -p 407:407 -e API_KEY=$(openssl rand -hex 24) turnstile-solver
@@ -170,39 +181,6 @@ docker compose up -d
 
 取值优先级：shell 环境变量 > 同级 `.env` > compose 里的占位值。
 `.env` 已在 `.gitignore` 中，不会被提交。想恢复开放接口，把 compose 里改成 `API_KEY: ""`。
-
-### `POST /turnstile`
-
-传入 sitekey，返回 token。
-
-```json
-{"url":"https://the-site.com/","sitekey":"0x..."}
-```
-
-| 字段 | 必填 | 说明 |
-|------|------|------|
-| url | 是 | 目标 URL（http 或 https） |
-| sitekey | 是 | Turnstile sitekey，可传数组以处理多个 widget |
-| cdata | 否 | Turnstile cData |
-| action | 否 | Turnstile action |
-| proxy | 否 | `http://user:pass@host:port`、`socks5://...`、`socks4://...` |
-
-### `POST /iuam`
-
-加载真实页面、通过挑战，返回 `cf_clearance` cookie 以及 cookie jar、UA 和出口 IP，
-方便你用普通 HTTP 请求重放同一个会话。
-
-```json
-{"url":"https://the-site.com/"}
-```
-
-| 字段 | 必填 | 说明 |
-|------|------|------|
-| url | 是 | 目标 URL |
-| proxy | 否 | 与上面格式相同 |
-
-`cf_clearance` 与 token 都绑定在取得它们的 IP 和 UA 上：如果用代理求解，重放时要用同一个代理；
-IUAM 还要带回它返回的 `user_agent`。
 
 ## 工作原理
 
