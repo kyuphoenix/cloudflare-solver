@@ -3,7 +3,7 @@
 Cloudflare Solver 的 HTTP 接口。求解是**异步**的：提交任务立即拿到 `taskId`，再轮询 `/result` 取结果。
 
 > 当前实现只覆盖 **Cloudflare 打码**（Turnstile token / cf_clearance）。
-> reCAPTCHA、账户计费/余额/限额**未实现**（见文末「未实现的部分」）。
+> reCAPTCHA **未实现**（见文末「未实现的部分」）。
 
 ## 接口地址
 
@@ -111,7 +111,7 @@ curl "http://localhost:407/cf_clearance?url=https://example.com&proxy=http://use
 
 > `cf_clearance.domain` 目前返回空串（内部只保存 cookie 的 name/value，拿不到 domain）。
 
-**失败（不扣任何东西，可直接重试）：**
+**失败（可直接重试）：**
 
 ```json
 {"errorId": 1, "errorCode": "ERROR_CAPTCHA_UNSOLVABLE", "errorDescription": "..."}
@@ -119,16 +119,6 @@ curl "http://localhost:407/cf_clearance?url=https://example.com&proxy=http://use
 
 ```bash
 curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
-```
-
-## GET/POST /balance
-
-查询账户余额与限额。**当前不做计费系统**，所有字段返回 0（占位），仅保证接口形状兼容：
-
-```json
-{"errorId": 0, "balance": 0, "quota_total": 0, "quota_used": 0,
- "daily_limit": 0, "daily_used": 0, "rpm_limit": 0,
- "concurrency_limit": 0, "in_flight": 0, "expires_at": null}
 ```
 
 ## GET /health
@@ -214,9 +204,6 @@ curl "http://localhost:407/cf_clearance?url=https://example.com&timeout=60" \
 
 # 轮询结果
 curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
-
-# 余额
-curl "http://localhost:407/balance" -H "Authorization: Bearer $API_KEY"
 ```
 
 ---
@@ -240,7 +227,5 @@ curl "http://localhost:407/balance" -H "Authorization: Bearer $API_KEY"
 以下在目标文档里存在，但**当前实现没有**：
 
 - **reCAPTCHA v3 / Enterprise**：无 `/recaptcha_v3`、`/recaptcha_enterprise` 端点。
-- **计费 / 余额 / 限额**：`/balance` 只返回占位 0，不做真实记账；没有 `billing_units`。
-- **组合计费**（clearance + 原验证码扣 2 次）：不做。
 - **前置 Cloudflare 验证 + 组合求解**：`/turnstile` 遇到整页 CF 验证时不会自动先取 clearance，
   请改用 `/cf_clearance`，或自行先取 clearance 再提交。

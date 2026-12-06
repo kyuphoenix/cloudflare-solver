@@ -37,31 +37,38 @@ $ curl "http://localhost:407/result?id=18ee916a0b1c2d3e..." -H "Authorization: B
 
 ## 运行
 
-必须跑在 Linux 上（Windows 版 Chrome 会泄漏指纹，Cloudflare 不会放行）。Docker 是最省事的路径：
-镜像自己下载浏览器，宿主机只需要装 Docker。
+三个平台都能跑：Linux / Windows / macOS，都是**有头**（headed）模式。Docker 是最省事的部署路径：
+镜像自己下载浏览器，宿主机只需要装 Docker。想在宿主机直接跑二进制，需要 Rust 1.80+ 和本机的 Chrome。
 
-**Windows：** 先装 [WSL2 里的 Docker Engine](https://docs.docker.com/engine/install/)（不要用
-Docker Desktop），然后：
+> **关于无头（headless）**：无论哪个平台，headless 下 Turnstile 会从「静默签 token」变成
+> 「要求交互」，拿不到 token（headless 0/15、headed 15/15）。所以默认走有头 —— 桌面系统直接用
+> 本机显示即可；没有显示器的 Linux / 容器环境由 entrypoint 自动起 Xvfb 补一个虚拟屏幕。
+
+**Windows：** 直接跑二进制（最早验证通过的平台就是 Windows 桌面 Chrome），或者用 WSL2 里的
+[Docker Engine](https://docs.docker.com/engine/install/)。
 
 ```
-docker build -t turnstile-solver .
-docker run -d -p 407:407 -e API_KEY=<你的密钥> turnstile-solver
+# 原生 Windows（git-bash / PowerShell）
+cargo build --release
+set API_KEY=<你的密钥>
+set CHROME_BIN=C:\Program Files\Google\Chrome\Application\chrome.exe
+target\release\turnstile-solver.exe
 ```
 
-> **WSL2 下构建：** 如果卡在下载 Chrome for Testing（`curl exit 56`），加 `--network host`
-> 绕开容器 bridge 的大文件传输问题；实在下不下来会白动降级到 Debian chromium：
+> 在 WSL2 里构建时，如果卡在下载 Chrome for Testing（`curl exit 56`），加 `--network host`
+> 绕开容器 bridge 的大文件传输问题；实在下不下来会自动降级到 Debian chromium：
 > ```
 > docker build --network host -t turnstile-solver .
 > ```
->
-> **有头（headed）模式：** 镜像里内置了 `xvfb`，entrypoint 在 `HEADLESS=0` 时会自动
-> 起一个 1920x1080 的虚拟屏幕并把 `DISPLAY=:99` 传下去。所以要在容器里跑真页面模式：
-> ```
-> docker run -d -p 407:407 -e API_KEY=<你的密钥> \
->   -e HEADLESS=0 -e TURNSTILE_PAGE_MODE=real turnstile-solver
-> ```
-> 实测（`tools/test-sites/RESULTS-matrix.md`）：同一份镜像，headless 拿不到 Turnstile token，
-> headed + Xvfb 正常拿到。屏幕尺寸可用 `XVFB_SCREEN` 调。
+
+**Linux / 容器内的有头模式：** 镜像里内置了 `xvfb`，entrypoint 在 `HEADLESS=0`（默认）时会自动
+起一个 1920x1080 的虚拟屏幕并把 `DISPLAY=:99` 传下去。所以要在容器里跑真页面模式：
+```
+docker run -d -p 407:407 -e API_KEY=<你的密钥> \
+  -e HEADLESS=0 -e TURNSTILE_PAGE_MODE=real turnstile-solver
+```
+实测（`tools/test-sites/RESULTS-matrix.md`）：同一份镜像，headless 拿不到 Turnstile token，
+headed + Xvfb 正常拿到。屏幕尺寸可用 `XVFB_SCREEN` 调。
 
 或者直接用仓库里的 `docker-compose.yml` —— 它拉取 GitHub Actions 构建好的多架构镜像
 （`ghcr.io/kyuphoenix/cloudflare-solver:latest`），不在本地编译：
@@ -144,7 +151,6 @@ Package settings，把可见性改成 Public（公开仓库不会自动把镜像
 | `GET/POST /turnstile` | 提交 Turnstile 任务，返回 `taskId` |
 | `GET/POST /cf_clearance` | 提交 cf_clearance 任务（整页 Cloudflare 挑战），返回 `taskId` |
 | `GET/POST /result?id=` | 轮询任务结果（`processing` / `ready` / 失败） |
-| `GET/POST /balance` | 余额与限额（当前不做计费，返回占位 0） |
 | `GET /health` | 公开端点，返回容量信息 |
 
 认证三选一：`Authorization: Bearer <key>`、`X-API-Key: <key>`、`?api_key=<key>`。

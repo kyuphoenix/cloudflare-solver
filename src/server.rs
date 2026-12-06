@@ -453,7 +453,6 @@ fn route(request: HttpRequest, service: &Arc<SolverPool>, tasks: &Arc<TaskStore>
             submit_task(&request, "iuam", service, tasks, owner)
         }
         ("GET", "/result") | ("POST", "/result") => result(&request, tasks, owner),
-        ("GET", "/balance") | ("POST", "/balance") => balance(),
         _ => error_response(404, "ERROR_WRONG_PAGEURL", "Not Found"),
     }
 }
@@ -550,25 +549,6 @@ fn result(request: &HttpRequest, tasks: &Arc<TaskStore>, owner: &str) -> HttpRes
             "task not found, not yours, or expired",
         ),
     }
-}
-
-// /balance：不做计费系统，返回诚实的占位（无限额、余额未知）
-fn balance() -> HttpResponse {
-    HttpResponse::json(
-        200,
-        &json::object(&[
-            ("errorId", "0".to_string()),
-            ("balance", "0".to_string()),
-            ("quota_total", "0".to_string()),
-            ("quota_used", "0".to_string()),
-            ("daily_limit", "0".to_string()),
-            ("daily_used", "0".to_string()),
-            ("rpm_limit", "0".to_string()),
-            ("concurrency_limit", "0".to_string()),
-            ("in_flight", "0".to_string()),
-            ("expires_at", "null".to_string()),
-        ]),
-    )
 }
 
 // 把 SolveOutcome 转成文档的 solution 结构

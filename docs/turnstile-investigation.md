@@ -740,7 +740,7 @@ real 模式只加载 `url` 指向的**一个页面**，没有：cookie 注入、
 | 协议 | 只有 POST | GET + POST |
 | 认证 | X-API-Key / Bearer | 再加 `?api_key=` 查询参数 |
 | 模式 | 同步阻塞返回 token | 异步：立即返回 `{"errorId":0,"taskId":"..."}` |
-| 端点 | /health /cloudflare /turnstile /iuam | /health /turnstile /cf_clearance /result /balance |
+| 端点 | /health /cloudflare /turnstile /iuam | /health /turnstile /cf_clearance /result |
 | 响应 | `{"success":true,"token":...}` | `{"errorId":0,"status":"ready","solution":{...},"elapsed_time":...}` |
 | 错误 | `{"success":false,"message":...}` | `{"errorId":1,"errorCode":"ERROR_XXX","errorDescription":...}` |
 | timeout | `timeOut`（毫秒） | `timeout`（秒，10-180，默认 90） |
@@ -748,7 +748,9 @@ real 模式只加载 `url` 指向的**一个页面**，没有：cookie 注入、
 映射关系：
 - `/turnstile` → turnstile 模式
 - `/cf_clearance` → iuam 模式（返回 cf_clearance Cookie 对象 + user_agent + ip）
-- `/balance` → 占位（不做计费，全部返回 0）
+
+> 早期版本曾提供一个占位 `/balance` 端点（全部返回 0）。按「不做任何计费系统」的
+> 要求，该端点与所有计费/余额/限额字段已**整体删除**，接口里不再有任何计费相关内容。
 
 ### 16.3 实现
 
@@ -765,7 +767,6 @@ real 模式只加载 `url` 指向的**一个页面**，没有：cookie 注入、
 
 | 测试 | 结果 |
 |---|---|
-| /balance Bearer | errorId:0 + 全字段 |
 | 错 key | ERROR_KEY_DOES_NOT_EXIST |
 | ?api_key= 认证 | 通过 |
 | GET /turnstile 立即返回 taskId | 通过 |
@@ -780,6 +781,4 @@ real 模式只加载 `url` 指向的**一个页面**，没有：cookie 注入、
 ### 16.5 未做（明确排除）
 
 - reCAPTCHA v3 / Enterprise：无此端点
-- 计费 / 余额 / 限额：/balance 返回占位 0，不做真实记账
-- 组合计费（clearance + 原验证码扣 2 次）：不做
 - cf_clearance 的 domain 字段：cookies 只存 name/value，拿不到 domain，返回空串

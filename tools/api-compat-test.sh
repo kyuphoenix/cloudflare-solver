@@ -1,5 +1,5 @@
 #!/bin/bash
-# 文档兼容层实测：GET/POST、三种认证、taskId/result、balance、errorId 格式
+# 文档兼容层实测：GET/POST、三种认证、taskId/result、errorId 格式
 set -u
 PORT=503
 pkill -9 -f 'release/turnstile-solve[r]' 2>/dev/null; pkill -9 -f 'chrome-linu[x]64' 2>/dev/null; sleep 3
@@ -11,14 +11,14 @@ for i in $(seq 1 30); do sleep 1; curl -s -m 2 "http://127.0.0.1:$PORT/health" |
 B="http://127.0.0.1:$PORT"
 A="Authorization: Bearer sk-test123"
 
-echo "=== 1. /balance（Bearer）==="
-curl -s -m 5 "$B/balance" -H "$A"; echo
+echo "=== 1. 认证通过（Bearer，/result 缺 id 应返回 ERROR_WRONG_CAPTCHA_ID）==="
+curl -s -m 5 "$B/result?id=x" -H "$A"; echo
 
 echo "=== 2. 认证失败（错 key）==="
-curl -s -m 5 "$B/balance" -H "X-API-Key: wrong"; echo
+curl -s -m 5 "$B/result?id=x" -H "X-API-Key: wrong"; echo
 
 echo "=== 3. api_key 查询参数认证 ==="
-curl -s -m 5 "$B/balance?api_key=sk-test123"; echo
+curl -s -m 5 "$B/result?id=x&api_key=sk-test123"; echo
 
 echo "=== 4. GET /turnstile 提交（应立刻返回 taskId）==="
 R=$(curl -s -m 10 "$B/turnstile?url=https://ts-test-a.850183221.workers.dev/&sitekey=0x4AAAAAAGg8trPhRqBSgTLj" -H "$A")
