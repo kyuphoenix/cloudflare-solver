@@ -721,3 +721,65 @@ real 模式只加载 `url` 指向的**一个页面**，没有：cookie 注入、
 「等某选择器出现再操作」。所以「登录后才出现的 Turnstile」「需要先点几下才展开的挂件」
 仍然处理不了 —— 这是能力缺口，不是站点专属逻辑能补的。要支持得给 `SolveJob` 加字段
 （cookies / headers / 前置动作），属于另一件事。
+
+---
+
+## 16. 接口改造：兼容「异步任务 + errorId」文档（2026-12-05）
+
+### 16.1 背景
+
+原接口是**同步**的：`POST /turnstile` 直接阻塞到出 token 再返回。目标文档描述的是
+**异步任务平台**：提交立即返回 `taskId`，再 `GET /result?id=` 轮询。两者不兼容。
+
+按需求只做 **cf 打码部分**的接口兼容，**不做 reCAPTCHA、不做计费系统**。
+
+### 16.2 改动
+
+| 维度 | 之前 | 之后 |
+|---|---|---|
+| 协议 | 只有 POST | GET + POST |
+| 认证 | X-API-Key / Bearer | 再加 `?api_key=` 查询参数 |
+| 模式 | 同步阻塞返回 token | 异步：立即返回 `{"errorId":0,"taskId":"..."}` |
+| 端点 | /health /cloudflare /turnstile /iuam | /health /turnstile /cf_clearance /result /balance |
+| 响应 | `{"success":true,"token":...}` | `{"errorId":0,"status":"ready","solution":{...},"elapsed_time":...}` |
+| 错误 | `{"success":false,"message":...}` | `{"errorId":1,"errorCode":"ERROR_XXX","errorDescription":...}` |
+| timeout | `timeOut`（毫秒） | `timeout`（秒，10-180，默认 90） |
+
+映射关系：
+- `/turnstile` → turnstile 模式
+- `/cf_clearance` → iuam 模式（返回 cf_clearance Cookie 对象 + user_agent + ip）
+- `/balance` → 占位（不做计费，全部返回 0）
+
+### 16.3 实现
+
+- 新增 `src/tasks.rs`：`TaskStore`，taskId → {Processing/Ready/Failed}，10 分钟 TTL，
+  按 API key 隔离（不同 key 看不到彼此任务）。提交时起后台线程跑同步的 `SolverPool::solve`，
+  主线程立即返回 taskId。
+- `HttpHead` 保留 query string，新增 `query_param()`（含 percent-decode）。
+- `route()` 重写：GET/POST 都走同一套参数解析（`param()`：GET 读 query，POST 读 body 再退回 query）。
+- 响应层 `solution_json()` 把 `SolveOutcome` 转成文档的 solution 结构。
+- 删掉旧的同步响应链（`SolveOutcome::to_json/to_token_json/to_clearance_json`、
+  `SolveJob::from_json_with_mode`、`proxy::parse_from_request_body` 等），零编译警告。
+
+### 16.4 实测（WSL 原生 + 有头）
+
+| 测试 | 结果 |
+|---|---|
+| /balance Bearer | errorId:0 + 全字段 |
+| 错 key | ERROR_KEY_DOES_NOT_EXIST |
+| ?api_key= 认证 | 通过 |
+| GET /turnstile 立即返回 taskId | 通过 |
+| /result 轮询 → ready + token | 3.5s |
+| 不存在 taskId | ERROR_WRONG_CAPTCHA_ID |
+| 缺 url | ERROR_WRONG_PAGEURL |
+| POST JSON /turnstile | 通过 |
+| /cf_clearance 提交 | 返回 taskId（靶站非整页 CF，轮询到 UNSOLVABLE，属站点性质） |
+| timeout 越界 | 不报错（clamp） |
+| 未知路径 | 404 ERROR_WRONG_PAGEURL |
+
+### 16.5 未做（明确排除）
+
+- reCAPTCHA v3 / Enterprise：无此端点
+- 计费 / 余额 / 限额：/balance 返回占位 0，不做真实记账
+- 组合计费（clearance + 原验证码扣 2 次）：不做
+- cf_clearance 的 domain 字段：cookies 只存 name/value，拿不到 domain，返回空串

@@ -28,46 +28,37 @@ pub struct SolveJob {
 }
 
 impl SolveJob {
-    // if the route already picked the mode (POST /turnstile or /iuam) we take that and ignore
-    // any "mode" in the body; otherwise (POST /cloudflare) the mode must come from the body.
-    pub fn from_json_with_mode(body: &str, mode_override: Option<&str>) -> Result<Self, String> {
-        let mode = match mode_override {
-            Some(mode) => mode.to_string(),
-            None => match json::find_string(body, "mode") {
-                Some(mode) if mode == "iuam" || mode == "turnstile" => mode,
-                _ => {
-                    return Err(
-                        "missing or invalid mode (must be iuam or turnstile)".to_string(),
-                    )
-                }
-            },
-        };
-
-        let url = match json::find_string(body, "url") {
-            Some(value) if value.starts_with("http://") || value.starts_with("https://") => value,
-            Some(_) => return Err("url must start with http:// or https://".to_string()),
-            None => return Err("missing url parameter".to_string()),
-        };
-
-        let proxy = crate::proxy::parse_from_request_body(body)?;
-        let sitekey = json::find_string_array(body, "sitekey").unwrap_or_default();
-        if mode == "turnstile" && sitekey.is_empty() {
-            return Err("missing or empty sitekey parameter".to_string());
+    // 从「已解析好的参数」构造，供文档兼容层（GET query / POST JSON 统一）使用。
+    // mode 由路由决定（turnstile / iuam），sitekey 单值，proxy 已解析。
+    pub fn from_params(
+        mode: &str,
+        url: String,
+        sitekey: Option<String>,
+        proxy: Option<ProxyConfig>,
+        action: Option<String>,
+        cdata: Option<String>,
+    ) -> Result<Self, String> {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("url must start with http:// or https://".to_string());
         }
-        let cdata = json::find_string(body, "cdata");
-        let action = json::find_string(body, "action");
-
+        let sitekey_vec: Vec<String> = sitekey.into_iter().collect();
+        if mode == "turnstile" && sitekey_vec.is_empty() {
+            return Err("missing sitekey parameter".to_string());
+        }
         Ok(Self {
-            mode,
+            mode: mode.to_string(),
             url,
             proxy,
-            sitekey,
+            sitekey: sitekey_vec,
             cdata,
             action,
         })
     }
 }
 
+// 部分字段（success/cookies/elapsed/timings）当前响应层没全用，但保留完整语义，
+// 便于调试与未来扩展（比如返回完整 cookie 集或分阶段耗时）。
+#[allow(dead_code)]
 pub struct SolveOutcome {
     pub success: bool,
     pub token: Option<String>,
@@ -79,132 +70,6 @@ pub struct SolveOutcome {
     pub elapsed: String,
     pub elapsed_ms: u128,
     pub timings: Option<String>,
-}
-
-impl SolveOutcome {
-    pub fn to_json(&self) -> String {
-        if self.cf_clearance.is_some() {
-            return self.to_clearance_json();
-        }
-        if self.token.is_some() || self.tokens.is_some() {
-            return self.to_token_json();
-        }
-
-        let mut fields = vec![
-            (
-                "success",
-                if self.success { "true" } else { "false" }.to_string(),
-            ),
-            ("elapsed", json::string(&self.elapsed)),
-            ("elapsed_ms", self.elapsed_ms.to_string()),
-        ];
-        if let Some(ref timings) = self.timings {
-            fields.push(("timings", timings.clone()));
-        }
-        if let Some(ref token) = self.token {
-            fields.push(("token", json::string(token)));
-        }
-        if let Some(ref tokens) = self.tokens {
-            let tokens_json = format!(
-                "[{}]",
-                tokens
-                    .iter()
-                    .map(|token| json::string(token))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            fields.push(("tokens", tokens_json));
-        }
-        if let Some(ref cookies) = self.cookies {
-            let mut headers = vec![("Cookie", json::string(&cookie_header_value(cookies)))];
-            if let Some(ref ua) = self.user_agent {
-                headers.push(("User-Agent", json::string(ua)));
-            }
-            fields.push(("headers", json::object(&headers)));
-        } else if let Some(ref clearance) = self.cf_clearance {
-            let mut headers = vec![(
-                "Cookie",
-                json::string(&format!("cf_clearance={};", clearance)),
-            )];
-            if let Some(ref ua) = self.user_agent {
-                headers.push(("User-Agent", json::string(ua)));
-            }
-            fields.push(("headers", json::object(&headers)));
-        }
-        json::object(&fields)
-    }
-
-    fn to_token_json(&self) -> String {
-        let mut fields = Vec::new();
-        if let Some(ref token) = self.token {
-            fields.push(("token", json::string(token)));
-        }
-        if let Some(ref tokens) = self.tokens {
-            let tokens_json = format!(
-                "[{}]",
-                tokens
-                    .iter()
-                    .map(|token| json::string(token))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            fields.push(("tokens", tokens_json));
-        }
-        fields.push(("elapsed", json::string(&self.elapsed)));
-        // per-stage timings exposed only with DEBUG so the normal response stays clean
-        if std::env::var("DEBUG").is_ok() {
-            if let Some(ref timings) = self.timings {
-                fields.push(("timings", timings.clone()));
-            }
-        }
-        fields.push(("status", json::string("completed")));
-        json::object(&fields)
-    }
-
-    fn to_clearance_json(&self) -> String {
-        let mut fields = Vec::new();
-        if let Some(ref cookies) = self.cookies {
-            let mut headers = vec![("Cookie", json::string(&cookie_header_value(cookies)))];
-            if let Some(ref ua) = self.user_agent {
-                headers.push(("User-Agent", json::string(ua)));
-            }
-            fields.push(("headers", json::object(&headers)));
-        } else if let Some(ref clearance) = self.cf_clearance {
-            let mut headers = vec![(
-                "Cookie",
-                json::string(&format!("cf_clearance={};", clearance)),
-            )];
-            if let Some(ref ua) = self.user_agent {
-                headers.push(("User-Agent", json::string(ua)));
-            }
-            fields.push(("headers", json::object(&headers)));
-        }
-        fields.push((
-            "ip",
-            json::string(self.ip.as_deref().unwrap_or("127.0.0.1")),
-        ));
-        fields.push(("elapsed", json::string(&self.elapsed)));
-        fields.push(("elapsed_ms", self.elapsed_ms.to_string()));
-        if std::env::var("DEBUG").is_ok() {
-            if let Some(ref timings) = self.timings {
-                fields.push(("timings", timings.clone()));
-            }
-        }
-        fields.push(("status", json::string("completed")));
-        json::object(&fields)
-    }
-}
-
-fn cookie_header_value(cookies: &[(String, String)]) -> String {
-    let mut header = cookies
-        .iter()
-        .map(|(name, value)| format!("{}={}", name, value))
-        .collect::<Vec<_>>()
-        .join("; ");
-    if !header.is_empty() {
-        header.push(';');
-    }
-    header
 }
 
 fn response_ip_placeholder() -> String {

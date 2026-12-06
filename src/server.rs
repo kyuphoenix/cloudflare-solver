@@ -1,4 +1,5 @@
-use crate::solver::{SolveJob, SolverPool, SolveError};
+use crate::solver::{SolveJob, SolveOutcome, SolverPool};
+use crate::tasks::{TaskStore, TaskView};
 use std::env;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -9,6 +10,7 @@ use std::time::Duration;
 struct HttpRequest {
     method: String,
     path: String,
+    query: String,
     body: String,
 }
 
@@ -17,6 +19,8 @@ struct HttpRequest {
 struct HttpHead {
     method: String,
     path: String,
+    // raw query string after '?', without the leading '?' (empty when absent)
+    query: String,
     headers: Vec<(String, String)>,
     content_length: usize,
     // whatever was already read past the blank line after the headers
@@ -41,6 +45,7 @@ pub fn serve(port: u16, service: Arc<SolverPool>) -> Result<(), String> {
         .map_err(|err| format!("failed to configure HTTP listener: {}", err))?;
 
     let keys = Arc::new(ApiKeys::from_env());
+    let tasks = Arc::new(TaskStore::new());
     if keys.enabled() {
         println!(
             "[System] API key auth enabled ({} accepted key(s))",
@@ -67,8 +72,9 @@ pub fn serve(port: u16, service: Arc<SolverPool>) -> Result<(), String> {
                 }
                 let service = Arc::clone(&service);
                 let keys = Arc::clone(&keys);
+                let tasks = Arc::clone(&tasks);
                 thread::spawn(move || {
-                    if let Err(err) = handle_connection(stream, service, keys) {
+                    if let Err(err) = handle_connection(stream, service, keys, tasks) {
                         eprintln!("[HTTP] {}", err);
                     }
                 });
@@ -127,8 +133,11 @@ impl HttpHead {
         let target = parts
             .next()
             .ok_or_else(|| "missing HTTP target".to_string())?;
-        // drop the query string, we route on path only
-        let path = target.split('?').next().unwrap_or(target).to_string();
+        // split path and query; we route on path but keep the query for GET params
+        let (path, query) = match target.split_once('?') {
+            Some((path, query)) => (path.to_string(), query.to_string()),
+            None => (target.to_string(), String::new()),
+        };
 
         let mut content_length = 0usize;
         let mut headers: Vec<(String, String)> = Vec::new();
@@ -151,6 +160,7 @@ impl HttpHead {
         Ok(Self {
             method,
             path,
+            query,
             headers,
             content_length,
             buffered: buffer[header_end..].to_vec(),
@@ -162,6 +172,11 @@ impl HttpHead {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+
+    // first value of a query-string parameter (percent-decoded), if present
+    fn query_param(&self, name: &str) -> Option<String> {
+        query_param(&self.query, name)
     }
 
     // drains whatever is left of the declared body and turns the head into a full
@@ -189,6 +204,7 @@ impl HttpHead {
         Ok(HttpRequest {
             method: self.method,
             path: self.path,
+            query: self.query,
             body,
         })
     }
@@ -229,8 +245,10 @@ impl ApiKeys {
     }
 }
 
-// X-API-Key wins; otherwise Authorization: Bearer <key> (the scheme is
-// case-insensitive, the key itself is not)
+// three accepted forms, in priority order:
+//   X-API-Key: <key>
+//   Authorization: Bearer <key>   (scheme case-insensitive, key is not)
+//   ?api_key=<key>                (query string, for clients that can't set headers)
 fn presented_key(request: &HttpHead) -> Option<String> {
     if let Some(value) = request.header("x-api-key") {
         let value = value.trim();
@@ -239,16 +257,76 @@ fn presented_key(request: &HttpHead) -> Option<String> {
         }
     }
 
-    let value = request.header("authorization")?.trim();
-    let (scheme, rest) = value.split_once(char::is_whitespace)?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
+    if let Some(value) = request.header("authorization") {
+        if let Some((scheme, rest)) = value.trim().split_once(char::is_whitespace) {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                let rest = rest.trim();
+                if !rest.is_empty() {
+                    return Some(rest.to_string());
+                }
+            }
+        }
     }
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return None;
+
+    if let Some(value) = request.query_param("api_key") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
     }
-    Some(rest.to_string())
+
+    None
+}
+
+// parse "a=1&b=2" and return the first value for `name`, percent-decoded
+// ('+' as space, %XX as byte). returns None when the key is absent.
+fn query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        };
+        if percent_decode(key) == name {
+            return Some(percent_decode(value));
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hi = (bytes[index + 1] as char).to_digit(16);
+                let lo = (bytes[index + 2] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(hi), Some(lo)) => {
+                        out.push((hi * 16 + lo) as u8);
+                        index += 3;
+                    }
+                    _ => {
+                        out.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // compares the whole string even after a mismatch so a wrong key can't be
@@ -309,14 +387,17 @@ fn handle_connection(
     mut stream: TcpStream,
     service: Arc<SolverPool>,
     keys: Arc<ApiKeys>,
+    tasks: Arc<TaskStore>,
 ) -> Result<(), String> {
     // headers first: an unauthenticated caller never gets its body buffered
     let head = HttpHead::read_from(&mut stream, service.timeout())?;
+    // 任务归属：用 presented key 做隔离；未启用鉴权时为空串（公共池）
+    let owner = presented_key(&head).unwrap_or_default();
     let response = match authorize(&head, &keys) {
         Some(rejection) => rejection,
         None => {
             let request = head.into_request(&mut stream)?;
-            route(request, &service)
+            route(request, &service, &tasks, &owner)
         }
     };
     response.write_to(&mut stream)
@@ -335,23 +416,13 @@ fn authorize(head: &HttpHead, keys: &ApiKeys) -> Option<HttpResponse> {
         );
     }
     Some(
-        json_error(401, "Unauthorized")
+        error_response(401, "ERROR_KEY_DOES_NOT_EXIST", "Unauthorized")
             .with_header("WWW-Authenticate", "Bearer realm=\"turnstile-solver\""),
     )
 }
 
 // /cloudflare reads the mode from the body; /turnstile and /iuam set it from the
 // path so callers can skip the "mode" field entirely
-fn route(request: HttpRequest, service: &SolverPool) -> HttpResponse {
-    match (request.method.as_str(), request.path.as_str()) {
-        ("GET", "/health") => health(service),
-        ("POST", "/cloudflare") => solve_cloudflare(request.body, None, service),
-        ("POST", "/turnstile") => solve_cloudflare(request.body, Some("turnstile"), service),
-        ("POST", "/iuam") => solve_cloudflare(request.body, Some("iuam"), service),
-        _ => json_error(404, "Not Found"),
-    }
-}
-
 fn health(service: &SolverPool) -> HttpResponse {
     let (capacity, available, active) = service.capacity_snapshot();
     HttpResponse::json(
@@ -369,47 +440,186 @@ fn health(service: &SolverPool) -> HttpResponse {
     )
 }
 
-// mode_override is Some when the route already fixed the mode (/turnstile, /iuam); None for /cloudflare
-fn solve_cloudflare(body: String, mode_override: Option<&str>, service: &SolverPool) -> HttpResponse {
-    let request = match SolveJob::from_json_with_mode(&body, mode_override) {
-        Ok(request) => request,
-        Err(err) => return json_error(400, &err),
-    };
-
-    let url = request.url.clone();
-    let sitekey = request.sitekey.first().cloned().unwrap_or_default();
-    // stamp the request-time now; the POST line is printed with the result so
-    // concurrent solves don't interleave in the TUI
-    let started = crate::tui::now_hms();
-
-    match service.solve(request) {
-        Ok(result) => {
-            let token = result
-                .token
-                .clone()
-                .or_else(|| result.tokens.as_ref().and_then(|t| t.first().cloned()))
-                .or_else(|| result.cf_clearance.clone())
-                .unwrap_or_default();
-            crate::tui::log_done(&started, &url, &sitekey, result.elapsed_ms, &token);
-            HttpResponse::json(200, &result.to_json())
+// 文档兼容层：GET/POST 都支持；/turnstile 与 /cf_clearance 立即返回 taskId，
+// 由 /result 轮询。响应与错误统一用 errorId / errorCode 体系。
+fn route(request: HttpRequest, service: &Arc<SolverPool>, tasks: &Arc<TaskStore>, owner: &str) -> HttpResponse {
+    let method = request.method.as_str();
+    match (method, request.path.as_str()) {
+        ("GET", "/health") | ("POST", "/health") => health(service),
+        ("GET", "/turnstile") | ("POST", "/turnstile") => {
+            submit_task(&request, "turnstile", service, tasks, owner)
         }
-        Err(SolveError::TooManyRequests) => {
-            crate::tui::log_fail(&started, &url, &sitekey, "too many requests");
-            json_error(429, "Too Many Requests")
+        ("GET", "/cf_clearance") | ("POST", "/cf_clearance") => {
+            submit_task(&request, "iuam", service, tasks, owner)
         }
-        Err(SolveError::Internal(err)) => {
-            crate::tui::log_fail(&started, &url, &sitekey, &err);
-            json_error(500, &err)
-        }
+        ("GET", "/result") | ("POST", "/result") => result(&request, tasks, owner),
+        ("GET", "/balance") | ("POST", "/balance") => balance(),
+        _ => error_response(404, "ERROR_WRONG_PAGEURL", "Not Found"),
     }
 }
 
-fn json_error(status: u16, message: &str) -> HttpResponse {
+// 从 GET query 或 POST JSON body 里取一个参数（GET 优先 query，POST 优先 body）
+fn param(request: &HttpRequest, name: &str) -> Option<String> {
+    if request.method == "GET" {
+        query_param(&request.query, name)
+    } else {
+        // POST：先看 body JSON，没有再退回 query（兼容两种混用）
+        json::find_string(&request.body, name).or_else(|| query_param(&request.query, name))
+    }
+}
+
+// 解析出 SolveJob（turnstile / iuam 共用），失败返回 errorId 格式
+fn build_job(request: &HttpRequest, mode: &str) -> Result<SolveJob, HttpResponse> {
+    let url = match param(request, "url") {
+        Some(value) => value,
+        None => return Err(error_response(200, "ERROR_WRONG_PAGEURL", "missing url parameter")),
+    };
+    let sitekey = param(request, "sitekey");
+    let action = param(request, "action");
+    let cdata = param(request, "cdata");
+    let proxy = match param(request, "proxy") {
+        Some(spec) if !spec.trim().is_empty() => match crate::proxy::parse_proxy_string(&spec) {
+            Ok(config) => Some(config),
+            Err(err) => {
+                return Err(error_response(200, "ERROR_WRONG_PAGEURL", &format!("bad proxy: {}", err)))
+            }
+        },
+        _ => None,
+    };
+    SolveJob::from_params(mode, url, sitekey, proxy, action, cdata)
+        .map_err(|err| error_response(200, "ERROR_WRONG_PAGEURL", &err))
+}
+
+// 提交任务：立刻返回 {"errorId":0,"taskId":"..."}
+fn submit_task(
+    request: &HttpRequest,
+    mode: &str,
+    service: &Arc<SolverPool>,
+    tasks: &Arc<TaskStore>,
+    owner: &str,
+) -> HttpResponse {
+    let job = match build_job(request, mode) {
+        Ok(job) => job,
+        Err(response) => return response,
+    };
+    // timeout 参数（秒，10-180，默认 90）—— 目前仅做校验与记录，实际预算由 SolverPool 决定。
+    if let Some(seconds) = param(request, "timeout").and_then(|v| v.trim().parse::<u64>().ok()) {
+        let clamped = seconds.clamp(10, 180);
+        if env::var("DEBUG").is_ok() {
+            println!("[HTTP] task timeout request={}s clamped={}s", seconds, clamped);
+        }
+    }
+    let task_id = tasks.submit(Arc::clone(service), job, owner.to_string());
+    HttpResponse::json(
+        200,
+        &json::object(&[
+            ("errorId", "0".to_string()),
+            ("taskId", json::string(&task_id)),
+        ]),
+    )
+}
+
+// 轮询结果
+fn result(request: &HttpRequest, tasks: &Arc<TaskStore>, owner: &str) -> HttpResponse {
+    let id = match param(request, "id") {
+        Some(value) => value,
+        None => {
+            return error_response(200, "ERROR_WRONG_CAPTCHA_ID", "missing id parameter");
+        }
+    };
+    match tasks.view(&id, owner) {
+        TaskView::Processing => HttpResponse::json(
+            200,
+            &json::object(&[
+                ("errorId", "0".to_string()),
+                ("status", json::string("processing")),
+            ]),
+        ),
+        TaskView::Ready(outcome) => HttpResponse::json(200, &solution_json(&outcome)),
+        TaskView::Failed(err) => {
+            let code = if err == "ERROR_NO_SLOT_AVAILABLE" {
+                "ERROR_NO_SLOT_AVAILABLE"
+            } else {
+                "ERROR_CAPTCHA_UNSOLVABLE"
+            };
+            error_response(200, code, &err)
+        }
+        TaskView::NotFound => error_response(
+            200,
+            "ERROR_WRONG_CAPTCHA_ID",
+            "task not found, not yours, or expired",
+        ),
+    }
+}
+
+// /balance：不做计费系统，返回诚实的占位（无限额、余额未知）
+fn balance() -> HttpResponse {
+    HttpResponse::json(
+        200,
+        &json::object(&[
+            ("errorId", "0".to_string()),
+            ("balance", "0".to_string()),
+            ("quota_total", "0".to_string()),
+            ("quota_used", "0".to_string()),
+            ("daily_limit", "0".to_string()),
+            ("daily_used", "0".to_string()),
+            ("rpm_limit", "0".to_string()),
+            ("concurrency_limit", "0".to_string()),
+            ("in_flight", "0".to_string()),
+            ("expires_at", "null".to_string()),
+        ]),
+    )
+}
+
+// 把 SolveOutcome 转成文档的 solution 结构
+fn solution_json(outcome: &SolveOutcome) -> String {
+    let mut solution = Vec::new();
+    if let Some(ref token) = outcome.token {
+        solution.push(("token", json::string(token)));
+    }
+    if let Some(ref tokens) = outcome.tokens {
+        if let Some(first) = tokens.first() {
+            solution.push(("token", json::string(first)));
+        }
+    }
+    if let Some(ref clearance) = outcome.cf_clearance {
+        // Cookie 对象：name/value/domain/path
+        let cookie = json::object(&[
+            ("name", json::string("cf_clearance")),
+            ("value", json::string(clearance)),
+            ("domain", json::string("")),
+            ("path", json::string("/")),
+        ]);
+        solution.push(("cf_clearance", cookie));
+    }
+    if let Some(ref ua) = outcome.user_agent {
+        solution.push(("userAgent", json::string(ua)));
+        solution.push(("user_agent", json::string(ua)));
+    }
+    if let Some(ref ip) = outcome.ip {
+        solution.push(("ip", json::string(ip)));
+    }
+    let elapsed_secs = outcome.elapsed_ms as f64 / 1000.0;
+    HttpResponse::json(
+        200,
+        &json::object(&[
+            ("errorId", "0".to_string()),
+            ("status", json::string("ready")),
+            ("solution", json::object(&solution)),
+            ("elapsed_time", format!("{:.2}", elapsed_secs)),
+        ]),
+    )
+    .body
+}
+
+// errorId 格式的错误响应
+fn error_response(status: u16, code: &str, description: &str) -> HttpResponse {
     HttpResponse::json(
         status,
         &json::object(&[
-            ("success", "false".to_string()),
-            ("message", json::string(message)),
+            ("errorId", "1".to_string()),
+            ("errorCode", json::string(code)),
+            ("errorDescription", json::string(description)),
         ]),
     )
 }
@@ -490,10 +700,6 @@ pub(crate) mod json {
                 Value::Array(values) => Some(values),
                 _ => None,
             }
-        }
-
-        pub fn is_object(&self) -> bool {
-            matches!(self, Value::Object(_))
         }
 
         // whole-number floats print without a trailing .0
@@ -584,16 +790,6 @@ pub(crate) mod json {
     pub fn find_number(input: &str, key: &str) -> Option<f64> {
         let value = parse(input).ok()?;
         value_at_path(&value, key)?.as_f64()
-    }
-
-    // also accepts a lone string and wraps it as a one-item vec
-    pub fn find_string_array(input: &str, key: &str) -> Option<Vec<String>> {
-        let value = parse(input).ok()?;
-        match value_at_path(&value, key)? {
-            Value::Array(arr) => arr.iter().map(value_to_string).collect(),
-            Value::String(s) => Some(vec![s.clone()]),
-            _ => None,
-        }
     }
 
     pub fn parse(input: &str) -> Result<Value, String> {

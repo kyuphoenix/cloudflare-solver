@@ -1,6 +1,4 @@
 use crate::base64;
-use crate::server::json;
-use crate::server::json::Value;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,53 +31,9 @@ impl ProxyConfig {
     }
 }
 
-pub fn parse_from_request_body(body: &str) -> Result<Option<ProxyConfig>, String> {
-    let value: Value = json::parse(body).map_err(|err| format!("invalid JSON body: {}", err))?;
-    let Some(proxy) = value.get("proxy") else {
-        return Ok(None);
-    };
-    if matches!(proxy, Value::Null) {
-        return Ok(None);
-    }
-    if let Some(spec) = proxy.as_str() {
-        return parse_proxy_spec(spec).map(Some);
-    }
-    if proxy.is_object() {
-        return parse_proxy_object(proxy).map(Some);
-    }
-    Err("proxy must be a string or object".to_string())
-}
-
-fn parse_proxy_object(value: &Value) -> Result<ProxyConfig, String> {
-    let host = value
-        .get("host")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "proxy object must include host".to_string())?
-        .to_string();
-    let port = value
-        .get("port")
-        .and_then(|v| match v {
-            Value::String(s) => parse_port(s),
-            Value::Number(n) => parse_number_port(*n),
-            _ => None,
-        })
-        .ok_or_else(|| "proxy object must include a valid port".to_string())?;
-    let scheme = value
-        .get("protocol")
-        .and_then(|v| v.as_str())
-        .or_else(|| value.get("scheme").and_then(|v| v.as_str()))
-        .unwrap_or("http");
-
-    let mut config = parse_proxy_parts(scheme, &host, port)?;
-    config.username = value
-        .get("username")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    config.password = value
-        .get("password")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    Ok(config)
+// 供 GET 查询参数（proxy=...）直接解析一个代理串
+pub fn parse_proxy_string(spec: &str) -> Result<ProxyConfig, String> {
+    parse_proxy_spec(spec)
 }
 
 fn parse_proxy_spec(spec: &str) -> Result<ProxyConfig, String> {
@@ -181,13 +135,6 @@ fn parse_port(value: &str) -> Option<u16> {
     } else {
         Some(port)
     }
-}
-
-fn parse_number_port(value: f64) -> Option<u16> {
-    if !value.is_finite() || value.fract() != 0.0 || value <= 0.0 || value > u16::MAX as f64 {
-        return None;
-    }
-    Some(value as u16)
 }
 
 fn split_credentials(credentials: &str) -> (&str, Option<&str>) {

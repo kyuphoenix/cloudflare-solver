@@ -2,6 +2,7 @@ mod browser;
 mod solver;
 mod fingerprint;
 mod server;
+mod tasks;
 mod proxy;
 mod ws;
 mod tui;
