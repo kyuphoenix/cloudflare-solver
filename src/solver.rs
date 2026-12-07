@@ -1,6 +1,6 @@
 use crate::browser::{ChromeWorker, DevTools};
 use crate::server::json;
-use crate::proxy::{LocalProxyBridge, ProxyConfig};
+use crate::proxy::{LocalProxyBridge, ProxyConfig, Upstream};
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
@@ -183,12 +183,15 @@ pub struct SolverPool {
     // 代理浏览器：常驻，每个挂一个上游可热替换的本地桥；处理「自带代理」的请求
     proxies: Vec<ProxyWorker>,
     proxy_gate: FairGate,
-    tabs_each: usize,
     timeout: Duration,
     headless: bool,
     turnstile_script: Mutex<Arc<str>>,
     // 环境变量配置的默认代理；无自带代理的请求走它（默认浏览器）
     default_proxy: Option<ProxyConfig>,
+    // MAX_BROWSERS=1 的串行模式：单浏览器 + 单桥（上游热替换），单队列，并发=1
+    single_bridge: Option<Arc<LocalProxyBridge>>,
+    // 显式容量（/health 用）
+    capacity: usize,
     active: AtomicUsize,
 }
 
@@ -313,27 +316,49 @@ impl SolverPool {
         default_proxy: Option<ProxyConfig>,
     ) -> Result<Self, String> {
         let max_browsers = max_browsers.clamp(1, 16);
+
+        // MAX_BROWSERS=1：单浏览器 + 单桥串行模式。
+        // 唯一浏览器始终指向桥；直连/代理/默认代理都靠桥内 set_upstream 路由；单队列，并发=1。
+        if max_browsers == 1 {
+            let single_bridge = Arc::new(LocalProxyBridge::start_unset(timeout)?);
+            return Ok(Self {
+                default_worker: Mutex::new(ChromeWorker::new(timeout)),
+                default_gate: FairGate::new(1),
+                proxies: Vec::new(),
+                proxy_gate: FairGate::new(0),
+                timeout,
+                headless,
+                turnstile_script: Mutex::new(turnstile_script),
+                default_proxy,
+                single_bridge: Some(single_bridge),
+                capacity: 1,
+                active: AtomicUsize::new(0),
+            });
+        }
+
         let proxy_count = max_browsers - 1;
         let mut proxies = Vec::with_capacity(proxy_count);
         for _ in 0..proxy_count {
             // 桥先建好、上游暂空（预热/空闲态会拒接）；换上游只 set_upstream，不重启 Chrome。
-            let bridge = Arc::new(LocalProxyBridge::start_with_upstream(None, timeout)?);
+            let bridge = Arc::new(LocalProxyBridge::start_unset(timeout)?);
             proxies.push(ProxyWorker {
                 manager: Mutex::new(ChromeWorker::new(timeout)),
                 bridge,
                 busy: AtomicBool::new(false),
             });
         }
+        let capacity = tabs_each.max(1) + proxies.len();
         Ok(Self {
             default_worker: Mutex::new(ChromeWorker::new(timeout)),
             default_gate: FairGate::new(tabs_each.max(1)),
             proxies,
             proxy_gate: FairGate::new(proxy_count),
-            tabs_each: tabs_each.max(1),
             timeout,
             headless,
             turnstile_script: Mutex::new(turnstile_script),
             default_proxy,
+            single_bridge: None,
+            capacity,
             active: AtomicUsize::new(0),
         })
     }
@@ -343,7 +368,7 @@ impl SolverPool {
     }
 
     pub fn capacity_snapshot(&self) -> (usize, usize, usize) {
-        let capacity = self.tabs_each + self.proxies.len();
+        let capacity = self.capacity;
         let active = self.active.load(Ordering::SeqCst).min(capacity);
         (capacity, capacity - active, active)
     }
@@ -362,13 +387,20 @@ impl SolverPool {
             .map(Duration::from_millis)
             .unwrap_or(self.timeout);
         if std::env::var("DEBUG").is_ok() {
+            let route = if self.single_bridge.is_some() {
+                if is_proxy_task {
+                    "自带代理→单桥(热替换上游)"
+                } else {
+                    "无代理→单桥(直连/默认代理)"
+                }
+            } else if is_proxy_task {
+                "自带代理→代理浏览器"
+            } else {
+                "无代理→默认浏览器"
+            };
             println!(
                 "[Solve] {} timeout={}ms ({})",
-                if is_proxy_task {
-                    "自带代理→代理浏览器"
-                } else {
-                    "无代理→默认浏览器"
-                },
+                route,
                 timeout.as_millis(),
                 if request.timeout_ms.is_some() {
                     "客户端指定"
@@ -384,6 +416,11 @@ impl SolverPool {
             Err(err) => return Err(SolveError::Internal(err.to_string())),
         };
 
+        // MAX_BROWSERS=1 串行模式：单浏览器 + 单桥 + 单队列，总并发=1。
+        if self.single_bridge.is_some() {
+            return self.solve_single(request, is_proxy_task, timeout, &turnstile_script, started_at);
+        }
+
         if is_proxy_task {
             self.solve_on_proxy_browser(
                 request,
@@ -395,6 +432,70 @@ impl SolverPool {
         } else {
             self.solve_on_default_browser(request, timeout, &turnstile_script, started_at)
         }
+    }
+
+    // 单浏览器串行模式：拿唯一名额 → 按有效代理设桥上游（代理请求先探活）→ 跑。
+    fn solve_single(
+        &self,
+        request: SolveJob,
+        is_proxy_task: bool,
+        timeout: Duration,
+        turnstile_script: &Arc<str>,
+        started_at: Instant,
+    ) -> Result<SolveOutcome, SolveError> {
+        let bridge = match self.single_bridge.as_ref() {
+            Some(bridge) => bridge,
+            None => return Err(SolveError::Internal("single mode without bridge".to_string())),
+        };
+        // 单队列、串行：拿唯一名额
+        let Some(_permit) = self.default_gate.acquire(queue_timeout()) else {
+            return Err(SolveError::TooManyRequests);
+        };
+        // 有效代理（已含 DEFAULT_PROXY 回落）：有则代理（自带代理先探活），无则直连。
+        let upstream = match &request.proxy {
+            Some(cfg) => {
+                if is_proxy_task {
+                    let probe = crate::proxy::probe_proxy(cfg, probe_timeout());
+                    if !probe.ok {
+                        return Err(SolveError::ProxyUnavailable(format!(
+                            "代理不可用: {}",
+                            probe.detail
+                        )));
+                    }
+                    if std::env::var("DEBUG").is_ok() {
+                        if let Some(ip) = probe.exit_ip.as_deref() {
+                            println!("[Solve] 代理探活通过 exit_ip={}", ip);
+                        }
+                    }
+                }
+                Upstream::Proxy(cfg.clone())
+            }
+            None => Upstream::Direct,
+        };
+        bridge.set_upstream(upstream);
+        let (context_page, product) = {
+            let mut manager = self
+                .default_worker
+                .lock()
+                .map_err(|err| SolveError::Internal(err.to_string()))?;
+            manager
+                .ensure_started_via_bridge(self.headless, bridge)
+                .map_err(SolveError::Internal)?;
+            let product = manager.browser_product_cached();
+            let page = manager
+                .create_context_page(None)
+                .map_err(SolveError::Internal)?;
+            (page, product)
+        };
+        self.run_and_dispose(
+            &self.default_worker,
+            context_page,
+            &request,
+            turnstile_script,
+            product,
+            timeout,
+            started_at,
+        )
     }
 
     fn solve_on_default_browser(
@@ -477,7 +578,7 @@ impl SolverPool {
         }
 
         // 热替换上游（不重启浏览器）
-        worker.bridge.set_upstream(Some(proxy.clone()));
+        worker.bridge.set_upstream(Upstream::Proxy(proxy.clone()));
 
         let (context_page, product) = {
             let mut manager = worker
@@ -558,7 +659,12 @@ impl SolverPool {
                 .default_worker
                 .lock()
                 .map_err(|err| format!("failed to lock prewarm default browser: {}", err))?;
-            manager.ensure_started(headless, self.default_proxy.clone())?;
+            // 单浏览器模式：唯一浏览器必须指向桥（上游热替换）。
+            if let Some(bridge) = self.single_bridge.as_ref() {
+                manager.ensure_started_via_bridge(headless, bridge)?;
+            } else {
+                manager.ensure_started(headless, self.default_proxy.clone())?;
+            }
             manager.ensure_browser_cdp()?;
             let _ = manager.browser_product_cached();
         }

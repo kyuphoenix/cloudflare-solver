@@ -190,26 +190,37 @@ fn display_host(host: &str) -> String {
     }
 }
 
+// 桥的上游三态：Unset=还没设置（预热/空闲，拒接）；Direct=直连出去（不经代理）；
+// Proxy=经指定上游代理。
+#[derive(Clone)]
+pub enum Upstream {
+    Unset,
+    Direct,
+    Proxy(ProxyConfig),
+}
+
 // loopback proxy chrome connects to: speaks http-proxy to chrome and does the
 // upstream hop (socks auth, proxy https, basic auth) chrome won't do itself
 pub struct LocalProxyBridge {
     addr: SocketAddr,
-    // 上游代理是**可热替换**的：浏览器常驻、--proxy-server 永远指向本桥地址，
-    // 换代理时只改这里，不用重启 Chrome。None = 尚未设置（预热/空闲态）。
-    upstream: Arc<Mutex<Option<ProxyConfig>>>,
+    // 上游是**可热替换**的：浏览器常驻、--proxy-server 永远指向本桥地址，
+    // 换上游（直连 / 某个代理）时只改这里，不用重启 Chrome。
+    upstream: Arc<Mutex<Upstream>>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl LocalProxyBridge {
     pub fn start(upstream: ProxyConfig, timeout: Duration) -> Result<Self, String> {
-        Self::start_with_upstream(Some(upstream), timeout)
+        Self::launch(Upstream::Proxy(upstream), timeout)
     }
 
-    pub fn start_with_upstream(
-        upstream: Option<ProxyConfig>,
-        timeout: Duration,
-    ) -> Result<Self, String> {
+    /// 启动一个上游暂未设置（Unset）的桥：预热/空闲态拒接，等 set_upstream。
+    pub fn start_unset(timeout: Duration) -> Result<Self, String> {
+        Self::launch(Upstream::Unset, timeout)
+    }
+
+    fn launch(upstream: Upstream, timeout: Duration) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|err| format!("failed to bind local proxy bridge: {}", err))?;
         listener
@@ -239,11 +250,11 @@ impl LocalProxyBridge {
                                 Ok(guard) => guard.clone(),
                                 Err(poisoned) => poisoned.into_inner().clone(),
                             };
-                            let Some(upstream) = current else {
+                            if matches!(current, Upstream::Unset) {
                                 // 上游还没设置（浏览器预热 / 空闲），直接拒绝，不阻塞
                                 return;
-                            };
-                            if let Err(err) = handle_client(stream, upstream, timeout) {
+                            }
+                            if let Err(err) = handle_client(stream, current, timeout) {
                                 eprintln!("[Proxy] {}", err);
                             }
                         });
@@ -271,8 +282,8 @@ impl LocalProxyBridge {
         format!("http://{}", self.addr)
     }
 
-    /// 热替换上游代理。对已建立的隧道无影响，只影响之后新建的连接。
-    pub fn set_upstream(&self, upstream: Option<ProxyConfig>) {
+    /// 热替换上游（直连 / 代理）。对已建立的隧道无影响，只影响之后新建的连接。
+    pub fn set_upstream(&self, upstream: Upstream) {
         match self.upstream.lock() {
             Ok(mut guard) => *guard = upstream,
             Err(poisoned) => *poisoned.into_inner() = upstream,
@@ -298,7 +309,7 @@ struct HttpHead {
 
 fn handle_client(
     mut client: TcpStream,
-    upstream: ProxyConfig,
+    upstream: Upstream,
     timeout: Duration,
 ) -> Result<(), String> {
     set_timeouts(&mut client, timeout)?;
@@ -326,7 +337,7 @@ fn handle_client(
 // CONNECT: chrome does its own tls inside the tunnel, we never see it
 fn handle_connect(
     mut client: TcpStream,
-    upstream: &ProxyConfig,
+    upstream: &Upstream,
     target: &str,
     pending: &[u8],
     timeout: Duration,
@@ -335,7 +346,16 @@ fn handle_connect(
     if std::env::var("DEBUG").is_ok() && host.contains("cloudflare") {
         println!("[Proxy] CONNECT {}:{}", host, port);
     }
-    let mut remote = connect_to_target(upstream, &host, port, timeout)?;
+    let mut remote = match upstream {
+        Upstream::Unset => return Err("upstream not set".to_string()),
+        Upstream::Direct => {
+            let mut stream = TcpStream::connect((host.as_str(), port))
+                .map_err(|err| format!("failed to connect origin: {}", err))?;
+            set_timeouts(&mut stream, timeout)?;
+            stream
+        }
+        Upstream::Proxy(cfg) => connect_to_target(cfg, &host, port, timeout)?,
+    };
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .map_err(|err| format!("failed to confirm CONNECT: {}", err))?;
@@ -349,29 +369,43 @@ fn handle_connect(
 
 fn handle_http_request(
     client: TcpStream,
-    upstream: &ProxyConfig,
+    upstream: &Upstream,
     header_text: &str,
     pending: &[u8],
     timeout: Duration,
 ) -> Result<(), String> {
     let (host, port, path) = target_from_request(header_text)?;
-    let mut remote = if upstream.scheme == "http" || upstream.scheme == "https" {
-        let mut stream = TcpStream::connect((upstream.host.as_str(), upstream.port))
-            .map_err(|err| format!("failed to connect upstream proxy: {}", err))?;
-        set_timeouts(&mut stream, timeout)?;
-        let header = rewrite_header_for_upstream_proxy(header_text, upstream)?;
-        stream
-            .write_all(header.as_bytes())
-            .map_err(|err| format!("failed to write upstream proxy request: {}", err))?;
-        stream
-    } else {
-        // socks: we connect to the origin, so rewrite to origin-form
-        let mut stream = connect_to_target(upstream, &host, port, timeout)?;
-        let header = rewrite_header_for_origin(header_text, &path)?;
-        stream
-            .write_all(header.as_bytes())
-            .map_err(|err| format!("failed to write proxied request: {}", err))?;
-        stream
+    let mut remote = match upstream {
+        Upstream::Proxy(cfg) if cfg.scheme == "http" || cfg.scheme == "https" => {
+            let mut stream = TcpStream::connect((cfg.host.as_str(), cfg.port))
+                .map_err(|err| format!("failed to connect upstream proxy: {}", err))?;
+            set_timeouts(&mut stream, timeout)?;
+            let header = rewrite_header_for_upstream_proxy(header_text, cfg)?;
+            stream
+                .write_all(header.as_bytes())
+                .map_err(|err| format!("failed to write upstream proxy request: {}", err))?;
+            stream
+        }
+        Upstream::Proxy(cfg) => {
+            // socks: 连到 origin，改写成 origin-form
+            let mut stream = connect_to_target(cfg, &host, port, timeout)?;
+            let header = rewrite_header_for_origin(header_text, &path)?;
+            stream
+                .write_all(header.as_bytes())
+                .map_err(|err| format!("failed to write proxied request: {}", err))?;
+            stream
+        }
+        Upstream::Direct => {
+            let mut stream = TcpStream::connect((host.as_str(), port))
+                .map_err(|err| format!("failed to connect origin: {}", err))?;
+            set_timeouts(&mut stream, timeout)?;
+            let header = rewrite_header_for_origin(header_text, &path)?;
+            stream
+                .write_all(header.as_bytes())
+                .map_err(|err| format!("failed to write proxied request: {}", err))?;
+            stream
+        }
+        Upstream::Unset => return Err("upstream not set".to_string()),
     };
 
     if !pending.is_empty() {

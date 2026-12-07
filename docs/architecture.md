@@ -282,6 +282,9 @@ setup
   就没有「真直连」——默认浏览器统一走它。
 - 单次请求参数 `proxy=...`（POST body / GET query）优先于一切：带了就走代理浏览器、用这个代理。
 
+> **`MAX_BROWSERS=1` 例外（串行模式）**：此时不再分两类浏览器，退化为「单浏览器 + 单桥 + 单队列、总并发 1」。
+> 直连 / 自带代理 / `DEFAULT_PROXY` 都通过同一个 `LocalProxyBridge` 热替换上游来路由，见 §10。
+
 ### ProxyConfig 与三种落地方式
 
 `ProxyConfig { scheme, host, port, username, password }`（`proxy.rs::parse_proxy_string`）。
@@ -364,6 +367,18 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
   超时 `PROXY_PROBE_TIMEOUT_MS`（默认 5s）。探活只能排除「连不上」，保证不了「能过 CF」。
 - `prewarm()`：启动时把默认浏览器 + 所有代理浏览器（带空上游的桥）都拉起来，避免首个请求吃启动开销。
 
+### 单浏览器串行模式（`MAX_BROWSERS=1`）
+
+`MAX_BROWSERS=1` 时不分「默认 / 代理浏览器」，改为：
+
+- 只启动 **1 个浏览器**（`default_worker`），它**始终**指向一个本地代理桥（`single_bridge`）；
+- `default_gate` 与 `proxy_gate` 合并为 **单个 `FairGate(1)`**：带不带 `proxy` 的请求都进同一 FIFO，**总并发固定 1**；
+- `solve_single()` 按到达顺序轮流改桥上游：**自带代理** → 先 `probe_proxy` 探活、通过后 `set_upstream(Proxy)`；**无代理** → `set_upstream(Direct)`，若配了 `DEFAULT_PROXY` 则 `Proxy(DEFAULT_PROXY)`；
+- 换上游只 `set_upstream`、**不重启 Chrome**；探活失败直接 `ERROR_PROXY_UNREACHABLE` 并让位下一个；
+- `/health` 报 `capacity=1`。
+
+适用：小内存（1–2GB）或需严格串行隔离出口的场合。代价：所有请求（含无代理）被串成一条线。
+
 ---
 
 ## 11. 关键环境变量速查
@@ -372,7 +387,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 
 | 变量 | 作用 |
 |---|---|
-| `PORT` / `MAX_BROWSERS` / `TABS` | 监听端口 / 最大浏览器数（默认 3，代理并发=MAX_BROWSERS-1）/ 默认浏览器 tab 数 |
+| `PORT` / `MAX_BROWSERS` / `TABS` | 监听端口 / 最大浏览器数（默认 3，代理并发=MAX_BROWSERS-1；=1 时进入单浏览器串行模式，总并发 1）/ 默认浏览器 tab 数 |
 | `API_KEY` / `DEFAULT_PROXY` | 鉴权 key（逗号分隔可轮换）/ 默认浏览器用的代理（仅无自带代理的请求） |
 | `QUEUE_TIMEOUT_MS` / `PROXY_PROBE_TIMEOUT_MS` | 排队超时 / 代理探活超时 |
 | `HEADLESS` | 默认有头；headless 会让 Turnstile 拿不到 token（镜像里由 Xvfb 兜底有头） |
