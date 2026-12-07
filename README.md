@@ -110,7 +110,7 @@ docker buildx build --platform linux/amd64,linux/arm64 -t turnstile-solver .
 |------|-------------|
 | `/app/turnstile-solver` 报 `exec format error` | 镜像是 amd64 的。在 ARM 机器上重新构建，或用 `docker buildx build --platform linux/arm64`。 |
 | `Chrome at '/opt/chrome/chrome' is built for x86_64 but this program runs on aarch64 (arm64)` | arm64 镜像里塞了 x64 浏览器（旧 Dockerfile 的固定行为）。用当前 Dockerfile 重新构建，或把 `CHROME_BIN` 指向 arm64 浏览器。 |
-| `Chrome DevTools did not become ready` / 浏览器反复退出 | 一般与架构无关：给 chrome 更大 shm（`shm_size: 1gb` 或 `docker run --shm-size=1gb`），小内存板子下调 `BROWSERS`/`TABS`（2 GB 的 Pi 4 建议 `BROWSERS=1 TABS=2`）。 |
+| `Chrome DevTools did not become ready` / 浏览器反复退出 | 一般与架构无关：给 chrome 更大 shm（`shm_size: 1gb` 或 `docker run --shm-size=1gb`），小内存板子下调 `MAX_BROWSERS`/`TABS`（2 GB 的 Pi 4 建议 `MAX_BROWSERS=2 TABS=2`）。 |
 | 在 Pi / ARM 小板子上求解超时 | 挑战 JS 很吃 CPU：调大 `timeOut`（例如 `40000`），并接受每核并行数下降。 |
 
 ### 预构建镜像（GHCR）
@@ -293,15 +293,16 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | PORT | 407 | 容器内 HTTP 端口 |
-| BROWSERS | 2 | Chrome 进程数，clamp 1..16 |
-| TABS | 10 | 每个浏览器的上下文数，clamp 1..50（BROWSERS x TABS = 并行求解数） |
+| MAX_BROWSERS | 3 | **最大浏览器数**（含默认浏览器），clamp 1..16。1 个是「默认浏览器」（直连或 `DEFAULT_PROXY`）处理无自带代理的请求；剩下的 `MAX_BROWSERS-1` 个是「代理浏览器」（常驻，桥内热替换上游）处理自带代理的请求，**代理并发 = MAX_BROWSERS-1（默认 2）**。旧变量 `BROWSERS` 仍作为别名 |
+| TABS | 10 | 默认浏览器的上下文数（决定「无代理请求」的并发），clamp 1..50 |
 
 **超时与排队（毫秒）**
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | timeOut | 桩模式 29000 / 真页面 90000 | **默认失败时间**（毫秒）。客户端请求没带 `timeout` 时用它。单个阶段的预算，不是整条链路硬上限；等 token / 等 `cf_clearance` 这两段是绝对 deadline。真页面模式实测一次干净通过要 15-25s，所以默认放宽到 90s。客户端可用 `?timeout=<秒>`（10-180）覆盖本次预算 |
-| QUEUE_TIMEOUT_MS | 20000 | 没有空闲 tab 时排队多久，超时返回 429 |
+| QUEUE_TIMEOUT_MS | 20000 | 没等到空闲名额时排队多久，超时返回 429。**代理请求每次含 Chrome 启动/探活开销，队列稍长时建议调大** |
+| PROXY_PROBE_TIMEOUT_MS | 5000 | 代理探活超时（毫秒），clamp 1000..30000。自带代理的请求轮流到时先做一次独立短连接探活，失败直接返回 `ERROR_PROXY_UNREACHABLE`、不占浏览器名额 |
 | IP_FETCH_TIMEOUT_MS | 2500 | IUAM 顺带探测出口 IP 的预算，0 = 跳过 |
 
 **默认代理**
@@ -365,7 +366,12 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 
 ## 扩容
 
-一个容器可并行 20 次求解。挑战 JS 很吃 CPU，想更快就横向扩展：
+默认参数下 `MAX_BROWSERS=3`：1 个默认浏览器（`TABS=10`，最多 10 个无代理请求并发）+ 2 个代理浏览器（最多 2 个自带代理的请求并发）。两类是不同的资源，分开排队：
+
+- **无代理请求** → 默认浏览器（直连或 `DEFAULT_PROXY`），靠 `TABS` 并发；
+- **自带代理请求** → 空闲的代理浏览器（常驻，桥内热替换上游、不重启 Chrome），并发 = `MAX_BROWSERS-1`；探活失败的代理会被快速跳过（`ERROR_PROXY_UNREACHABLE`），不浪费名额。
+
+调大 `MAX_BROWSERS` 就线性放大代理并发。挑战 JS 很吃 CPU，想更快就横向扩展：
 
 ```
 # 四个副本，各自一个端口（compose 无法把同一宿主机端口发布两次）
@@ -375,7 +381,7 @@ docker run -d --name solver-3 --shm-size=1g -p 409:407 -e API_KEY=<你的密钥>
 docker run -d --name solver-4 --shm-size=1g -p 410:407 -e API_KEY=<你的密钥> turnstile-solver
 ```
 
-4 个容器占用 407-410 端口，每个各自 2x10。请求在这几个端口间轮询，吞吐随核数近似线性增长。
+4 个容器占用 407-410 端口，每个各自一套浏览器池。请求在这几个端口间轮询，吞吐随核数近似线性增长。
 
 单实例并行 20 次（2 浏览器 x 10 上下文）。真实 Linux 机器上约 2-3 秒/次；满载时平均约 5.7 秒
 （24 核机器实测 CPM 566，200/200 成功）。

@@ -17,7 +17,8 @@ const TASK_TTL: Duration = Duration::from_secs(10 * 60);
 enum TaskState {
     Processing,
     Ready(Arc<SolveOutcome>),
-    Failed(String),
+    // (errorCode, message)
+    Failed(String, String),
 }
 
 struct Task {
@@ -35,7 +36,7 @@ pub struct TaskStore {
 pub enum TaskView {
     Processing,
     Ready(Arc<SolveOutcome>),
-    Failed(String),
+    Failed(String, String),
     // 不存在 / 过期 / 不属于当前 key
     NotFound,
 }
@@ -92,11 +93,18 @@ impl TaskStore {
                     }
                     Err(SolveError::TooManyRequests) => {
                         crate::tui::log_fail(&start_ts, &url, &sitekey, "too many requests");
-                        TaskState::Failed("ERROR_NO_SLOT_AVAILABLE".to_string())
+                        TaskState::Failed(
+                            "ERROR_NO_SLOT_AVAILABLE".to_string(),
+                            "no free slot before queue timeout".to_string(),
+                        )
+                    }
+                    Err(SolveError::ProxyUnavailable(msg)) => {
+                        crate::tui::log_fail(&start_ts, &url, &sitekey, &msg);
+                        TaskState::Failed("ERROR_PROXY_UNREACHABLE".to_string(), msg)
                     }
                     Err(SolveError::Internal(err)) => {
                         crate::tui::log_fail(&start_ts, &url, &sitekey, &err);
-                        TaskState::Failed(err)
+                        TaskState::Failed("ERROR_CAPTCHA_UNSOLVABLE".to_string(), err)
                     }
                 };
             }
@@ -113,7 +121,7 @@ impl TaskStore {
             Some(task) if task.owner == owner => match &task.state {
                 TaskState::Processing => TaskView::Processing,
                 TaskState::Ready(outcome) => TaskView::Ready(Arc::clone(outcome)),
-                TaskState::Failed(err) => TaskView::Failed(err.clone()),
+                TaskState::Failed(code, msg) => TaskView::Failed(code.clone(), msg.clone()),
             },
             _ => TaskView::NotFound,
         }

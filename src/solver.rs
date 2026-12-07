@@ -1,11 +1,12 @@
 use crate::browser::{ChromeWorker, DevTools};
 use crate::server::json;
-use crate::proxy::ProxyConfig;
+use crate::proxy::{LocalProxyBridge, ProxyConfig};
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
@@ -176,53 +177,165 @@ fn extract_ip_from_text(text: &str) -> Option<String> {
 }
 
 pub struct SolverPool {
-    browsers: Vec<WorkerEntry>,
+    // 默认浏览器：直连或 DEFAULT_PROXY；处理「无自带代理」的请求；并发靠 tab 数
+    default_worker: Mutex<ChromeWorker>,
+    default_gate: FairGate,
+    // 代理浏览器：常驻，每个挂一个上游可热替换的本地桥；处理「自带代理」的请求
+    proxies: Vec<ProxyWorker>,
+    proxy_gate: FairGate,
     tabs_each: usize,
     timeout: Duration,
     headless: bool,
-    next: AtomicUsize,
     turnstile_script: Mutex<Arc<str>>,
-    // 环境变量配置的默认代理；客户端请求没带 proxy 时用它
+    // 环境变量配置的默认代理；无自带代理的请求走它（默认浏览器）
     default_proxy: Option<ProxyConfig>,
+    active: AtomicUsize,
 }
 
-struct WorkerEntry {
+struct ProxyWorker {
     manager: Mutex<ChromeWorker>,
-    available: AtomicUsize,
+    bridge: Arc<LocalProxyBridge>,
+    busy: AtomicBool,
 }
 
-// TooManyRequests = no free tab before the queue timeout; Internal = anything that actually broke
+// TooManyRequests = 没等到空闲名额；ProxyUnavailable = 客户端自带代理探活失败
+// （不属于「解不出来」，客户端可换代理重试）；Internal = 其他真实错误
 pub enum SolveError {
     TooManyRequests,
+    ProxyUnavailable(String),
     Internal(String),
+}
+
+// ---- FIFO 公平信号量（基于 rendezvous channel）----
+// acquire 拿到一个名额，Drop 时自动归还；等待按 FIFO 唤醒，避免飢饿。
+struct FairGate {
+    state: Mutex<GateState>,
+    next_id: AtomicU64,
+}
+
+struct GateState {
+    free: usize,
+    waiters: VecDeque<(u64, mpsc::Sender<()>)>,
+}
+
+struct GatePermit<'a> {
+    gate: &'a FairGate,
+}
+
+impl Drop for GatePermit<'_> {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
+impl FairGate {
+    fn new(free: usize) -> Self {
+        Self {
+            state: Mutex::new(GateState {
+                free,
+                waiters: VecDeque::new(),
+            }),
+            next_id: AtomicU64::new(0),
+        }
+    }
+
+    fn acquire(&self, timeout: Duration) -> Option<GatePermit<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // 不变式：free>0 ⇒ 无等待者。直接拿。
+        if state.free > 0 {
+            state.free -= 1;
+            return Some(GatePermit { gate: self });
+        }
+        // 排队（FIFO）
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        state.waiters.push_back((id, tx));
+        drop(state);
+
+        match rx.recv_timeout(timeout) {
+            Ok(()) => Some(GatePermit { gate: self }),
+            Err(_) => {
+                // 超时（或关闭）：可能在边界上被派发，再确认一次
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = state.waiters.iter().position(|(wid, _)| *wid == id) {
+                    state.waiters.remove(pos);
+                    None
+                } else if rx.try_recv().is_ok() {
+                    // 已被弹出并派发（发送在锁内完成，消息一定已在 channel）—— 归还名额
+                    drop(state);
+                    self.release();
+                    None
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_id, tx)) = state.waiters.pop_front() {
+            let _ = tx.send(()); // 锁内发送，避免与超时竞态
+        } else {
+            state.free += 1;
+        }
+    }
+}
+
+struct ActiveGuard<'a>(&'a AtomicUsize);
+impl<'a> ActiveGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+// 标记某个代理浏览器忙碌；Drop 时释放
+struct ProxyBusyGuard<'a>(&'a AtomicBool);
+impl Drop for ProxyBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl SolverPool {
     pub fn new(
         timeout: Duration,
-        browsers_count: usize,
+        max_browsers: usize,
         tabs_each: usize,
         headless: bool,
         turnstile_script: Arc<str>,
         default_proxy: Option<ProxyConfig>,
-    ) -> Self {
-        let mut browsers = Vec::with_capacity(browsers_count);
-        for _ in 0..browsers_count {
-            browsers.push(WorkerEntry {
+    ) -> Result<Self, String> {
+        let max_browsers = max_browsers.clamp(1, 16);
+        let proxy_count = max_browsers - 1;
+        let mut proxies = Vec::with_capacity(proxy_count);
+        for _ in 0..proxy_count {
+            // 桥先建好、上游暂空（预热/空闲态会拒接）；换上游只 set_upstream，不重启 Chrome。
+            let bridge = Arc::new(LocalProxyBridge::start_with_upstream(None, timeout)?);
+            proxies.push(ProxyWorker {
                 manager: Mutex::new(ChromeWorker::new(timeout)),
-                available: AtomicUsize::new(tabs_each),
+                bridge,
+                busy: AtomicBool::new(false),
             });
         }
-
-        Self {
-            browsers,
-            tabs_each,
+        Ok(Self {
+            default_worker: Mutex::new(ChromeWorker::new(timeout)),
+            default_gate: FairGate::new(tabs_each.max(1)),
+            proxies,
+            proxy_gate: FairGate::new(proxy_count),
+            tabs_each: tabs_each.max(1),
             timeout,
             headless,
-            next: AtomicUsize::new(0),
             turnstile_script: Mutex::new(turnstile_script),
             default_proxy,
-        }
+            active: AtomicUsize::new(0),
+        })
     }
 
     pub fn timeout(&self) -> Duration {
@@ -230,62 +343,77 @@ impl SolverPool {
     }
 
     pub fn capacity_snapshot(&self) -> (usize, usize, usize) {
-        let capacity = self.browsers.len() * self.tabs_each;
-        let available = self
-            .browsers
-            .iter()
-            .map(|entry| entry.available.load(Ordering::SeqCst))
-            .sum::<usize>()
-            .min(capacity);
-        let active = capacity.saturating_sub(available);
-        (capacity, available, active)
+        let capacity = self.tabs_each + self.proxies.len();
+        let active = self.active.load(Ordering::SeqCst).min(capacity);
+        (capacity, capacity - active, active)
     }
 
-    pub fn solve(
-        &self,
-        mut request: SolveJob,
-    ) -> Result<SolveOutcome, SolveError> {
-        // 客户端没传代理时，回落到环境变量配置的默认代理
-        if request.proxy.is_none() {
+    pub fn solve(&self, mut request: SolveJob) -> Result<SolveOutcome, SolveError> {
+        let own_proxy = request.proxy.clone();
+        let is_proxy_task = own_proxy.is_some();
+        // 无自带代理 → 默认浏览器（其代理 = DEFAULT_PROXY 或直连）。
+        // 自带代理 → 代理浏览器（桥内换成该代理）。
+        // run_solve_on_cdp 需要「有效代理」：默认浏览器直接给它 DEFAULT_PROXY 即可。
+        if !is_proxy_task {
             request.proxy = self.default_proxy.clone();
-            if request.proxy.is_some() && std::env::var("DEBUG").is_ok() {
-                println!("[Solve] 未传代理，使用环境变量默认代理");
-            }
-        } else if std::env::var("DEBUG").is_ok() {
-            println!("[Solve] 使用客户端传入的代理");
         }
-        // 客户端没传 timeout 时，用池级默认（timeOut 环境变量）
         let timeout = request
             .timeout_ms
             .map(Duration::from_millis)
             .unwrap_or(self.timeout);
         if std::env::var("DEBUG").is_ok() {
             println!(
-                "[Solve] timeout={}ms ({})",
+                "[Solve] {} timeout={}ms ({})",
+                if is_proxy_task {
+                    "自带代理→代理浏览器"
+                } else {
+                    "无代理→默认浏览器"
+                },
                 timeout.as_millis(),
-                if request.timeout_ms.is_some() { "客户端指定" } else { "默认" }
+                if request.timeout_ms.is_some() {
+                    "客户端指定"
+                } else {
+                    "默认"
+                }
             );
         }
         let started_at = Instant::now();
-        let slot = self.acquire_tab()?;
+        let _active = ActiveGuard::new(&self.active);
         let turnstile_script = match self.turnstile_script.lock() {
             Ok(guard) => Arc::clone(&guard),
             Err(err) => return Err(SolveError::Internal(err.to_string())),
         };
-        let entry = &self.browsers[slot.browser_index];
 
+        if is_proxy_task {
+            self.solve_on_proxy_browser(
+                request,
+                own_proxy.unwrap(),
+                timeout,
+                &turnstile_script,
+                started_at,
+            )
+        } else {
+            self.solve_on_default_browser(request, timeout, &turnstile_script, started_at)
+        }
+    }
+
+    fn solve_on_default_browser(
+        &self,
+        request: SolveJob,
+        timeout: Duration,
+        turnstile_script: &Arc<str>,
+        started_at: Instant,
+    ) -> Result<SolveOutcome, SolveError> {
+        let Some(_permit) = self.default_gate.acquire(queue_timeout()) else {
+            return Err(SolveError::TooManyRequests);
+        };
         let (context_page, product) = {
-            let mut manager = entry
-                .manager
+            let mut manager = self
+                .default_worker
                 .lock()
                 .map_err(|err| SolveError::Internal(err.to_string()))?;
-            // 代理在**浏览器级别**设置（带凭据的 http 代理由本地桥转成 127.0.0.1
-            // 上的无鉴权代理），context 里不再传 proxyServer。
-            // 原因：给 Target.createBrowserContext 传 proxyServer 之后，
-            // 紧跟的 Target.createTarget 会一直不返回（带凭据的真代理与本地桥
-            // 都实测过），整条请求就以 websocket read timed out 失败。
             manager
-                .ensure_started(self.headless, request.proxy.clone())
+                .ensure_started(self.headless, self.default_proxy.clone())
                 .map_err(SolveError::Internal)?;
             let product = manager.browser_product_cached();
             let page = manager
@@ -293,66 +421,128 @@ impl SolverPool {
                 .map_err(SolveError::Internal)?;
             (page, product)
         };
+        self.run_and_dispose(
+            &self.default_worker,
+            context_page,
+            &request,
+            turnstile_script,
+            product,
+            timeout,
+            started_at,
+        )
+    }
 
-        // nothing locked here so tabs go in parallel; the free-tab count is only
-        // restored when `slot` drops at end of fn
+    fn solve_on_proxy_browser(
+        &self,
+        request: SolveJob,
+        proxy: ProxyConfig,
+        timeout: Duration,
+        turnstile_script: &Arc<str>,
+        started_at: Instant,
+    ) -> Result<SolveOutcome, SolveError> {
+        if self.proxies.is_empty() {
+            return Err(SolveError::ProxyUnavailable(
+                "MAX_BROWSERS=1，未配置代理浏览器".to_string(),
+            ));
+        }
+        // 先排队拿名额（FIFO），再选一个空闲代理浏览器
+        let Some(_permit) = self.proxy_gate.acquire(queue_timeout()) else {
+            return Err(SolveError::TooManyRequests);
+        };
+        let worker = match self.pick_free_proxy_worker() {
+            Some(worker) => worker,
+            None => return Err(SolveError::TooManyRequests),
+        };
+        let _busy = ProxyBusyGuard(&worker.busy);
+
+        // 探活（独立短连接，不经过浏览器）：失败就不换上游、立即让位给下一个
+        let probe = crate::proxy::probe_proxy(&proxy, probe_timeout());
+        if !probe.ok {
+            if std::env::var("DEBUG").is_ok() {
+                println!(
+                    "[Solve] 代理探活失败({})，跳过: {}",
+                    probe.detail,
+                    proxy.identity()
+                );
+            }
+            return Err(SolveError::ProxyUnavailable(format!(
+                "代理不可用: {}",
+                probe.detail
+            )));
+        }
+        if std::env::var("DEBUG").is_ok() {
+            if let Some(ip) = probe.exit_ip.as_deref() {
+                println!("[Solve] 代理探活通过 exit_ip={}", ip);
+            }
+        }
+
+        // 热替换上游（不重启浏览器）
+        worker.bridge.set_upstream(Some(proxy.clone()));
+
+        let (context_page, product) = {
+            let mut manager = worker
+                .manager
+                .lock()
+                .map_err(|err| SolveError::Internal(err.to_string()))?;
+            manager
+                .ensure_started_via_bridge(self.headless, &worker.bridge)
+                .map_err(SolveError::Internal)?;
+            let product = manager.browser_product_cached();
+            let page = manager
+                .create_context_page(None)
+                .map_err(SolveError::Internal)?;
+            (page, product)
+        };
+        self.run_and_dispose(
+            &worker.manager,
+            context_page,
+            &request,
+            turnstile_script,
+            product,
+            timeout,
+            started_at,
+        )
+    }
+
+    fn pick_free_proxy_worker(&self) -> Option<&ProxyWorker> {
+        for worker in &self.proxies {
+            if worker
+                .busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Some(worker);
+            }
+        }
+        None
+    }
+
+    fn run_and_dispose(
+        &self,
+        worker: &Mutex<ChromeWorker>,
+        context_page: crate::browser::TabHandle,
+        request: &SolveJob,
+        turnstile_script: &Arc<str>,
+        product: Option<String>,
+        timeout: Duration,
+        started_at: Instant,
+    ) -> Result<SolveOutcome, SolveError> {
         let result = (|| -> Result<SolveOutcome, String> {
-            let mut page_cdp =
-                DevTools::connect(&context_page.ws_url, timeout, self.headless)?;
+            let mut page_cdp = DevTools::connect(&context_page.ws_url, timeout, self.headless)?;
             run_solve_on_cdp(
                 &mut page_cdp,
-                &request,
-                &turnstile_script,
+                request,
+                turnstile_script,
                 product.as_deref(),
                 timeout,
                 self.headless,
                 started_at,
             )
         })();
-
-        if let Ok(mut manager) = entry.manager.lock() {
+        if let Ok(mut manager) = worker.lock() {
             manager.dispose_context_page(&context_page);
         }
-
         result.map_err(SolveError::Internal)
-    }
-
-    fn acquire_tab(&self) -> Result<PoolSlot<'_>, SolveError> {
-        let count = self.browsers.len();
-        if count == 0 {
-            return Err(SolveError::TooManyRequests);
-        }
-        let deadline = Instant::now() + queue_timeout();
-        loop {
-            if crate::shutdown::is_requested() {
-                return Err(SolveError::TooManyRequests);
-            }
-            for _ in 0..count {
-                let index = self.next.fetch_add(1, Ordering::SeqCst) % count;
-                let available = &self.browsers[index].available;
-                let current = available.load(Ordering::SeqCst);
-                // CAS the count down so two threads can't both grab the last slot
-                if current > 0
-                    && available
-                        .compare_exchange(
-                            current,
-                            current - 1,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        )
-                        .is_ok()
-                {
-                    return Ok(PoolSlot {
-                        available,
-                        browser_index: index,
-                    });
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err(SolveError::TooManyRequests);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
     }
 
     pub fn set_turnstile_script(&self, script: Arc<str>) {
@@ -363,12 +553,21 @@ impl SolverPool {
 
     // open every browser + its CDP up front so the first real solve isn't paying startup cost
     pub fn prewarm(&self, headless: bool) -> Result<(), String> {
-        for entry in &self.browsers {
-            let mut manager = entry
+        {
+            let mut manager = self
+                .default_worker
+                .lock()
+                .map_err(|err| format!("failed to lock prewarm default browser: {}", err))?;
+            manager.ensure_started(headless, self.default_proxy.clone())?;
+            manager.ensure_browser_cdp()?;
+            let _ = manager.browser_product_cached();
+        }
+        for worker in &self.proxies {
+            let mut manager = worker
                 .manager
                 .lock()
-                .map_err(|err| format!("failed to lock prewarm browser: {}", err))?;
-            manager.ensure_started(headless, None)?;
+                .map_err(|err| format!("failed to lock prewarm proxy browser: {}", err))?;
+            manager.ensure_started_via_bridge(headless, &worker.bridge)?;
             manager.ensure_browser_cdp()?;
             let _ = manager.browser_product_cached();
         }
@@ -376,36 +575,30 @@ impl SolverPool {
     }
 
     pub fn shutdown(&self) {
-        for entry in &self.browsers {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                match entry.manager.try_lock() {
-                    Ok(mut manager) => {
-                        manager.shutdown();
-                        break;
-                    }
-                    Err(std::sync::TryLockError::Poisoned(err)) => {
-                        err.into_inner().shutdown();
-                        break;
-                    }
-                    Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(std::sync::TryLockError::WouldBlock) => break,
-                }
-            }
+        self.shutdown_one(&self.default_worker);
+        for worker in &self.proxies {
+            self.shutdown_one(&worker.manager);
         }
     }
-}
 
-struct PoolSlot<'a> {
-    available: &'a AtomicUsize,
-    browser_index: usize,
-}
-
-impl Drop for PoolSlot<'_> {
-    fn drop(&mut self) {
-        self.available.fetch_add(1, Ordering::SeqCst);
+    fn shutdown_one(&self, worker: &Mutex<ChromeWorker>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match worker.try_lock() {
+                Ok(mut manager) => {
+                    manager.shutdown();
+                    break;
+                }
+                Err(std::sync::TryLockError::Poisoned(err)) => {
+                    err.into_inner().shutdown();
+                    break;
+                }
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => break,
+            }
+        }
     }
 }
 
@@ -415,6 +608,15 @@ fn queue_timeout() -> Duration {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(20_000);
     Duration::from_millis(millis)
+}
+
+// 代理探活超时：短一点，死了就快速跳过，不浪费代理浏览器名额。
+fn probe_timeout() -> Duration {
+    let millis = env::var("PROXY_PROBE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(5_000);
+    Duration::from_millis(millis.clamp(1_000, 30_000))
 }
 
 pub fn fetch_turnstile_script() -> Result<String, String> {

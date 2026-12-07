@@ -532,14 +532,7 @@ fn result(request: &HttpRequest, tasks: &Arc<TaskStore>, owner: &str) -> HttpRes
             ]),
         ),
         TaskView::Ready(outcome) => HttpResponse::json(200, &solution_json(&outcome)),
-        TaskView::Failed(err) => {
-            let code = if err == "ERROR_NO_SLOT_AVAILABLE" {
-                "ERROR_NO_SLOT_AVAILABLE"
-            } else {
-                "ERROR_CAPTCHA_UNSOLVABLE"
-            };
-            error_response(200, code, &err)
-        }
+        TaskView::Failed(code, msg) => error_response(200, &code, &msg),
         TaskView::NotFound => error_response(
             200,
             "ERROR_WRONG_CAPTCHA_ID",

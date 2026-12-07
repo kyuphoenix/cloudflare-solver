@@ -2,7 +2,7 @@ use crate::base64;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -33,6 +33,19 @@ impl ProxyConfig {
     //     （--proxy-server=https://host:port），没有凭据就直接交给它。
     pub fn requires_bridge(&self) -> bool {
         self.username.is_some() || self.scheme.starts_with("socks")
+    }
+
+    /// 启动身份：用于「代理变了才重启」的变更检测。
+    /// 只要 scheme/host/port/凭据有一项不同就算不同代理。
+    pub fn identity(&self) -> String {
+        format!(
+            "{}://{}:{}|{}|{}",
+            self.scheme,
+            self.host,
+            self.port,
+            self.username.as_deref().unwrap_or(""),
+            self.password.as_deref().unwrap_or("")
+        )
     }
 }
 
@@ -181,12 +194,22 @@ fn display_host(host: &str) -> String {
 // upstream hop (socks auth, proxy https, basic auth) chrome won't do itself
 pub struct LocalProxyBridge {
     addr: SocketAddr,
+    // 上游代理是**可热替换**的：浏览器常驻、--proxy-server 永远指向本桥地址，
+    // 换代理时只改这里，不用重启 Chrome。None = 尚未设置（预热/空闲态）。
+    upstream: Arc<Mutex<Option<ProxyConfig>>>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl LocalProxyBridge {
     pub fn start(upstream: ProxyConfig, timeout: Duration) -> Result<Self, String> {
+        Self::start_with_upstream(Some(upstream), timeout)
+    }
+
+    pub fn start_with_upstream(
+        upstream: Option<ProxyConfig>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|err| format!("failed to bind local proxy bridge: {}", err))?;
         listener
@@ -197,6 +220,8 @@ impl LocalProxyBridge {
             .map_err(|err| format!("failed to read local proxy bridge address: {}", err))?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
+        let upstream = Arc::new(Mutex::new(upstream));
+        let thread_upstream = Arc::clone(&upstream);
 
         let thread = thread::spawn(move || {
             while !thread_shutdown.load(Ordering::SeqCst) {
@@ -207,8 +232,17 @@ impl LocalProxyBridge {
                         // 错误把连接掐掉，浏览器侧表现为 ERR_CONNECTION_RESET。
                         // 这里显式把每个客户端连接设回阻塞（读超时由 set_timeouts 负责）。
                         let _ = stream.set_nonblocking(false);
-                        let upstream = upstream.clone();
+                        let shared = Arc::clone(&thread_upstream);
                         thread::spawn(move || {
+                            // 每条连接在建立时读一次当前上游：所以换上游对已建立的隧道无影响。
+                            let current = match shared.lock() {
+                                Ok(guard) => guard.clone(),
+                                Err(poisoned) => poisoned.into_inner().clone(),
+                            };
+                            let Some(upstream) = current else {
+                                // 上游还没设置（浏览器预热 / 空闲），直接拒绝，不阻塞
+                                return;
+                            };
                             if let Err(err) = handle_client(stream, upstream, timeout) {
                                 eprintln!("[Proxy] {}", err);
                             }
@@ -227,6 +261,7 @@ impl LocalProxyBridge {
 
         Ok(Self {
             addr,
+            upstream,
             shutdown,
             thread: Some(thread),
         })
@@ -234,6 +269,14 @@ impl LocalProxyBridge {
 
     pub fn chrome_proxy_server(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// 热替换上游代理。对已建立的隧道无影响，只影响之后新建的连接。
+    pub fn set_upstream(&self, upstream: Option<ProxyConfig>) {
+        match self.upstream.lock() {
+            Ok(mut guard) => *guard = upstream,
+            Err(poisoned) => *poisoned.into_inner() = upstream,
+        }
     }
 }
 
@@ -350,6 +393,82 @@ fn connect_to_target(
         "socks5" => connect_via_socks5(upstream, host, port, timeout),
         "socks4" => connect_via_socks4(upstream, host, port, timeout),
         other => Err(format!("unsupported proxy protocol '{}'", other)),
+    }
+}
+
+// 代理探活结果
+pub struct ProbeOutcome {
+    pub ok: bool,
+    pub exit_ip: Option<String>,
+    pub detail: String,
+}
+
+/// 通过上游代理建立一次**独立短连接**探活（不经过浏览器、不占浏览器名额）。
+///
+/// 优先走明文 HTTP 到 api.ipify.org:80（既验证能连上，又能拿到出口 IP）；
+/// 若该路径不行（部分代理不允许 CONNECT:80），退而只验一条到 CF 的 443 隧道。
+/// 只用于“排除死代理”，不能保证“能过 CF”。
+pub fn probe_proxy(proxy: &ProxyConfig, timeout: Duration) -> ProbeOutcome {
+    // 1) 明文 HTTP GET，拿出口 IP
+    if let Ok(mut stream) = connect_to_target(proxy, "api.ipify.org", 80, timeout) {
+        let _ = set_timeouts(&mut stream, timeout);
+        let req = "GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\nUser-Agent: probe\r\n\r\n";
+        if stream.write_all(req.as_bytes()).is_ok() {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.len() > 8192 {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let status_ok = text
+                .lines()
+                .next()
+                .map(|line| line.contains(" 200"))
+                .unwrap_or(false);
+            if status_ok {
+                let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+                let exit_ip = body
+                    .lines()
+                    .next()
+                    .map(|line| line.trim().to_string())
+                    .filter(|line| {
+                        !line.is_empty()
+                            && line
+                                .chars()
+                                .next()
+                                .map(|c| c.is_ascii_digit())
+                                .unwrap_or(false)
+                    });
+                return ProbeOutcome {
+                    ok: true,
+                    exit_ip,
+                    detail: "ok".to_string(),
+                };
+            }
+        }
+    }
+
+    // 2) 退而只验一条到 Cloudflare 的 443 隧道（只建隧道，不发 TLS）
+    match connect_to_target(proxy, "www.cloudflare.com", 443, timeout) {
+        Ok(_stream) => ProbeOutcome {
+            ok: true,
+            exit_ip: None,
+            detail: "tunnel ok".to_string(),
+        },
+        Err(err) => ProbeOutcome {
+            ok: false,
+            exit_ip: None,
+            detail: err,
+        },
     }
 }
 

@@ -27,14 +27,22 @@ fn default_timeout_ms() -> usize {
 
 fn main() {
     let port = env_usize("PORT", 407) as u16;
-    let browsers = env_usize("BROWSERS", 2).clamp(1, 16);
+    // 最大浏览器数：默认浏览器 1 个 + (MAX_BROWSERS-1) 个代理浏览器。
+    // 默认 3 → 代理并发 = 2。兼容旧变量 BROWSERS 作为别名。
+    let max_browsers = env_usize("MAX_BROWSERS", 0);
+    let max_browsers = if max_browsers == 0 {
+        env_usize("BROWSERS", 3)
+    } else {
+        max_browsers
+    }
+    .clamp(1, 16);
     let tabs = env_usize("TABS", 10).clamp(1, 50);
     let timeout = Duration::from_millis(env_usize("timeOut", default_timeout_ms()) as u64);
     let headless = should_run_headless();
-    // 默认代理：DEFAULT_PROXY 非空时，所有没显式传 proxy 的请求都走它
+    // 默认代理：DEFAULT_PROXY 非空时，无自带代理的请求走它（默认浏览器）
     let default_proxy = resolve_default_proxy();
 
-    tui::banner(port, browsers, tabs);
+    tui::banner(port, max_browsers, tabs);
 
     // empty fallback lets the service still boot if the fetch fails
     let turnstile_script = solver::fetch_turnstile_script().unwrap_or_else(|err| {
@@ -46,14 +54,20 @@ fn main() {
     });
     let turnstile_script = Arc::<str>::from(turnstile_script.as_str());
 
-    let service = Arc::new(solver::SolverPool::new(
+    let service = match solver::SolverPool::new(
         timeout,
-        browsers,
+        max_browsers,
         tabs,
         headless,
         turnstile_script,
         default_proxy,
-    ));
+    ) {
+        Ok(pool) => Arc::new(pool),
+        Err(err) => {
+            eprintln!("[Fatal] Failed to create SolverPool: {}", err);
+            std::process::exit(1);
+        }
+    };
 
     // ctrl-c / sigterm -> set the flag so worker loops tear down cleanly
     if let Err(err) = shutdown::install() {
