@@ -222,6 +222,9 @@ docker compose up -d
 
 ## 工作原理
 
+> 想改代码？架构、模块职责、一次请求的完整流程、两种求解的实现、代理体系、设计约束，
+> 见 **[`docs/architecture.md`](docs/architecture.md)**（开发文档）。本节目录只讲对外行为。
+
 常驻两个 Chrome 进程（默认**有头** — 见下）。每次求解在其中之一上创建一个全新的隔离浏览器上下文
 （独立 cookie jar，不同求解之间不串味），求解完直接丢弃。
 
@@ -272,6 +275,9 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 > 排查记录、方法论、每个问题的根因与解法、以及已知限制，见
 > [`docs/turnstile-investigation.md`](docs/turnstile-investigation.md)。
 > 下次遇到「拿不到 token」先看那份文档的第 8 节排查顺序。
+>
+> 架构 / 模块地图 / 请求生命周期 / 代理与指纹的实现细节，见
+> [`docs/architecture.md`](docs/architecture.md)。
 
 全部可选，默认值即可开箱使用。`docker-compose.yml` 与 `.env.example` 里已列出全部变量（注释形式，
 取消注释即生效）。默认值编译进程序，不在镜像里，所以改 `docker-compose.yml` 不需要重新构建镜像。

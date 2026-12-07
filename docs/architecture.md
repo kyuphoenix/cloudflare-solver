@@ -1,0 +1,449 @@
+# 开发文档：架构与实现
+
+> 面向要改代码的人。讲清楚三件事：**系统怎么搭起来的、一次请求怎么走完、两种求解各自怎么实现**，
+> 以及**代理/指纹这两块最容易踩坑的地方**。
+>
+> 配套阅读：
+> - `README.md` —— 怎么跑、API 怎么用、环境变量全表
+> - `docs/api.md` —— 接口细节（参数、响应、错误码、示例）
+> - `docs/turnstile-investigation.md` —— 每一个坑的排查过程与证据（改代码前强烈建议先扫一遍）
+
+---
+
+## 目录
+
+1. [一句话定位](#1-一句话定位)
+2. [代码地图](#2-代码地图)
+3. [运行时架构](#3-运行时架构)
+4. [一次请求的完整生命周期](#4-一次请求的完整生命周期)
+5. [求解模式一：Turnstile 桩模式（默认）](#5-求解模式一turnstile-桩模式默认)
+6. [求解模式二：Turnstile 真页面模式](#6-求解模式二turnstile-真页面模式)
+7. [求解模式三：IUAM / cf_clearance](#7-求解模式三iuam--cf_clearance)
+8. [代理体系](#8-代理体系)
+9. [指纹 / 设备 Profile](#9-指纹--设备-profile)
+10. [并发、容量与队列](#10-并发容量与队列)
+11. [关键环境变量速查](#11-关键环境变量速查)
+12. [代码导航：想改 X 去哪看](#12-代码导航想改-x-去哪看)
+13. [设计约束与坑（DO / DON'T）](#13-设计约束与坑do--dont)
+14. [调试与测试入口](#14-调试与测试入口)
+
+---
+
+## 1. 一句话定位
+
+一个**常驻 HTTP 服务**：收到 URL（+ sitekey）后，**驱动一个真实的 Chrome**去把
+Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf_clearance` cookie。
+
+- 纯 Rust，**零第三方 crate**（JSON 解析、WebSocket、HTTP server、BASE64、SOCKS 握手全部手写）。
+- Chrome 通过 **CDP（Chrome DevTools Protocol）**驱动，不是 Puppeteer/Playwright。
+- 对外是**异步任务接口**：提交立即返回 `taskId`，再轮询 `/result`。
+
+---
+
+## 2. 代码地图
+
+| 文件 | 行数级 | 职责 |
+|---|---|---|
+| `src/main.rs` | ~290 | 入口：读环境变量、建 `SolverPool`、预热浏览器、起 Turnstile 脚本定时更新器、起 HTTP server、装信号处理 |
+| `src/server.rs` | ~1015 | HTTP server（手写）、路由、API key 鉴权、参数解析、`solution` 响应拼装、**内置 JSON 解析器（`mod json`）** |
+| `src/tasks.rs` | ~140 | 异步任务层：`taskId → Processing/Ready/Failed`，10 分钟 TTL，按 API key 隔离 |
+| `src/solver.rs` | ~2788 | **核心**：`SolverPool`（浏览器池/并发调度）、`run_solve_on_cdp`（一次求解的编排）、三种求解实现、桩页面生成、Fetch 拦截处理 |
+| `src/browser.rs` | ~1369 | `ChromeWorker`（启停 Chrome、建/销毁上下文页）、`DevTools`（CDP 收发：`call`/`click`/`ax_snapshot`/`click_with_path` 等）、找 Chrome 可执行文件 |
+| `src/proxy.rs` | ~782 | `ProxyConfig` 解析；**本地代理桥 `LocalProxyBridge`**（把 Chrome 说不懂的代理转成 `127.0.0.1` 上的无鉴权代理，手写 SOCKS4/5、HTTP CONNECT） |
+| `src/fingerprint.rs` | ~692 | 设备 profile 库、UA / Client Hints / 指纹脚本生成（Turnstile 桩模式用；IUAM 不用） |
+| `src/ws.rs` | ~304 | 手写 WebSocket 客户端（CDP 走它） |
+| `src/tui.rs` | ~224 | 启动 banner |
+| `docker/entrypoint.sh` | — | 容器入口：`HEADLESS=0` 时自动起 Xvfb 虚拟屏 |
+
+---
+
+## 3. 运行时架构
+
+```
+                         ┌──────────────────────────── main thread ───────────────────────────┐
+                         │  读 env → SolverPool::new → prewarm()                                │
+                         │  spawn: Turnstile 脚本更新线程（每 6h curl 一次 api.js）             │
+                         │  server::serve(port)                                                 │
+                         └──────────────────────────────────┬──────────────────────────────────┘
+                                                            │ accept
+                                       ┌────────────────────▼────────────────────┐
+                                       │  thread-per-connection（手写 HTTP）      │
+                                       │  route: /health /turnstile /cf_clearance │
+                                       │         /result                          │
+                                       └────────────────────┬────────────────────┘
+                                                            │ submit
+                                       ┌────────────────────▼────────────────────┐
+                                       │  TaskStore（Mutex<HashMap>）             │
+                                       │  taskId → {Processing|Ready|Failed}      │
+                                       │  每个任务起一个后台 thread 跑 solve       │
+                                       └────────────────────┬────────────────────┘
+                                                            │ solve()
+      ┌─────────────────────────────────────────────────────▼──────────────────────────────────────────────────┐
+      │  SolverPool                                                                                              │
+      │    browsers: Vec<WorkerEntry>          // BROWSERS 个（默认 2）                                          │
+      │    WorkerEntry { manager: Mutex<ChromeWorker>, available: AtomicUsize }                                  │
+      │                                                                                                          │
+      │   acquire_tab(): 轮询 + CAS 扣减 available（并发上限 = BROWSERS × TABS）                                 │
+      │    → 选一个空闲浏览器 → ensure_started(headless, proxy) → create_context_page()                           │
+      │    → DevTools.connect(页面 ws) → run_solve_on_cdp() → dispose_context_page()                             │
+      └──────────────────────────────────────┬───────────────────────────────────────────────────────────────────┘
+                                             │ 每个 WorkerEntry 背后
+                              ┌──────────────▼──────────────┐      ┌─────────────────────────────┐
+                              │  Chrome 进程（--remote-debugging-port）│ ─── │  CDP over WebSocket（ws.rs） │
+                              │  ├─ browser-level CDP（Target.*）      │      └─────────────────────────────┘
+                              │  └─ 每个 tab 一个隔离 BrowserContext   │
+                              └──────────────────────────────┘
+```
+
+**关键设计**
+
+- **浏览器常驻、上下文一次性**：Chrome 进程启动一次就复用；每次求解在它上面
+  `Target.createBrowserContext` 建一个**全新隔离上下文**（独立 cookie jar），求解完
+  `disposeContextPage` 丢弃。这样并发请求之间 cookie 不串味，又不用反复启停 Chrome。
+- **代理是「浏览器级」而不是「上下文级」**：`ensure_started(headless, proxy)` 时把代理烧进
+  启动旗标；代理变了就整进程重启。**不要**给 `Target.createBrowserContext` 传 `proxyServer`
+  —— 实测会卡死（见 [§13](#13-设计约束与坑do--dont)）。
+- **两条 CDP 连接**：`browser_cdp`（连 `browser` target，用于 `Target.*`）；每个 tab 一条
+  `page_cdp`（连页面的 `devtools/page/<id>`，用于 `Page/Network/Input/...`）。
+
+---
+
+## 4. 一次请求的完整生命周期
+
+以 `POST /cf_clearance` 为例：
+
+```
+1. HTTP 请求到达（server.rs）
+   ├─ 鉴权：X-API-Key / Authorization: Bearer / ?api_key= 三者其一（constant-time 比对）
+   └─ route → submit_task(mode="iuam")
+
+2. build_job（server.rs::build_job）
+   ├─ 解析 url / sitekey / action / cdata / proxy / timeout
+   ├─ proxy 字符串 → ProxyConfig（proxy.rs::parse_proxy_string）
+   └─ SolveJob::from_params(...)（solver.rs）
+
+3. TaskStore::submit（tasks.rs）
+   ├─ 生成 taskId，登记 Processing，绑定 owner(=API key)
+   ├─ 起后台线程：pool.solve(job)
+   └─ 立即返回 {"errorId":0,"taskId":"..."}
+
+4. SolverPool::solve（solver.rs）
+   ├─ request.proxy 为空 → 回落到 DEFAULT_PROXY（环境变量）
+   ├─ 确定本次 timeout（客户端 timeout 优先，否则池级默认）
+   ├─ acquire_tab()：拿到一个空闲 tab 名额（拿不到 → 排队到 QUEUE_TIMEOUT 后 429）
+   ├─ ensure_started(headless, proxy)：必要时重启 Chrome 使代理生效
+   ├─ create_context_page()：新隔离上下文 + 新 tab，拿到页面 ws_url
+   └─ DevTools::connect(page ws) → run_solve_on_cdp(...)
+
+5. run_solve_on_cdp（solver.rs，见 §5/§7）
+   └─ 返回 SolveOutcome { token | cf_clearance, cookies, user_agent, ip, ... }
+
+6. dispose_context_page()（丢弃上下文）；TaskStore 标记 Ready/Failed
+
+7. 客户端轮询 GET /result?id=<taskId>
+   └─ status=processing → ready(含 solution) → 过期/不存在 → NotFound
+```
+
+**注意点**
+
+- `SolveOutcome` 在后台线程里产出，`/result` 只是取出来序列化，不阻塞。
+- 结果保留 10 分钟（`TASK_TTL`），且**按 API key 隔离**：不同 key 看不到彼此的任务。
+- 单个 tab 名额靠 `PoolSlot` 的 `Drop` 归还，所以 panic/提前返回也会自动放回。
+
+---
+
+## 5. 求解模式一：Turnstile 桩模式（默认）
+
+**目标**：给定 `sitekey`（不需要真实页面），拿到 Turnstile token。
+**手段**：用 CDP 的 `Fetch` 域拦截目标 URL 的**主文档**，替换成一个只渲染 Turnstile 挂件的**本地假页面**。
+
+### 流程（`run_solve_on_cdp` → `solve_turnstile`）
+
+```
+setup（一次性 burst）
+  Page.enable / Network.enable / Network.setCacheDisabled
+  [可选指纹覆盖：Emulation.* / Network.setUserAgentOverride / addScriptToEvaluateOnNewDocument]
+  Fetch.enable(patterns=[ 目标host, *challenges.cloudflare.com*, *turnstile* ])   ← 桩模式默认拦全部
+  Page.navigate(目标 url)
+
+Fetch.requestPaused（browser.rs::read_message → solver.rs::handle_paused_request）
+  ├─ 主文档？        → Fetch.fulfillRequest  换成 build_challenge_html() 生成的假页面
+  ├─ .../turnstile/v0/api.js → 用**本地缓存的 api.js** 顶掉（不联网，稳定）
+  ├─ challenges.cloudflare.com 其它 → continueRequest
+  └─ 其它外站请求    → failRequest（直接失败，避免有请求挂住把渲染进程拖死）
+
+假页面（build_challenge_html）会：
+  window.turnstile.render('#cf-turnstile-i-k', { sitekey, callback })   // 真挂件，300x65
+  同一 sitekey 可并行渲染 N 个（turnstile_parallelism），错峰 setTimeout 提交（turnstile_stagger_ms）
+  任一拿到 token → 写进 <input name="ts-response">，并 resolve window.__tsTokenPromise
+
+等待取 token（solve_turnstile）
+  先静等 TURNSTILE_CLICK_DELAY_MS 让 CF「静默签发」（很多站 3~5s 自己就签了，0 点击）
+  等不到才点击：find_turnstile_click_target(s) → click()（兜底）
+  轮询 __tsTokenPromise / input 值，凑齐返回 SolveOutcome{token}
+```
+
+**为什么桩页面也能过**：`sitekey` 是公开的，Turnstile 的判定主要在 **CF 的 iframe 里**跑，
+桩页面只是"宿主"。所以只要浏览器环境干净、出口 IP 不太差，挂件会正常签发 token。
+
+**默认关掉指纹覆盖（`TURNSTILE_NO_EMU=all`）**：桩模式里「假页面 + 一层层 CDP 身份覆盖」
+会累积成可检测的不一致（实测：默认 full = 30s 超时；全关 = 3~5s 过）。让浏览器用它**自己的
+真实指纹**反而更稳。
+
+---
+
+## 6. 求解模式二：Turnstile 真页面模式
+
+`TURNSTILE_PAGE_MODE=real` 时启用（`solve_turnstile_real_page`）。
+
+- 不桩页面，**真的加载目标页**，在真实 DOM 里找 `.cf-turnstile` 挂件（`REAL_PAGE_JS_WIDGET`）。
+- 适用于「交互型（managed）挂件，桩页面点不到复选框」的站点，或「落地页先要提交一个表单才出
+  挂件」的站点（`REAL_PAGE_JS_SUBMIT_FORM` 通用地提交**恰好一个可见 POST 表单**）。
+- 真鼠标点击用 `Input.dispatchMouseEvent`（坐标来自 `getBoundingClientRect`）。
+- 真页面模式自动开**极简 Chrome 旗标**（见 `browser.rs` 里 `minimal_flags`），因为完整旗标集
+  本身就是强自动化信号。
+
+| | 桩模式（默认） | 真页面模式（real） |
+|---|---|---|
+| 做法 | Fetch 拦截把主文档换成假页面 | 真加载目标页、找挂件、必要时点击 |
+| 优点 | 快（3~5s）、不碰广告/表单/跳转 | 能处理交互型挂件、需先点几下的页面 |
+| 缺点 | 交互型挂件点不到复选框 | 慢、依赖页面结构；处理不了"登录后才出挂件" |
+| 默认超时 | 29s | 90s |
+
+---
+
+## 7. 求解模式三：IUAM / cf_clearance
+
+**场景**：整页 Cloudflare 挑战（`Just a moment...` / "Verify you are human"），要拿 `cf_clearance`。
+**核心硬规矩**：**挑战页面里绝不执行任何 JS**（`Runtime.evaluate` 也不行）。
+
+> 只要在挑战页里 evaluate 过一次（哪怕只读 `document.title`），CF 就会把这次挑战判成机器人并
+> **立刻换发新挑战**，人工手动点也一样过不去。这是历史上「IUAM 一直过不去」的真正根因，
+> 详见 `docs/turnstile-investigation.md` §17 的对照实验。
+
+### 只用四个「不执行页面 JS」的 CDP 域
+
+| CDP 域 | 用途 | 为什么不用别的 |
+|---|---|---|
+| `Accessibility.getFullAXTree` | 页面标题（`RootWebArea` 的 name）+ 挂件 iframe 节点 | 挂件 iframe 在**闭源 shadow DOM** 里，`DOM.getDocument` 看不到，只有 AX 树有 |
+| `DOM.getBoxModel(backendNodeId)` | 挂件 iframe 在视口里的坐标 | 不用 `DOM.getDocument`（老 Chrome 的 `cdc_` 属性是检测点） |
+| `Input.dispatchMouseEvent` | 带移动轨迹的点击 | 凭空出现的一次点击本身就是自动化特征 |
+| `Network.getCookies` | 读 `cf_clearance` + 整个 cookie jar | 不需要读页面 JS |
+
+实现位置：`browser.rs::ax_snapshot` / `click_with_path` / `click`，`solver.rs::wait_for_iuam_cookies`。
+
+### 流程（`run_solve_on_cdp` → `solve_iuam` → `wait_for_iuam_cookies`）
+
+```
+setup
+  Page.enable / Network.enable
+  [IUAM 默认 NO_EMU=all：不发任何 Emulation/UA/指纹覆盖]
+  Fetch：IUAM **默认不开**（除非代理由 CDP 注入鉴权）。开拦截会把挑战 iframe 卡住。
+  Accessibility.enable
+  Page.navigate(目标 url)
+
+静默窗口（IUAM_QUIET_MS，默认 12s）：一次 CDP 命令都不发，让托管挑战自己初始化
+
+检查循环（每 ~900ms 一轮，直到 deadline）：
+  1. ax_snapshot() → (title, iframes)
+  2. title 不像挑战页（非空且不含 "Just a moment"/"Verify you are human"/…）→ 视为 PASSED：
+        读 cookie（cf_clearance + 整个 jar）→ 返回
+  3. 否则在 iframes 里挑挂件盒子（宽≥150 高≥40，取面积最大）：
+        点击坐标 = 盒子原点 + (21, 33)   ← CF 挂件固定 300x65，复选框左侧内缩 ~13px、垂直居中
+        click_with_path(x, y)
+  4. 挂件长时间（~30s）不出现 → Page.reload 一次（最多 2 次；reload 会重置跑了一半的挑战）
+```
+
+**几个关键量**
+
+- 挂件点击偏移 `IUAM_CLICK_OFFSET`（默认 `21,33`）。
+- UA 用 `Browser.getVersion` 读浏览器**真实** UA（IUAM 不做 UA 伪装）。
+- 返回的不只是 `cf_clearance`，而是**整个 cookie jar**（`solution.cookies`），因为下游重放可能
+  还需要同 jar 里的 `__cf_bm` 等设备 cookie。
+- **重放要求**（不是 solver 的锅）：必须**和出题同一个出口 IP + 同 UA + 像浏览器的客户端**，
+  否则 CF 会重新挑战，见 `docs/turnstile-investigation.md` §17.5 / §17.6。
+
+---
+
+## 8. 代理体系
+
+三层来源，优先级从高到低：
+
+```
+1. 单次请求参数 proxy=...        （POST body 或 GET query）
+2. 环境变量 DEFAULT_PROXY        （服务级默认，所有没传 proxy 的请求都走它）
+3. 都没有 → 直连
+```
+
+> `SolverPool::solve` 里：`request.proxy.is_none()` 才会回落到 `default_proxy`。
+
+### ProxyConfig 与三种落地方式
+
+`ProxyConfig { scheme, host, port, username, password }`（`proxy.rs::parse_proxy_string`）。
+支持的 scheme：`http` / `https` / `socks5`(=`socks`) / `socks4`。
+
+Chrome 的 `--proxy-server` **不支持内联凭据**，所以分两条路（`ProxyConfig::requires_bridge`）：
+
+| 代理类型 | 是否走本地桥 | 做法 |
+|---|---|---|
+| `http://host:port`（无凭据） | 否 | 直接 `--proxy-server=http://host:port` |
+| `https://host:port`（无凭据） | 否 | Chrome 原生支持 HTTPS 代理 |
+| **任何带 username 的** | **是** | 本地桥 → Chrome 指向 `127.0.0.1:<port>` |
+| **任何 socks** | **是** | 本地桥 → Chrome 指向 `127.0.0.1:<port>` |
+
+### 本地代理桥（`LocalProxyBridge`）
+
+```
+Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ──(带凭据/按 scheme)──▶ 上游代理
+```
+
+- 桥接受 Chrome 的 `CONNECT`（HTTPS 隧道）和明文 HTTP 代理请求，自己跟上游做
+  **SOCKS5（含用户名/密码认证）/ SOCKS4 / HTTP CONNECT** 握手。SOCKS 握手是**手写**的
+  （`connect_via_socks5` / `authenticate_socks5` / `append_socks_address`）。
+- 桥的 `Drop` 会关监听线程；`ChromeWorker` 持有它，**必须活到 Chrome 进程结束**。
+
+### 为什么要桥，而不是给 context 传 proxyServer
+
+给 `Target.createBrowserContext` 传 `proxyServer` 后，紧跟的 `Target.createTarget` 会**一直
+不返回**（带凭据的真代理、本地桥都实测过），整条请求以 `websocket read timed out` 失败。
+所以代理一律在**浏览器启动级别**设置，代理变了就重启 Chrome。
+
+### 出口一致性（最重要的运维约束）
+
+`cf_clearance` **强绑定解题时的出口 IP**。所以：
+
+- **客户端重放必须走解题时同一个代理**，否则 403 重新挑战。
+- 一个常见的隐性坑：**Node 原生 `https.Agent({ proxyEnv })` 只支持 `http://`，不支持
+  `socks5://`，而且不报错，会静默直连**。结果是「客户端以为在走代理、其实直连；solver 走了
+  代理」→ 两端出口不一致 → clearance 必然失效。客户端要么用 `http://` 代理，要么自己实现
+  socks 隧道，要么**断言 `solution.ip` 与实际出口一致**。
+
+---
+
+## 9. 指纹 / 设备 Profile
+
+`fingerprint.rs` 提供一组设备 profile（桌面/移动，UA、Client Hints、screen、WebGL 等），
+主要用于 **Turnstile 桩模式**（`TURNSTILE_DEVICE_PROFILE` 指定，默认按浏览器真实产品挑）。
+
+- 「算出来的 profile」≠「已应用」。`TURNSTILE_NO_EMU` 控制哪几路覆盖真正下发
+  （`ua,headers,fp,metrics,locale,tz,media,touch` 或 `all`）。
+- 桩模式**默认 `all`（全关）**：让浏览器用自己真实指纹，最稳（见 §5）。
+- **IUAM 不做任何指纹覆盖**：真页面挑战对「UA 伪装/多层 CDP 覆盖」极敏感，伪装成别的平台反而
+  连交互挂件都不渲染。
+
+---
+
+## 10. 并发、容量与队列
+
+- 容量 = `BROWSERS × TABS`（默认 `2 × 10 = 20`）。`/health` 的 `capacity/available/active`
+  就是这个（`capacity_snapshot`）。
+- `acquire_tab`：轮询各浏览器、CAS 扣 `available`，保证两个线程不会抢到同一个最后名额；
+  抢不到就每 20ms 重试，超过 `QUEUE_TIMEOUT_MS`（默认 20s）返回 `429 TooManyRequests`。
+- 名额在 `PoolSlot` 的 `Drop` 里归还 —— 提前返回/出错也会释放。
+- `BROWSERS` clamp `1..16`，`TABS` clamp `1..50`。
+- `prewarm()`：启动时把每个浏览器和它的 `browser_cdp` 都拉起来，避免首个真实请求吃启动开销。
+
+---
+
+## 11. 关键环境变量速查
+
+> 完整表（含默认值、取值范围、坑）在 `README.md`「环境变量」。这里只列**改代码时最相关**的。
+
+| 变量 | 作用 |
+|---|---|
+| `PORT` / `BROWSERS` / `TABS` | 监听端口 / 浏览器进程数 / 每浏览器 tab 数 |
+| `API_KEY` / `DEFAULT_PROXY` | 鉴权 key（逗号分隔可轮换）/ 服务级默认代理 |
+| `HEADLESS` | 默认有头；headless 会让 Turnstile 拿不到 token（镜像里由 Xvfb 兜底有头） |
+| `timeOut` | 单次默认预算（ms）；桩 29s，real 90s |
+| `TURNSTILE_PAGE_MODE=real` | 启用真页面模式 |
+| `TURNSTILE_NO_EMU` | 桩模式关哪几路 CDP 指纹覆盖（默认 `all`） |
+| `TURNSTILE_AUTO_CLICK` / `TURNSTILE_CLICK_DELAY_MS` | 桩模式点击开关 / 首次点击前静默窗 |
+| `TURNSTILE_FULL_FLAGS` / `TURNSTILE_MINIMAL_FLAGS` | 是否用完整/极简 Chrome 旗标集 |
+| `IUAM_AUTO_CLICK` / `IUAM_CLICK_OFFSET` / `IUAM_QUIET_MS` | IUAM 点击开关 / 挂件点击偏移 / 静默窗口 |
+| `IUAM_NO_FETCH` / `IUAM_STUB_API_JS` | IUAM 是否强制开 Fetch / 是否用缓存 api.js（**默认都不开**） |
+| `DEBUG=1` | 打详细日志（含每个阶段耗时、点击坐标、AX 标题） |
+
+---
+
+## 12. 代码导航：想改 X 去哪看
+
+| 想做的事 | 看这里 |
+|---|---|
+| 加/改 HTTP 接口或参数 | `server.rs::route` / `build_job` / `param` |
+| 改鉴权方式 | `server.rs::authorize` / `presented_key` |
+| 改任务生命周期/TTL | `tasks.rs`（`TASK_TTL`、`submit`、`view`） |
+| 改并发/队列/容量 | `solver.rs::SolverPool::acquire_tab`、`queue_timeout`、`main.rs` 的 `BROWSERS/TABS` |
+| 改一次求解的编排 | `solver.rs::run_solve_on_cdp` |
+| 改 Turnstile 桩页面 | `solver.rs::build_challenge_html`、`handle_paused_request` |
+| 改 Turnstile 取 token / 点击 | `solver.rs::solve_turnstile` / `wait_turnstile_with_clicker` / `browser.rs::find_turnstile_click_target(s)` |
+| 改 IUAM 逻辑 | `solver.rs::solve_iuam` / `wait_for_iuam_cookies` / `iuam_widget_click_offset` / `pick_iuam_widget_box` |
+| 改 AX 快照 / 轨迹点击 | `browser.rs::ax_snapshot` / `click_with_path` / `click` |
+| 改代理解析/桥 | `proxy.rs`（`parse_proxy_string` / `requires_bridge` / `LocalProxyBridge` / `connect_via_socks5`） |
+| 改 Chrome 启动旗标 | `browser.rs::ensure_started`（`disabled_features` / `enabled_features` / flags 段） |
+| 改指纹 profile | `fingerprint.rs`（`applied_for_mode` / `user_agent_override_json` / `fingerprint_script`） |
+| 改 CDP 收发/事件循环 | `browser.rs::DevTools::call` / `read_message`；`ws.rs`（底层 WebSocket） |
+
+---
+
+## 13. 设计约束与坑（DO / DON'T）
+
+这些都是**踩过并写进代码注释**的，改代码前务必遵守：
+
+**IUAM**
+
+- ❌ **不要在挑战页里 `Runtime.evaluate`**（包括读 title）。一 evaluate，CF 就换发新挑战。
+  → 用 `ax_snapshot` 读标题、用 AX + `DOM.getBoxModel` 找挂件。
+- ❌ **IUAM 不要开 `Fetch` 拦截**（除非代理必须靠 CDP 注入鉴权）—— 开拦截会让挑战 iframe 卡住。
+- ❌ **不要用缓存的 api.js 顶掉 IUAM 的真 api.js**（`IUAM_STUB_API_JS` 默认 0）—— 顶掉会让挂件
+  永远停在 `Just a moment...`。
+- ❌ **不要在 Chrome 启动旗标里加 `--disable-renderer-accessibility`** —— AX 树会变空，整个
+  IUAM 定位逻辑失效。
+- ✅ 页面是不是"真过了"，以**标题**为准（比 cookie 可靠：CF 在未通过时也先发中间态 clearance）。
+- ✅ 空标题（加载中）**不算**通过。
+
+**代理**
+
+- ❌ **不要给 `Target.createBrowserContext` 传 `proxyServer`** —— 会让 `Target.createTarget` 挂死。
+- ✅ 代理一律在浏览器启动级别设置；代理变了重启 Chrome。
+- ✅ Chrome 说不懂的代理（带凭据 / socks）走 `LocalProxyBridge`。
+
+**Turnstile / 指纹**
+
+- ❌ **不要堆反检测旗标**（`--disable-blink-features=AutomationControlled`、`--hide-scrollbars` 等）
+  —— 实测是净负面：桩模式拿不到 token，真页面模式变慢。
+- ❌ **桩模式不要开指纹覆盖**（默认 `NO_EMU=all`）：假页面 + 多层覆盖 = 可检测的不一致。
+- ✅ 有头（headed）是必须的：headless 下 Turnstile 不签 token；容器里由 Xvfb 提供虚拟屏。
+- ✅ `--window-size` 是**逗号**格式（`WIDTH,HEIGHT`），写 `1380x1000` 会被静默忽略。
+
+**通用**
+
+- 本项目零依赖，新增功能尽量手写，别引入 crate（构建链是刻意保持精简的）。
+- 改动涉及"哪种求解方式"的开关时，优先用**单变量**方式验证（很多开关是叠加效应）。
+
+---
+
+## 14. 调试与测试入口
+
+- `DEBUG=1`：开详细日志。IUAM 会打 `[IUAM] check -> PASSED/CHALLENGED | title=...`、
+  `[IUAM] clicked widget at (x,y)`；请求层会打 timeout 来源、代理来源。
+- `/health`：看 `capacity/available/active`，确认并发是否打满。
+- `tools/`：历史测试脚本与实测矩阵（`tools/test-sites/`）、`verify-clearance.mjs` 等。
+- `worker/`：一个可部署的测试靶站（Turnstile 校验 + 签名 cookie + clearance 检查）+ `/api/cf`
+  回显 CF 看到的请求画像（ASN/colo/TLS），便于对比不同出口。
+- `docs/turnstile-investigation.md`：**遇到"过不去"先按里面第 8 节的排查顺序走**，别从零试。
+
+### 本地快速验证一次求解
+
+```bash
+# 起服务（有头，容器外需要自己有显示器或 Xvfb）
+DEBUG=1 PORT=407 API_KEY=k ./turnstile-solver &
+
+# Turnstile 桩模式
+curl -s "http://127.0.0.1:407/turnstile?url=https://example.com&sitekey=0xAAAA..." -H "x-api-key: k"
+# → {"errorId":0,"taskId":"..."}  然后轮询：
+curl -s "http://127.0.0.1:407/result?id=<taskId>" -H "x-api-key: k"
+
+# IUAM / cf_clearance（建议带上同出口的 proxy）
+curl -s -X POST "http://127.0.0.1:407/cf_clearance" -H "x-api-key: k" -H "Content-Type: application/json" \
+  -d '{"url":"https://nowsecure.nl","proxy":"socks5://user:pass@host:port","timeout":120}'
+```
