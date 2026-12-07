@@ -25,16 +25,14 @@ impl ProxyConfig {
         )
     }
 
-    // chrome can't drive socks or proxy-side https here, route through the bridge.
-    //
-    // 带账号密码的 http 代理也必须走桥：Chrome 的 --proxy-server 不支持内联凭据，
-    // 旧做法是靠 CDP 的 Fetch 拦截 + Fetch.authRequired 注入 Proxy-Authorization。
-    // 但 Fetch 拦截会把整页 CF 挑战的 cross-origin iframe 请求一起拦下来
-    // （实测：挑战页只剩 CF 转圈 logo，交互挂件 iframe 根本不加载，永远停在
-    // Just a moment...）。改成桥之后 Chrome 面对的是无鉴权的本地代理，
-    // 不再需要 Fetch，挑战页面能正常加载。
+    // 什么时候需要本地桥？
+    //   * socks：Chrome 的 --proxy-server 支持 socks，但不支持内联凭据；
+    //   * 任何带 username 的代理：Chrome 不支持内联凭据（旧做法是 CDP Fetch 注入，
+    //     但 Fetch 拦截会把整页 CF 挑战的 cross-origin iframe 一起拦死，见下）；
+    //   * https:// 代理本身**不需要**桥：Chrome 原生支持 HTTPS 代理
+    //     （--proxy-server=https://host:port），没有凭据就直接交给它。
     pub fn requires_bridge(&self) -> bool {
-        self.scheme.starts_with("socks") || self.scheme == "https" || self.username.is_some()
+        self.username.is_some() || self.scheme.starts_with("socks")
     }
 }
 

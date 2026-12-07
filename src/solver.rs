@@ -1537,6 +1537,42 @@ fn click_turnstile_like_puppeteer(cdp: &mut DevTools, timeout: Duration) -> bool
     clicked
 }
 
+// IUAM 真页面里的挂件是 Turnstile v0 的 **inline + 闭合 shadow DOM** 形态：
+// DOM 里既没有 <iframe> 也没有 .cf-turnstile，document.querySelectorAll 根本看不到
+// 勾选框（实测 iframes=0 但 widget 明明渲染在屏幕上）。此时按 iframe 找目标永远
+// 失败，只能退回到「拿挂件容器的 bounding rect，按坐标点」。
+// 勾选框在挂件盒子左侧约 20~25px 处，竖直居中。
+fn click_iuam_widget_by_rect(cdp: &mut DevTools, timeout: Duration) -> bool {
+    const RECT_JS: &str = r#"
+(function () {
+  var input = document.querySelector('input[id^="cf-chl-widget-"]');
+  if (!input) { return ''; }
+  var el = input.parentElement;
+  for (var i = 0; i < 5 && el; i++) {
+    var r = el.getBoundingClientRect();
+    if (r.width > 100 && r.height > 30) {
+      return (r.left + 22) + ',' + (r.top + r.height / 2);
+    }
+    el = el.parentElement;
+  }
+  return '';
+})()
+"#;
+    let value = match cdp.evaluate_value(RECT_JS, false, timeout) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let raw = value.as_str().unwrap_or("");
+    let mut parts = raw.split(',');
+    let (Some(x), Some(y)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(x), Ok(y)) = (x.trim().parse::<f64>(), y.trim().parse::<f64>()) else {
+        return false;
+    };
+    cdp.click(x, y, timeout).is_ok()
+}
+
 fn turnstile_auto_click_enabled() -> bool {
     // 默认开，但**先被动后点击**（见 turnstile_click_delay_ms）。
     //
@@ -1946,7 +1982,9 @@ fn wait_for_iuam_cookies(
                 if click_enabled && attempts < max_attempts && last_click.elapsed() >= click_interval
                 {
                     attempts += 1;
-                    if click_turnstile_like_puppeteer(cdp, click_timeout) {
+                    if click_turnstile_like_puppeteer(cdp, click_timeout)
+                        || click_iuam_widget_by_rect(cdp, click_timeout)
+                    {
                         last_click = Instant::now();
                     }
                 }
