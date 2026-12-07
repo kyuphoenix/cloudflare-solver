@@ -131,6 +131,7 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
    └─ 立即返回 {"errorId":0,"taskId":"..."}
 
 4. SolverPool::solve（solver.rs）
+   └─ MAX_BROWSERS=1：走 solve_single（单浏览器 + 单桥 + 单队列，总并发 1）见 §10；否则：
    ├─ 按「有无自带代理」分流：无 → 默认浏览器；有 → 代理浏览器
    ├─ 确定本次 timeout（客户端 timeout 优先，否则池级默认）
    ├─ acquire 对应队列名额（FIFO；没等到 → 排队到 QUEUE_TIMEOUT 后 429）
@@ -358,7 +359,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 | **代理浏览器** | `MAX_BROWSERS-1` | 自带代理的请求；常驻，桥内热替换上游 | `MAX_BROWSERS-1`（默认 2） |
 
 - 两类是**不同资源**，分开排队 → 无代理请求不会被一堆代理请求堵住（无 head-of-line）。
-- `/health` 只报存活 + `capacity = TABS + (MAX_BROWSERS-1)`、`available`、`active`（不区分类别）。
+- `/health` 只报存活 + `capacity`、`available`、`active`（不区分类别）。默认 `capacity = TABS + (MAX_BROWSERS-1)`；`MAX_BROWSERS=1` 时为 `1`。
 - 拿不到名额就排队等，超 `QUEUE_TIMEOUT_MS`（默认 20s）→ `429 TooManyRequests`。
 - 名额在 `GatePermit` 的 `Drop` 里归还 —— 提前返回/出错也会释放。
 - `MAX_BROWSERS` clamp `1..16`（默认 3），`TABS` clamp `1..50`。
@@ -409,7 +410,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 | 加/改 HTTP 接口或参数 | `server.rs::route` / `build_job` / `param` |
 | 改鉴权方式 | `server.rs::authorize` / `presented_key` |
 | 改任务生命周期/TTL | `tasks.rs`（`TASK_TTL`、`submit`、`view`） |
-| 改并发/队列/容量 | `solver.rs::SolverPool`（`FairGate`/`solve_on_default_browser`/`solve_on_proxy_browser`）、`queue_timeout`、`main.rs` 的 `MAX_BROWSERS/TABS` |
+| 改并发/队列/容量 | `solver.rs::SolverPool`（`FairGate`/`solve_on_default_browser`/`solve_on_proxy_browser`/单浏览器串行模式的 `solve_single`）、`queue_timeout`、`main.rs` 的 `MAX_BROWSERS/TABS` |
 | 改一次求解的编排 | `solver.rs::run_solve_on_cdp` |
 | 改 Turnstile 桩页面 | `solver.rs::build_challenge_html`、`handle_paused_request` |
 | 改 Turnstile 取 token / 点击 | `solver.rs::solve_turnstile` / `wait_turnstile_with_clicker` / `browser.rs::find_turnstile_click_target(s)` |
@@ -442,6 +443,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 
 - ❌ **不要给 `Target.createBrowserContext` 传 `proxyServer`** —— 会让 `Target.createTarget` 挂死。
 - ✅ 代理在浏览器启动级别设置：默认浏览器用固定代理；**代理浏览器常驻 + 桥内热替换上游**（`set_upstream`），换代理不重启 Chrome。
+- ✅ **`MAX_BROWSERS=1` 例外**：唯一浏览器始终指向一个桥，直连时桥上游切 `Upstream::Direct`、代理时切 `Upstream::Proxy`，单队列串行（见 §10）。
 - ✅ Chrome 说不懂的代理（带凭据 / socks）走 `LocalProxyBridge`。
 - ✅ 代理请求轮到前先 `probe_proxy` 独立探活；失败返回 `ERROR_PROXY_UNREACHABLE`，**不换上游、不占名额**。
 
