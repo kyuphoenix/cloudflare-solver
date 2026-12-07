@@ -1,0 +1,18 @@
+{
+  // Cloudflare Worker 靶站：Turnstile 校验 + 签名放行 cookie + cf_clearance 检查
+  // 部署：npx wrangler deploy
+  // 变量（可选，默认用 Cloudflare 官方「总是通过」测试密钥，开箱即用）：
+  //   npx wrangler secret put TURNSTILE_SECRET
+  //   npx wrangler secret put COOKIE_SECRET
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cf-target",
+  "main": "src/index.js",
+  "compatibility_date": "2025-01-01",
+  "observability": { "enabled": true },
+  "vars": {
+    // Cloudflare 官方测试 sitekey（始终通过，无需注册 widget）
+    "TURNSTILE_SITEKEY": "1x00000000000000000000AA",
+    // 页面标题/文案
+    "SITE_NAME": "CF Target"
+  }
+}
