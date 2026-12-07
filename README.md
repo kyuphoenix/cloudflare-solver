@@ -165,14 +165,30 @@ curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KE
 
 - `proxy`：不传时，若服务端设了 `DEFAULT_PROXY` 环境变量就走该默认代理，否则直连；传了则用客户端的。
 >
-> **出口 IP 信誉是决定性的（2026-12 实测）**：同一台机、同一份代码
->   * 直连（家庭宽带出口）→ `ready` 13~15s，cf_clearance 重放 **200**（506KB 真页面）
->   * 机房代理（出口信誉差）→ CF 一律要求「Verify you are human」交互；
->     即使按坐标点中勾选框、CF 也下发了 cf_clearance，页面仍会**立刻再次挑战**，
->     形成死循环（日志：`IUAM clearance obtained but challenge never cleared`）。
+> **IUAM 过不去的真正原因：挑战页面里跑过 `Runtime.evaluate`（2026-12 实测）**
 >
-> 所以遇到「一直过不去」先换出口 IP 自测，而不是怀疑代码。判断办法：用同一个
-> 浏览器直连访问目标站，若直连能自动通过、走代理不能，就是代理 IP 的问题。
+> 之前这里写的是「出口 IP 信誉是决定性的」，**那是误判**。同一条法国机房 IP
+> （Scaleway 62.210.90.50）、同一台机、同一份 Chrome 158，四个对照：
+>
+> | 场景 | 调试端口 | CDP 客户端 | 页面内执行 JS | 结果 |
+> | :--- | :--- | :--- | :--- | :--- |
+> | 裸 Chrome + 人工点击 | 无 | 无 | 无 | ✅ 过（标题变成 CF Target） |
+> | 裸 Chrome + 人工点击 | 有 | 无 | 无 | ✅ 过 |
+> | 本程序（旧实现） | 有 | 有 | **有（evaluate 探针）** | ❌ CF 换发新挑战，死循环 |
+> | 本程序（新实现） | 有 | 有 | **无** | ✅ 过（15~25s） |
+>
+> 只要在挑战页里 evaluate 过一次（哪怕只是读 `document.title`），CF 就会把
+> 这次挑战判成机器人并**立即换发一个新的挑战** —— 哪怕是人在同一个浏览器里
+> 手动点也一样过不去。而调试端口本身、代理方式（浏览器级/系统级/透明）、
+> 点击方式（合成事件/真人）全都不是原因。
+>
+> 所以 **IUAM 全程不允许在页面里执行任何 JS**，只允许四个 CDP 域：
+> `Accessibility.getFullAXTree`（拿页面标题 + 挂件 iframe）、`DOM.getBoxModel`
+> （拿 iframe 在视口里的坐标）、`Input.dispatchMouseEvent`（带轨迹点击）、
+> `Network.getCookies`（读 clearance）。挂件 iframe 在**闭源 shadow DOM** 里，
+> `DOM.getDocument` 看不见它，只有 AX 树有。
+>
+> 出口 IP 依然重要（IP 差会提高交互挑战概率），但它不是「过不去」的原因。
 >
 - `timeout`：不传时用服务端默认（`timeOut` 环境变量，桩模式 29s / 真页面 90s）；传了则覆盖本次预算。
 
@@ -219,6 +235,29 @@ docker compose up -d
 | 实测 | 靶站 A 5/5、glados 5/6、cuttly 6/6 | 靶站 A 2/2（5s）、B 2/2（4s） |
 
 IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从 cookie jar 里读 `cf_clearance`。
+
+> **IUAM 的硬规矩：挑战页面里不执行任何 JS。**
+>
+> 只要在挑战页里 evaluate 过一次（哪怕只是读 `document.title`），CF 就会把
+> 这次挑战判成机器人并立即换发一个新的挑战 —— 这就是过去「一直过不去」的
+> 根因（之前误判成「出口 IP 信誉差」，见上文对照表）。
+>
+> 所以 IUAM 的实现只用四个不执行页面 JS 的 CDP 域：
+>
+> | CDP 域 | 用途 |
+> | --- | --- |
+> | `Accessibility.getFullAXTree` | 页面标题（RootWebArea 的 name）+ 挂件 iframe 节点 |
+> | `DOM.getBoxModel(backendNodeId)` | 挂件 iframe 在页面视口里的坐标 |
+> | `Input.dispatchMouseEvent` | 带移动轨迹的点击（凭空出现的一次点击本身就是特征） |
+> | `Network.getCookies` | 读 `cf_clearance` |
+>
+> 挂件 iframe 挂在**闭源 shadow DOM** 里，`DOM.getDocument` / `DOM.querySelector`
+> 看不到它，只有 AX 树能看到。Chrome 启动时**不能**带
+> `--disable-renderer-accessibility`（否则 AX 树是空的）。
+>
+> **改 IUAM 代码时的自查清单**：新增任何 `Runtime.*` / `evaluate_*` 调用前，
+> 先想一遍「这条命令会不会让 CF 换发新挑战」。拿不到 clearance 时，
+> 先用裸 Chrome 手动点一遍做对照 —— 手动能过说明是代码问题，不是 IP 问题。
 
 > **为什么要默认有头**：实测同一批 sitekey、同一条出口 IP，headless 下 Turnstile 会直接走到
 > `render,error` / `render,before-interactive`，**不签 token**（headless 0/15、headed 15/15）。
@@ -293,9 +332,10 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 | TURNSTILE_CLICK_DELAY_MS | 4000 | 首次点击前的静默窗口，clamp 0..60000。**别设成 0**：容器里 CF 常要求交互，但也有些站点会自己签，先等一等能同时兼顾 |
 | IUAM_AUTO_CLICK | 1 | IUAM 模式的自动点击开关（不受上一项影响） |
 | IUAM_STUB_API_JS | 0 | IUAM 真页面是否用内置缓存的 `api.js` 顶掉真请求。默认 0（走网络）：缓存那份是按固定 sitekey 哈希抓的，顶掉会让挂件永远停在 `Just a moment...` |
-| IUAM_VERIFY | 1 | IUAM 模式拿到 `cf_clearance` 后**是否验证页面真的过了**。CF 在交互式挑战未通过时也会先下发 clearance（往往还跟着第二、三个 checkbox），直接返回会把中间态 cookie 交给调用方，重放必 403。默认 1：等页面落到真实页（标题/正文有内容且无挑战 DOM）才返回，并重读一次 cookie 拿「通过之后」的正式值 |
-| IUAM_QUIET_MS | 12000 | 导航后**一次 CDP 命令都不发**的静默窗口，让托管挑战在无干扰下自己跑完。实测持续发命令（哪怕 1s 一次）会让挑战永远停在 `Just a moment...`；0 = 关闭 |
-| IUAM_EVENT_POLL_MS | 5000 | 静默结束后靠 `Page.frameNavigated` 事件唤醒检查；没有事件就按这个间隔兜底，clamp 500..60000 |
+| IUAM_VERIFY | 1 | **已废弃**（保留兼容）。IUAM 页面状态判定不再用 evaluate 探针，改成读 AX 树的根节点标题（RootWebArea 的 name）—— 读标题不执行页面 JS |
+| IUAM_QUIET_MS | 12000 | 导航后**一次 CDP 命令都不发**的静默窗口，让托管挑战在无干扰下自己跑完。0 = 关闭 |
+| IUAM_EVENT_POLL_MS | 5000 | **已废弃**。IUAM 现在固定每 ~900ms 做一次 AX 快照（读标题 + 挂件坐标），不再等事件 |
+| IUAM_CLICK_OFFSET | 21,33 | IUAM 挂件里复选框相对 iframe 原点的偏移。CF 的挂件 iframe 固定 300x65，复选框在左侧内缩 ~13px、垂直居中，所以默认 (21,33) |
 | IUAM_CLICK_INTERVAL_MS | 1500 | IUAM 模式下点 checkbox 的间隔，clamp 200..10000（比 Turnstile 桩模式的 800ms 更缓） |
 | TURNSTILE_TOKEN_POLL_MS | 400 | 桩模式 token 轮询间隔，clamp 100..10000 |
 | TURNSTILE_PAGE_MODE | （空） | 设为 `real` 启用真页面模式：加载真实页面并点真实挂件，而不是打桩 |
