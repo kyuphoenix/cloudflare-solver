@@ -1688,7 +1688,12 @@ fn iuam_probe_page(cdp: &mut DevTools, timeout: Duration) -> IuamPageState {
         Ok(value) => value,
         Err(_) => return IuamPageState::Unknown,
     };
-    iuam_probe_page_of(value.as_str().unwrap_or(""))
+    let raw = value.as_str().unwrap_or("");
+    let state = iuam_probe_page_of(raw);
+    if std::env::var("DEBUG").is_ok() {
+        println!("[IUAM] probe: {}", raw.replace('\u{1}', " | "));
+    }
+    state
 }
 
 fn iuam_probe_page_of(raw: &str) -> IuamPageState {
@@ -1814,7 +1819,6 @@ fn wait_for_iuam_cookies(
             if !verify {
                 return Ok(candidates);
             }
-
             if last_probe.elapsed() >= Duration::from_millis(500) {
                 last_probe = Instant::now();
                 let probe_timeout = call_timeout.min(Duration::from_millis(1200));
@@ -1855,6 +1859,10 @@ fn wait_for_iuam_cookies(
                     IuamPageState::Unknown => {}
                 }
             }
+        } else if debug && last_probe.elapsed() >= Duration::from_millis(2000) {
+            // 还没拿到 clearance 时也看一下页面状态，方便定位「到底停留在哪一步」
+            last_probe = Instant::now();
+            let _ = iuam_probe_page(cdp, call_timeout.min(Duration::from_millis(1200)));
         }
 
         if click_enabled && attempts < max_attempts && last_click.elapsed() >= click_interval {

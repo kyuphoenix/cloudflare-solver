@@ -731,63 +731,81 @@ impl DevTools {
         &mut self,
         timeout: Duration,
     ) -> Result<Vec<(f64, f64)>, String> {
+        // 挂件不一定在主文档里：Turnstile 常把 widget 塞进 #cf-chl-widget-* 的
+        // shadow root（含 Chrome 的 fakeShadowRoot）。只查 document 会漏掉
+        // 「第二个 checkbox」——正是容器里「拿到 clearance 却永远不过」的形态。
         let expression = r#"
             (function() {
-                var coords = [];
+                var out = [];
+                var seen = {};
                 function pushRect(rect) {
-                    if (!rect || rect.width <= 0 || rect.height <= 0) return;
-                    coords.push({
-                        x: rect.x + 30,
-                        y: rect.y + rect.height / 2
-                    });
+                    if (!rect || rect.width < 20 || rect.height < 10) return;
+                    var x = Math.round(rect.x + 30);
+                    var y = Math.round(rect.y + rect.height / 2);
+                    var key = x + ':' + y;
+                    if (seen[key]) return;
+                    seen[key] = 1;
+                    out.push({x: x, y: y});
                 }
-
-                var responseElements = document.querySelectorAll('[name="cf-turnstile-response"]');
-                if (responseElements.length <= 0) {
-                    document.querySelectorAll('div').forEach(function(item) {
+                function isWidget(el) {
+                    var tag = (el.tagName || '').toLowerCase();
+                    var id = el.id || '';
+                    if (/^cf-chl-widget/i.test(id)) return true;
+                    if (tag === 'iframe') {
+                        var src = (el.getAttribute && el.getAttribute('src')) || '';
+                        return /challenges\.cloudflare\.com|turnstile|cf-chl-widget/i.test(src + ' ' + id);
+                    }
+                    var cls = el.className;
+                    if (typeof cls === 'string' && /cf-turnstile/i.test(cls)) return true;
+                    return false;
+                }
+                function scan(root, depth) {
+                    if (!root || depth > 6) return;
+                    var all = [];
+                    try { all = root.querySelectorAll('*'); } catch (e) { return; }
+                    for (var i = 0; i < all.length; i++) {
+                        var el = all[i];
                         try {
-                            var rect = item.getBoundingClientRect();
-                            var css = window.getComputedStyle(item);
-                            if (
-                                css.margin === '0px' &&
-                                css.padding === '0px' &&
-                                rect.width > 290 &&
-                                rect.width <= 310
-                            ) {
+                            if (isWidget(el)) {
+                                var r = el.getBoundingClientRect();
+                                if (r.width > 10 && r.height > 10) pushRect(r);
+                            }
+                        } catch (e) {}
+                        try { if (el.shadowRoot) scan(el.shadowRoot, depth + 1); } catch (e) {}
+                        try { if (el.fakeShadowRoot) scan(el.fakeShadowRoot, depth + 1); } catch (e) {}
+                    }
+                }
+                scan(document, 0);
+
+                if (out.length <= 0) {
+                    var responses = document.querySelectorAll('[name="cf-turnstile-response"]');
+                    for (var k = 0; k < responses.length; k++) {
+                        try {
+                            var parent = responses[k].parentElement;
+                            if (parent) pushRect(parent.getBoundingClientRect());
+                        } catch (e) {}
+                    }
+                }
+                if (out.length <= 0) {
+                    var divs = document.querySelectorAll('div');
+                    for (var j = 0; j < divs.length; j++) {
+                        try {
+                            var rect = divs[j].getBoundingClientRect();
+                            var css = window.getComputedStyle(divs[j]);
+                            if (css.margin === '0px' && css.padding === '0px' && rect.width > 290 && rect.width <= 310) {
                                 pushRect(rect);
                             }
                         } catch (e) {}
-                    });
-
-                    if (coords.length <= 0) {
-                        document.querySelectorAll('div').forEach(function(item) {
-                            try {
-                                var rect = item.getBoundingClientRect();
-                                if (rect.width > 290 && rect.width <= 310) {
-                                    pushRect(rect);
-                                }
-                            } catch (e) {}
-                        });
                     }
-
-                    if (coords.length <= 0) {
-                        document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]').forEach(function(item) {
-                            try {
-                                pushRect(item.getBoundingClientRect());
-                            } catch (e) {}
-                        });
+                }
+                if (out.length <= 0) {
+                    var frames = document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]');
+                    for (var m = 0; m < frames.length; m++) {
+                        try { pushRect(frames[m].getBoundingClientRect()); } catch (e) {}
                     }
-                } else {
-                    responseElements.forEach(function(item) {
-                        try {
-                            var parent = item.parentElement;
-                            if (!parent) return;
-                            pushRect(parent.getBoundingClientRect());
-                        } catch (e) {}
-                    });
                 }
 
-                return coords;
+                return out;
             })()
         "#;
         let value = self.evaluate_value(expression, false, timeout)?;
@@ -806,6 +824,9 @@ impl DevTools {
             if x.is_finite() && y.is_finite() {
                 targets.push((x, y));
             }
+        }
+        if std::env::var("DEBUG").is_ok() {
+            println!("[Click] targets: {:?}", targets);
         }
         Ok(targets)
     }
