@@ -24,6 +24,12 @@ else
     : "${XVFB_SCREEN:=1920x1080x24}"
     # 屏幕必须不小于 TURNSTILE_REAL_WINDOW，否则窗口会被反复改尺寸，
     # 每次 resize 都会重置 Turnstile 挂件。
+    # 容器重启后 /tmp 里的 X lock 与 socket 会残留，Xvfb 直接报
+    #   Fatal server error: Server is already active for display 99
+    # 起不来，于是容器里根本没有 X server，Chrome 退化（页面渲染不全、
+    # Turnstile 挂件不出现）。先清残留再起。
+    _disp_num="${XVFB_DISPLAY#:}"
+    rm -f "/tmp/.X${_disp_num}-lock" "/tmp/.X11-unix/X${_disp_num}"
     Xvfb "$XVFB_DISPLAY" -screen 0 "$XVFB_SCREEN" -nolisten tcp >/tmp/xvfb.log 2>&1 &
     XVFB_PID=$!
     export DISPLAY="$XVFB_DISPLAY"
