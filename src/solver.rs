@@ -1526,6 +1526,12 @@ fn iuam_auto_click_enabled() -> bool {
     env_bool("IUAM_AUTO_CLICK", true)
 }
 
+fn iuam_stub_api_js_enabled() -> bool {
+    // 默认关：IUAM 真页面的 api.js 一律走网络。打开 = 回到旧行为
+    // （用启动时抓的固定 sitekey 那份顶掉，实测会让挂件永远停在挑战页）。
+    env_bool("IUAM_STUB_API_JS", false)
+}
+
 fn turnstile_click_delay_ms() -> u64 {
     env::var("TURNSTILE_CLICK_DELAY_MS")
         .ok()
@@ -2154,7 +2160,18 @@ pub fn handle_paused_request(
             cdp.send_cdp_event("Fetch.failRequest", &params)?;
         }
     } else if state.mode == "iuam" {
-        if req_url.contains("challenges.cloudflare.com/turnstile") && req_url.contains("/api.js") {
+        // 真页面的 api.js **必须让它走网络**。
+        //
+        // 缓存的那份是启动时按固定 sitekey 哈希（g/825e783f7fae）抓的，只适合
+        // 给桩页面用；目标站 managed challenge 的 api.js 在它自己的 g/<hash> 下，
+        // 且带着与本次挑战绑定的配置，拿别的顶掉会让挂件永远停在
+        // 「Just a moment...」（实测：容器里点 6 次 + 刷新 3 次仍不过；
+        // 同一台机器、同一 CfT 浏览器、同一个代理出口，只要不经 Fetch 配额
+        // 就 0 点击 11 秒过）。
+        if iuam_stub_api_js_enabled()
+            && req_url.contains("challenges.cloudflare.com/turnstile")
+            && req_url.contains("/api.js")
+        {
             let params = fulfill_request_params(
                 &request_id,
                 "application/javascript",

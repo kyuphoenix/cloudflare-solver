@@ -99,6 +99,8 @@ services:
       # IUAM_AUTO_CLICK: "1"
       # IUAM 拿到 cf_clearance 后是否验证页面真的过了。默认 1。
       # 关掉 = 旧行为（一出现 cookie 就返回，可能是未通过挑战的中间态，重放会 403）
+      # IUAM 真页面是否用缓存的 api.js 顶掉真请求。默认 0（走网络）
+      # IUAM_STUB_API_JS: "0"
       # IUAM_VERIFY: "1"
       # 已有 clearance 但仍在挑战页时，多久主动刷新一次（毫秒）。默认 6000
       # IUAM_VERIFY_RELOAD_MS: "6000"
