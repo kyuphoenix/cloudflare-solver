@@ -88,6 +88,14 @@ curl "http://localhost:407/cf_clearance?url=https://example.com&proxy=http://use
 > **重要：** cf_clearance 绑定解题时的出口 IP 和 User-Agent。重放请求必须走**同一个代理**、
 > 带**同一个 User-Agent**，否则仍会 403。不传 proxy 时 Cookie 绑定在打码节点自身的出口上，
 > 你的机器无法使用。
+>
+> **只有「真的过了」才会返回 success。** 服务端拿到 `cf_clearance` 后会继续观察页面：
+> 仍在挑战页（`Just a moment...`、`challenge-form`、Turnstile 挂件）就继续点/刷新，
+> 直到页面真落到目标站才把**通过之后重新签发的那份 cookie** 返回。
+> 超时仍没过则返回 `ERROR_CAPTCHA_UNSOLVABLE`（`errorDescription` 会是
+> `IUAM clearance obtained but challenge never cleared`）。
+> 行为开关：`IUAM_VERIFY`（默认 1）、`IUAM_VERIFY_RELOAD_MS`（默认 6000）、
+> `IUAM_VERIFY_MAX_RELOADS`（默认 3）。
 
 ## GET/POST /result?id=taskId
 

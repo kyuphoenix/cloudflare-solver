@@ -1653,6 +1653,103 @@ fn solve_iuam(
     })
 }
 
+// 挑战页探针。返回 "状态\x01title\x01readyState\x01url\x01body片段"。
+//
+// 为什么要这一步：CF 在交互式挑战**未通过**时也会先下发一个 cf_clearance
+// （紧接着往往会弹第二、第三个 checkbox，cookie 里带 cf_chl_rc_ni 重试标记）。
+// 旧实现只要 Network.getCookies 里出现 cf_clearance 就 success=true，于是把
+// 这个「中间态」的 clearance 交给了调用方 —— 拿去重放必定 403
+// （实测：真浏览器通过后的 clearance 用 curl_cffi 重放 200/494KB，本程序
+//  同一 IP 同一 UA 返回的 clearance 重放 403 cf-mitigated: challenge）。
+const IUAM_STATE_PROBE: &str = r#"
+(function(){
+  try{
+    var t=document.title||'';
+    var re=/just a moment|attention required|verify(ing)? you are human|checking your browser|请稍候|安全验证|验证您是人类/i;
+    var form=!!document.querySelector('#challenge-form,#challenge-running,#challenge-stage,#cf-challenge-running,.cf-turnstile,iframe[src*="challenges.cloudflare.com"]');
+    var body='';
+    try{body=(document.body&&document.body.innerText||'').replace(/\s+/g,' ').slice(0,60);}catch(e){}
+    return (re.test(t)||form?'CHALLENGE':'OK')+'\u0001'+t+'\u0001'+(document.readyState||'')+'\u0001'+(location.href||'')+'\u0001'+body;
+  }catch(e){return 'ERR\u0001'+e;}
+})()
+"#;
+
+enum IuamPageState {
+    // 已经落在真实页面上（标题/正文有内容，且不是挑战壳子）
+    Passed,
+    // 仍在 CF 挑战页（IUAM / 交互式 Turnstile / 重试中）
+    Challenged,
+    // 读不出来（导航中、上下文被销毁、about:blank 等），下一轮再试
+    Unknown,
+}
+
+fn iuam_probe_page(cdp: &mut DevTools, timeout: Duration) -> IuamPageState {
+    let value = match evaluate_value_with_navigation_retry(cdp, IUAM_STATE_PROBE, timeout) {
+        Ok(value) => value,
+        Err(_) => return IuamPageState::Unknown,
+    };
+    iuam_probe_page_of(value.as_str().unwrap_or(""))
+}
+
+fn iuam_probe_page_of(raw: &str) -> IuamPageState {
+    let mut parts = raw.split('\u{1}');
+    let kind = parts.next().unwrap_or("");
+    let title = parts.next().unwrap_or("");
+    let _ready = parts.next().unwrap_or("");
+    let href = parts.next().unwrap_or("");
+    let body = parts.next().unwrap_or("");
+    match kind {
+        "CHALLENGE" => IuamPageState::Challenged,
+        "OK" => {
+            let has_content = !title.trim().is_empty() || !body.trim().is_empty();
+            let real_url = !href.starts_with("about:") && !href.starts_with("chrome-error");
+            if has_content && real_url {
+                IuamPageState::Passed
+            } else {
+                IuamPageState::Unknown
+            }
+        }
+        _ => IuamPageState::Unknown,
+    }
+}
+
+// 通过之后再读一次 cookie：要到 pass 之后 CF 重新签发的那一份正式值
+fn read_iuam_cookies_now(cdp: &mut DevTools, url: &str) -> Option<Vec<(String, String)>> {
+    let params = format!("{{\"urls\":[{}]}}", json::string(url));
+    let response = cdp
+        .call("Network.getCookies", &params, Duration::from_millis(1500))
+        .ok()?;
+    let cookies = find_cookie_values(&response, &["cf_clearance", "__ts_bm"]);
+    if cookies.iter().any(|(name, _)| name == "cf_clearance") {
+        Some(cookies)
+    } else {
+        None
+    }
+}
+
+fn iuam_verify_enabled() -> bool {
+    // 默认开。关掉等于回到旧行为（拿到 cookie 立刻返回，可能交出无效 clearance）。
+    env_bool("IUAM_VERIFY", true)
+}
+
+fn iuam_verify_reload_ms() -> u64 {
+    // 有 clearance 但页面仍在挑战时，等这么久才主动刷新一次（刷新会打断交互式
+    // 挑战进度，所以不能太频繁）
+    env::var("IUAM_VERIFY_RELOAD_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(6000)
+        .clamp(500, 120_000)
+}
+
+fn iuam_verify_max_reloads() -> usize {
+    env::var("IUAM_VERIFY_MAX_RELOADS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(3)
+        .clamp(0, 50)
+}
+
 fn wait_for_iuam_cookies(
     cdp: &mut DevTools,
     url: &str,
@@ -1664,30 +1761,100 @@ fn wait_for_iuam_cookies(
     let click_interval = Duration::from_millis(turnstile_click_interval_ms());
     let click_timeout = turnstile_click_action_timeout(timeout);
     let max_attempts = turnstile_click_max_attempts();
+    let verify = iuam_verify_enabled();
+    let reload_after = Duration::from_millis(iuam_verify_reload_ms());
+    let max_reloads = iuam_verify_max_reloads();
+    let debug = std::env::var("DEBUG").is_ok();
     let mut attempts = 0usize;
+    let mut reloads = 0usize;
     let mut last_click = Instant::now()
         .checked_sub(click_interval)
         .unwrap_or_else(Instant::now);
+    let mut last_probe = Instant::now()
+        .checked_sub(Duration::from_millis(500))
+        .unwrap_or_else(Instant::now);
+    let mut clearance_seen_at: Option<Instant> = None;
+    let mut candidates: Vec<(String, String)> = Vec::new();
 
     loop {
         if crate::shutdown::is_requested() {
             return Err("shutdown requested".to_string());
         }
 
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| "IUAM timed out waiting for cf_clearance".to_string())?;
+        let remaining = match deadline.checked_duration_since(Instant::now()) {
+            Some(remaining) => remaining,
+            None => {
+                return Err(if clearance_seen_at.is_some() {
+                    "IUAM clearance obtained but challenge never cleared".to_string()
+                } else {
+                    "IUAM timed out waiting for cf_clearance".to_string()
+                });
+            }
+        };
         let call_timeout = remaining.min(Duration::from_millis(250));
 
         match cdp.call("Network.getCookies", &params, call_timeout) {
             Ok(response) => {
                 let cookies = find_cookie_values(&response, &["cf_clearance", "__ts_bm"]);
                 if cookies.iter().any(|(name, _)| name == "cf_clearance") {
-                    return Ok(cookies);
+                    if clearance_seen_at.is_none() {
+                        clearance_seen_at = Some(Instant::now());
+                        if debug {
+                            println!("[IUAM] cf_clearance seen, verifying page really passed");
+                        }
+                    }
+                    candidates = cookies;
                 }
             }
             Err(err) if is_transient_navigation_error(&err) => {}
             Err(err) => return Err(format!("failed to read IUAM cookies: {}", err)),
+        }
+
+        if !candidates.is_empty() {
+            if !verify {
+                return Ok(candidates);
+            }
+
+            if last_probe.elapsed() >= Duration::from_millis(500) {
+                last_probe = Instant::now();
+                let probe_timeout = call_timeout.min(Duration::from_millis(1200));
+                match iuam_probe_page(cdp, probe_timeout) {
+                    IuamPageState::Passed => {
+                        let final_cookies =
+                            read_iuam_cookies_now(cdp, url).unwrap_or_else(|| candidates.clone());
+                        if debug {
+                            println!(
+                                "[IUAM] verified on real page ({:.1}s since clearance)",
+                                clearance_seen_at
+                                    .map(|seen| seen.elapsed().as_secs_f64())
+                                    .unwrap_or(0.0)
+                            );
+                        }
+                        return Ok(final_cookies);
+                    }
+                    IuamPageState::Challenged => {
+                        // 有 clearance 却仍在挑战：主动刷新一次，逼 CF 用这个 cookie 重新判定
+                        let waited = clearance_seen_at
+                            .map(|seen| seen.elapsed())
+                            .unwrap_or_default();
+                        if reloads < max_reloads && waited >= reload_after {
+                            reloads += 1;
+                            clearance_seen_at = Some(Instant::now());
+                            if debug {
+                                println!("[IUAM] still challenged after clearance, reload #{}", reloads);
+                            }
+                            let _ = cdp.call(
+                                "Page.reload",
+                                "{\"ignoreCache\":false}",
+                                Duration::from_secs(3),
+                            );
+                            std::thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
+                    }
+                    IuamPageState::Unknown => {}
+                }
+            }
         }
 
         if click_enabled && attempts < max_attempts && last_click.elapsed() >= click_interval {
@@ -1699,7 +1866,11 @@ fn wait_for_iuam_cookies(
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("IUAM timed out waiting for cf_clearance".to_string());
+            return Err(if clearance_seen_at.is_some() {
+                "IUAM clearance obtained but challenge never cleared".to_string()
+            } else {
+                "IUAM timed out waiting for cf_clearance".to_string()
+            });
         }
         std::thread::sleep(Duration::from_millis(75).min(remaining));
     }
@@ -2082,4 +2253,62 @@ fn fulfill_request_params(
         response_headers,
         json::string(&crate::base64::encode(body))
     )
+}
+#[cfg(test)]
+mod iuam_verify_tests {
+    use super::{iuam_probe_page_of, IuamPageState};
+
+    fn probe(kind: &str, title: &str, ready: &str, href: &str, body: &str) -> String {
+        format!("{kind}\u{1}{title}\u{1}{ready}\u{1}{href}\u{1}{body}")
+    }
+
+    #[test]
+    fn challenge_title_is_not_a_pass() {
+        let raw = probe(
+            "OK",
+            "Just a moment...",
+            "complete",
+            "https://linux.do/",
+            "Verifying you are human",
+        );
+        // 标题/文案没命中正则、也没有挑战 DOM 时，正文有内容就算过；
+        // 这里用 CHALLENGE 前缀模拟探针已识破挑战页
+        assert!(matches!(
+            iuam_probe_page_of(&probe("CHALLENGE", "Just a moment...", "complete", "https://linux.do/", "")),
+            IuamPageState::Challenged
+        ));
+        assert!(matches!(
+            iuam_probe_page_of(&raw),
+            IuamPageState::Passed
+        ));
+    }
+
+    #[test]
+    fn real_page_is_a_pass() {
+        let raw = probe(
+            "OK",
+            "LINUX DO - 新的理想型社区",
+            "complete",
+            "https://linux.do/",
+            "话题 讨论",
+        );
+        assert!(matches!(iuam_probe_page_of(&raw), IuamPageState::Passed));
+    }
+
+    #[test]
+    fn blank_and_error_pages_are_unknown() {
+        assert!(matches!(
+            iuam_probe_page_of(&probe("OK", "", "complete", "about:blank", "")),
+            IuamPageState::Unknown
+        ));
+        assert!(matches!(
+            iuam_probe_page_of(&probe("OK", "linux.do", "complete", "chrome-error://chromewebdata/", "")),
+            IuamPageState::Unknown
+        ));
+        assert!(matches!(
+            iuam_probe_page_of(&probe("ERR", "boom", "", "", "")),
+            IuamPageState::Unknown
+        ));
+        assert!(matches!(iuam_probe_page_of(""), IuamPageState::Unknown));
+    }
 }

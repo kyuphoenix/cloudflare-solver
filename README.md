@@ -282,6 +282,9 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 | TURNSTILE_AUTO_CLICK | 1 | 桩模式自动点击。默认开但**先被动后点击**：先静等 `TURNSTILE_CLICK_DELAY_MS` 让 CF 自己签，等不到才点。CF 静默签发的站点一个点击都不会发 |
 | TURNSTILE_CLICK_DELAY_MS | 4000 | 首次点击前的静默窗口，clamp 0..60000。**别设成 0**：容器里 CF 常要求交互，但也有些站点会自己签，先等一等能同时兼顾 |
 | IUAM_AUTO_CLICK | 1 | IUAM 模式的自动点击开关（不受上一项影响） |
+| IUAM_VERIFY | 1 | IUAM 模式拿到 `cf_clearance` 后**是否验证页面真的过了**。CF 在交互式挑战未通过时也会先下发 clearance（往往还跟着第二、三个 checkbox），直接返回会把中间态 cookie 交给调用方，重放必 403。默认 1：等页面落到真实页（标题/正文有内容且无挑战 DOM）才返回，并重读一次 cookie 拿「通过之后」的正式值 |
+| IUAM_VERIFY_RELOAD_MS | 6000 | 已有 clearance 但页面仍在挑战时，等这么久主动 `Page.reload` 一次逼 CF 重新判定，clamp 500..120000 |
+| IUAM_VERIFY_MAX_RELOADS | 3 | 上面那种主动刷新的次数上限，clamp 0..50 |
 | TURNSTILE_TOKEN_POLL_MS | 400 | 桩模式 token 轮询间隔，clamp 100..10000 |
 | TURNSTILE_PAGE_MODE | （空） | 设为 `real` 启用真页面模式：加载真实页面并点真实挂件，而不是打桩 |
 | TURNSTILE_REAL_PASSIVE_MS | 15000 | 真页面模式：先静等只看 token，超过这个窗口才动鼠标。避免把「自动签发」的挂件点坏 |
