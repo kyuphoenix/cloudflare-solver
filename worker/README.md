@@ -54,6 +54,17 @@ node worker/tools/e2e.mjs https://xxx.workers.dev http://127.0.0.1:407 <API_KEY>
 输出 `✅ 端到端通过` 就说明：solver 出的 token → 靶站 siteverify 通过 → 签名 cookie →
 `/api/protected` 可访问。
 
+## 验收跑法（已上线域名 t.kyuhou.org）
+
+```bash
+# solver 现场解 cf_clearance，再用同一出口+同一 UA 反查
+node worker/tools/verify-clearance.mjs https://t.kyuhou.org http://127.0.0.1:407 <API_KEY>
+# 带代理（必须和 solver 用同一条，出口 IP 要一致）
+node worker/tools/verify-clearance.mjs https://t.kyuhou.org http://127.0.0.1:407 <API_KEY> "socks5://..."
+```
+
+判定：带 cookie 返回 200 JSON、不带 cookie 返回 403 挑战 => ✅ clearance 有效。
+
 ## 怎么配合 solver 测
 
 ### 1) 只测 Turnstile 链路（workers.dev 就能用）
