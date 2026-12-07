@@ -177,7 +177,10 @@ impl ChromeWorker {
             "--disable-ipc-flooding-protection".to_string(),
             "--disable-prompt-on-repost".to_string(),
             "--disable-renderer-backgrounding".to_string(),
-            "--disable-renderer-accessibility".to_string(),
+            // 注意：**不要**加 --disable-renderer-accessibility。
+            // IUAM 新流程靠 Accessibility.getFullAXTree 拿页面标题和 CF 挂件
+            // iframe 的坐标（挂件在闭源 shadow DOM 里，DOM 域看不到），
+            // 关掉无障碍树就什么都拿不到了。
             "--disable-search-engine-choice-screen".to_string(),
             "--disable-sync".to_string(),
             "--export-tagged-pdf".to_string(),
@@ -662,6 +665,124 @@ impl DevTools {
         r?;
 
         Ok(())
+    }
+
+    /// AX 快照：页面标题（RootWebArea 的 name）+ 所有 iframe 的视口盒子。
+    ///
+    /// 为什么绕开 DOM 走 Accessibility：CF 的交互挂件 iframe 挂在**闭源**
+    /// shadow DOM 里，`DOM.getDocument` / `DOM.querySelector` 根本看不到它；
+    /// AX 树里却有（role=Iframe，name="Widget containing a Cloudflare security
+    /// challenge"），并且能通过 `DOM.getBoxModel(backendNodeId)` 拿到它在
+    /// 页面视口里的坐标。
+    ///
+    /// 为什么必须是 AX 而不是 evaluate：页面里只要跑过一次 `Runtime.evaluate`，
+    /// CF 就会把这次挑战判成机器人并立刻换发一个新的挑战（实测：手动点击也过不了）。
+    /// 所以 IUAM 全程只允许四个域 —— Accessibility / DOM.getBoxModel /
+    /// Input / Network.getCookies，一个 JS 都不执行。
+    pub(crate) fn ax_snapshot(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(Option<String>, Vec<(f64, f64, f64, f64)>), String> {
+        let resp = self.call("Accessibility.getFullAXTree", "{}", timeout)?;
+        let value = json::parse(&resp)?;
+        // CDP 响应外面还包着 {"id":..,"result":{..}}
+        let nodes = value
+            .get("result")
+            .and_then(|result| result.get("nodes"))
+            .and_then(|nodes| nodes.as_array());
+        let Some(nodes) = nodes else {
+            return Err(format!("Accessibility.getFullAXTree returned no nodes: {}", resp));
+        };
+        let mut title: Option<String> = None;
+        let mut iframes: Vec<(f64, f64, f64, f64)> = Vec::new();
+
+        for node in nodes {
+            let role = node
+                .get("role")
+                .and_then(|v| v.get("value"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let name = node
+                .get("name")
+                .and_then(|v| v.get("value"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            if role == "RootWebArea" && title.is_none() {
+                title = Some(name.to_string());
+            }
+            if role != "Iframe" {
+                continue;
+            }
+            let Some(backend_id) = node.get("backendDOMNodeId").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let params = format!("{{\"backendNodeId\":{}}}", backend_id);
+            let Ok(model) = self.call("DOM.getBoxModel", &params, timeout) else {
+                continue;
+            };
+            let Ok(parsed) = json::parse(&model) else {
+                continue;
+            };
+            let Some(quad) = parsed
+                .get("result")
+                .and_then(|result| result.get("model"))
+                .and_then(|model| model.get("content"))
+                .and_then(|content| content.as_array())
+            else {
+                continue;
+            };
+            if quad.len() < 8 {
+                continue;
+            }
+            let mut xs: Vec<f64> = Vec::new();
+            let mut ys: Vec<f64> = Vec::new();
+            for (index, item) in quad.iter().enumerate() {
+                let Some(number) = item.as_f64() else { continue };
+                if index % 2 == 0 {
+                    xs.push(number);
+                } else {
+                    ys.push(number);
+                }
+            }
+            if xs.len() < 2 || ys.len() < 2 {
+                continue;
+            }
+            let min_x = xs.iter().cloned().fold(f64::INFINITY, f64::min);
+            let max_x = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let min_y = ys.iter().cloned().fold(f64::INFINITY, f64::min);
+            let max_y = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            iframes.push((min_x, min_y, max_x - min_x, max_y - min_y));
+        }
+
+        Ok((title, iframes))
+    }
+
+    /// 带移动轨迹的点击。
+    ///
+    /// CF 的遥测会记录指针轨迹，「凭空冒出来的一次点击」本身就是自动化特征。
+    /// 先从目标左下方 150x80 处分 16 步移过来，再按下/松开（press 时长带抖动）。
+    pub(crate) fn click_with_path(
+        &mut self,
+        x: f64,
+        y: f64,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let steps = 16;
+        let start_x = x - 150.0;
+        let start_y = y + 80.0;
+        for step in 1..=steps {
+            let ratio = step as f64 / steps as f64;
+            let point_x = start_x + (x - start_x) * ratio;
+            let point_y = start_y + (y - start_y) * ratio;
+            let params = format!(
+                "{{\"type\":\"mouseMoved\",\"modifiers\":0,\"buttons\":0,\"button\":\"none\",\"x\":{:.1},\"y\":{:.1}}}",
+                point_x, point_y
+            );
+            self.call("Input.dispatchMouseEvent", &params, timeout)?;
+            std::thread::sleep(Duration::from_millis(18 + (step % 3) * 6));
+        }
+        self.click(x, y, timeout)
     }
 
     pub(crate) fn find_turnstile_click_target(

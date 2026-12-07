@@ -1425,8 +1425,11 @@ fn solve_turnstile_real_page(
 }
 
 fn should_enable_dom(request: &SolveJob, timeout: Duration) -> bool {
-    (request.mode == "turnstile" && !turnstile_click_probe_timeout(timeout).is_zero())
-        || (request.mode == "iuam" && iuam_auto_click_enabled())
+    // 只剩桩模式需要 DOM.enable。IUAM 走的是「AX 树 + DOM.getBoxModel(backendNodeId)」
+    // 这条线（挂件在闭源 shadow DOM 里，DOM.getDocument 看不见它），
+    // 而 DOM.enable 在老版本 Chrome 上会往 document 上挂 cdc_ 属性（经典检测点），
+    // 新版本虽然修了，也没必要开。
+    request.mode == "turnstile" && !turnstile_click_probe_timeout(timeout).is_zero()
 }
 
 fn wait_turnstile_with_clicker(
@@ -1541,6 +1544,7 @@ fn click_turnstile_like_puppeteer(cdp: &mut DevTools, timeout: Duration) -> bool
 // DOM 里既没有 <iframe> 也没有 .cf-turnstile，document.querySelectorAll 根本看不到
 // 勾选框（实测 iframes=0 但 widget 明明渲染在屏幕上）。此时按 iframe 找目标永远
 // 失败，只能退回到「拿挂件容器的 bounding rect，按坐标点」。
+#[allow(dead_code)]
 // 勾选框在挂件盒子左侧约 20~25px 处，竖直居中。
 fn click_iuam_widget_by_rect(cdp: &mut DevTools, timeout: Duration) -> bool {
     // 勾选框在挂件盒子里的水平偏移各站点/版本略有差异（实测 left+40 才命中，
@@ -1585,6 +1589,7 @@ fn click_iuam_widget_by_rect(cdp: &mut DevTools, timeout: Duration) -> bool {
 //
 // 为什么不走 CDP Input.dispatchMouseEvent：Turnstile 能检测到 DevTools 驱动的输入
 // （以及 CDP 会话本身的存在），典型症状就是「点完 CF 也发了 cf_clearance，但页面立刻
+#[allow(dead_code)]
 // 再次挑战」的死循环。OS 级事件由 X server 合成，浏览器侧与真人点击完全一致。
 fn system_click_enabled() -> bool {
     match env::var("IUAM_SYSTEM_CLICK") {
@@ -1616,6 +1621,7 @@ const IUAM_WIDGET_SCREEN_POS_JS: &str = r#"
   return '';
 })()
 "#;
+#[allow(dead_code)]
 
 fn click_iuam_widget_via_xdotool(cdp: &mut DevTools, timeout: Duration) -> bool {
     let offset = {
@@ -1717,6 +1723,7 @@ fn iuam_quiet_ms() -> u64 {
         .unwrap_or(12_000)
         .clamp(0, 120_000)
 }
+#[allow(dead_code)]
 
 fn iuam_post_click_quiet_ms() -> u64 {
     env::var("IUAM_POST_CLICK_QUIET_MS")
@@ -1725,6 +1732,7 @@ fn iuam_post_click_quiet_ms() -> u64 {
         .unwrap_or(20_000)
         .clamp(0, 120_000)
 }
+#[allow(dead_code)]
 
 fn iuam_event_poll_ms() -> u64 {
     // 没有导航事件时的兜底轮询间隔（毫秒）。默认 5s，别调太小：
@@ -1850,9 +1858,15 @@ fn solve_iuam(
     let browser_ip =
         fetch_browser_ip(cdp, ip_fetch_timeout(timeout)).unwrap_or_else(response_ip_placeholder);
 
+    // UA 必须取浏览器的**真实** UA（IUAM 不做任何 UA 伪装），而且不能用
+    // `Runtime.evaluate` 去读 navigator.userAgent —— 页面里跑一次 evaluate
+    // 就足以让 CF 判成机器人。Browser.getVersion 在页面会话里也能调，
+    // 它读的是浏览器自己上报的 UA，不碰页面。
     let reported_ua = cdp
-        .evaluate_string_with_timeout("navigator.userAgent", Duration::from_secs(2))
-        .unwrap_or_else(|_| applied.user_agent.clone());
+        .call("Browser.getVersion", "{}", Duration::from_secs(3))
+        .ok()
+        .and_then(|resp| json::find_string(&resp, "result.userAgent"))
+        .unwrap_or_else(|| applied.user_agent.clone());
 
     let elapsed = started_at.elapsed();
     let elapsed_ms = elapsed.as_millis();
@@ -1905,6 +1919,7 @@ enum IuamPageState {
     // 读不出来（导航中、上下文被销毁、about:blank 等），下一轮再试
     Unknown,
 }
+#[allow(dead_code)]
 
 fn iuam_probe_page(cdp: &mut DevTools, timeout: Duration) -> IuamPageState {
     let value = match evaluate_value_with_navigation_retry(cdp, IUAM_STATE_PROBE, timeout) {
@@ -2017,6 +2032,7 @@ fn read_all_cookies_now(cdp: &mut DevTools, url: &str) -> Option<Vec<(String, St
         &["cf_clearance", "__ts_bm", "cf_chl_rc_ni"],
     ))
 }
+#[allow(dead_code)]
 
 fn iuam_verify_enabled() -> bool {
     // 默认开。关掉等于回到旧行为（拿到 cookie 立刻返回，可能交出无效 clearance）。
@@ -2028,25 +2044,38 @@ fn wait_for_iuam_cookies(
     url: &str,
     timeout: Duration,
 ) -> Result<Vec<(String, String)>, String> {
+    // ─────────────────────────────────────────────────────────────────────────
+    // IUAM 走「无 evaluate」路线。
+    //
+    // 旧实现在挑战期间用 `Runtime.evaluate` 探页面状态（标题/正文/表单），
+    // 并且用 evaluate 找挂件坐标。实测这是**过不去的直接原因**：
+    // 页面里只要跑过一次 Runtime.evaluate，CF 就会把这次挑战判成机器人，
+    // 立刻换发一个新的挑战 —— 哪怕是真人在同一个浏览器里手动点也一样。
+    //
+    // 对照实验（同一台机、同一份 CfT 158、同一法国出口 62.210.90.50）：
+    //   * 裸 Chrome（无 CDP）+ 人工点击            → 过（标题变成 CF Target）
+    //   * 裸 Chrome + 调试端口（无客户端） + 人工点 → 过
+    //   * CDP 客户端已连接 + evaluate + 人工点     → 换发新挑战 ❌
+    //   * CDP 客户端已连接 + 只截图/读 cookie + 人工点 → 过 ✅
+    //   * CDP 客户端只做截图/读 cookie + 合成点击（无人工） → 过 ✅
+    //
+    // 所以这里只允许四个域，一个 JS 都不执行：
+    //   Accessibility.getFullAXTree  → 页面标题（RootWebArea）+ 挂件 iframe
+    //   DOM.getBoxModel              → 挂件 iframe 在视口里的坐标
+    //   Input.dispatchMouseEvent     → 带移动轨迹的点击
+    //   Network.getCookies           → 读 cf_clearance
+    // ─────────────────────────────────────────────────────────────────────────
     let deadline = Instant::now() + timeout;
     let click_enabled = iuam_auto_click_enabled();
-    let click_interval = Duration::from_millis(iuam_click_interval_ms());
     let click_timeout = turnstile_click_action_timeout(timeout);
     let max_attempts = turnstile_click_max_attempts();
-    let heartbeat = Duration::from_millis(iuam_event_poll_ms());
-    let verify = iuam_verify_enabled();
     let debug = std::env::var("DEBUG").is_ok();
+    let (offset_x, offset_y) = iuam_widget_click_offset();
 
-    // 1) 静默窗口：这一段**一次 CDP 命令都不发**。
-    //
-    // 依据（Oracle aarch64 容器与 WSL，CfT 158 + Xvfb，同一代理出口、
-    // 同一指纹，只有「挑战期间有没有发 CDP 命令」这一个变量不同）：
-    //   * 挑战期间持续发命令（哪怕只是每秒一次 Network.getCookies）→ 90s 都停在
-    //     「Just a moment...」，拿到的还是未通过挑战的中间态 clearance；
-    //   * 一次命令都不发、静默 20s → 稳过，且拿到的是可用的 cf_clearance。
-    //   * 同样的浏览器/flags/代理，换成 Playwright 驱动就能在 11s 内过，
-    //     说明不是环境问题，就是「发命令」本身干扰了 CF 的托管挑战。
-    // 所以这里先静默，再进入事件驱动的检查循环。IUAM_QUIET_MS=0 可关掉。
+    // AX 树只需 enable 一次
+    let _ = cdp.call("Accessibility.enable", "{}", Duration::from_secs(3));
+
+    // 静默窗口：挑战刚起来时先别发命令，给 CF 把托管挑战初始化完。
     let quiet = timeout.min(Duration::from_millis(iuam_quiet_ms()));
     let quiet_deadline = Instant::now() + quiet;
     while Instant::now() < quiet_deadline {
@@ -2059,21 +2088,17 @@ fn wait_for_iuam_cookies(
         println!("[IUAM] quiet window done ({:?}), start checking", quiet);
     }
 
-    // 2) 检查循环：靠 Page.frameNavigated 事件唤醒（读事件不发命令），
-    //    醒来只做一次探针；没有事件就按 IUAM_EVENT_POLL_MS 兜底。
     let mut attempts = 0usize;
-    // 每轮没通过就把下一次检查往后推 8s（上限 30s）：慢机器（2 核 ARM）上
-    // 挑战初始化得比 12s 静默更久，探针去得太勤会把它打断重来。
-    let mut backoff = Duration::ZERO;
+    let mut last_click: Option<(f64, f64, Instant)> = None;
+    let mut last_widget_seen: Option<Instant> = None;
+    let mut reloads = 0usize;
     let mut passed_without_cookie = 0usize;
-    let mut last_click = Instant::now()
-        .checked_sub(click_interval)
-        .unwrap_or_else(Instant::now);
 
     loop {
         if crate::shutdown::is_requested() {
             return Err("shutdown requested".to_string());
         }
+
         let remaining = match deadline.checked_duration_since(Instant::now()) {
             Some(remaining) => remaining,
             None => {
@@ -2086,79 +2111,162 @@ fn wait_for_iuam_cookies(
             }
         };
 
-        let wait = heartbeat.max(backoff);
-        let _ = cdp.wait_for_event("Page.frameNavigated", remaining.min(wait));
-
-        if !verify {
-            // 旧行为（IUAM_VERIFY=0）：只看 cookie，不判断页面是否真的过了
-            if let Some(cookies) = read_iuam_cookies_now(cdp, url) {
-                return Ok(cookies);
+        // 1) AX 快照：页面标题 + 所有 iframe 的盒子
+        let snapshot = cdp.ax_snapshot(remaining.min(Duration::from_millis(2500)));
+        let (title, iframes) = match snapshot {
+            Ok(value) => value,
+            Err(err) => {
+                if debug {
+                    println!("[IUAM] ax snapshot failed: {}", err);
+                }
+                (None, Vec::new())
             }
-            continue;
-        }
+        };
 
-        let probe_timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(1500));
-        if probe_timeout.is_zero() {
-            continue;
-        }
-        let state = iuam_probe_page(cdp, probe_timeout);
+        // 2) 页面标题不再像挑战页 → 已经过了（比读 cookie 可靠：
+        //    CF 在挑战**未完成**时也会先发一个中间态 clearance）
+        //    空标题不算数：加载中/空白页的标题是空串，不能当“已通过”。
+        let passed = match title.as_deref() {
+            Some(value) if !value.trim().is_empty() => !iuam_title_looks_like_challenge(value),
+            _ => false,
+        };
         if debug {
             println!(
-                "[IUAM] check -> {}",
-                match state {
-                    IuamPageState::Passed => "PASSED",
-                    IuamPageState::Challenged => "CHALLENGED",
-                    IuamPageState::Unknown => "UNKNOWN",
-                }
+                "[IUAM] check -> {} | title={:?}",
+                if passed { "PASSED" } else { "CHALLENGED" },
+                title
             );
         }
-        match state {
-            IuamPageState::Passed => {
-                passed_without_cookie += 1;
-                if let Some(cookies) = read_iuam_cookies_now(cdp, url) {
-                    if debug {
-                        println!("[IUAM] verified on real page, returning fresh clearance");
-                    }
-                    return Ok(cookies);
-                }
-                // 有些站点（pixiv 实测）页面已经真的进站，但压根不发 cf_clearance。
-                // 连续两次确认页面是真的就直接当成功返回，别再空等到超时。
-                if passed_without_cookie >= 2 {
-                    if debug {
-                        println!("[IUAM] real page reached, site has no cf_clearance, returning success");
-                    }
-                    return Ok(read_all_cookies_now(cdp, url).unwrap_or_default());
-                }
+
+        if passed {
+            if let Some(cookies) = read_iuam_cookies_now(cdp, url) {
                 if debug {
-                    println!("[IUAM] page looks real but cf_clearance is gone, keep waiting");
+                    println!("[IUAM] verified on real page, returning fresh clearance");
                 }
+                return Ok(cookies);
             }
-            IuamPageState::Challenged => {
-                if click_enabled && attempts < max_attempts && last_click.elapsed() >= click_interval
-                {
+            // 有些站点（pixiv 实测）页面真的进站了，但压根不发 cf_clearance。
+            passed_without_cookie += 1;
+            if passed_without_cookie >= 2 {
+                if debug {
+                    println!("[IUAM] real page reached, site has no cf_clearance, returning success");
+                }
+                return Ok(read_all_cookies_now(cdp, url).unwrap_or_default());
+            }
+        }
+
+        // 3) 找挂件并点
+        if click_enabled && attempts < max_attempts {
+            if let Some((box_x, box_y, _box_w, _box_h)) = pick_iuam_widget_box(&iframes) {
+                last_widget_seen = Some(Instant::now());
+                let click_x = box_x + offset_x;
+                let click_y = box_y + offset_y;
+                let need_click = match last_click {
+                    None => true,
+                    Some((last_x, last_y, at)) => {
+                        (last_x - click_x).abs() > 4.0
+                            || (last_y - click_y).abs() > 4.0
+                            || at.elapsed() >= Duration::from_secs(10)
+                    }
+                };
+                if need_click {
                     attempts += 1;
-                    let clicked = if system_click_enabled() {
-                        // 首选 OS 级点击；xdotool 不在或失败再退回 CDP 坐标点击
-                        click_iuam_widget_via_xdotool(cdp, click_timeout)
-                            || click_iuam_widget_by_rect(cdp, click_timeout)
-                    } else {
-                        click_turnstile_like_puppeteer(cdp, click_timeout)
-                            || click_iuam_widget_by_rect(cdp, click_timeout)
-                    };
-                    if clicked {
-                        last_click = Instant::now();
-                        // 点中之后挂件要跑一段「验证中」，这期间任何 CDP 命令都会打断它
-                        // （截图证据：勾选框已打勾，但一直等不到通过）。先安静一会儿。
-                        backoff = Duration::from_millis(iuam_post_click_quiet_ms());
+                    match cdp.click_with_path(click_x, click_y, click_timeout) {
+                        Ok(()) => {
+                            last_click = Some((click_x, click_y, Instant::now()));
+                            if debug {
+                                println!(
+                                    "[IUAM] clicked widget at ({:.0},{:.0}) (attempt {}/{})",
+                                    click_x, click_y, attempts, max_attempts
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if debug {
+                                println!("[IUAM] click failed: {}", err);
+                            }
+                        }
                     }
                 }
+            } else {
+                // 挂件没渲染出来：CF 偶尔会把交互挂件卡住（页面上只剩转圈 logo，
+                // iframe 一个都不出现）。等够久再重载一次 —— reload 会把已经跑了
+                // 一半的挑战整个重置，所以宁可多等，也不要频繁刷。
+                let stale = last_widget_seen
+                    .map(|at| at.elapsed() >= Duration::from_secs(30))
+                    .unwrap_or(false);
+                if stale && reloads < 2 {
+                    reloads += 1;
+                    if debug {
+                        println!("[IUAM] no widget iframe for 30s, reloading page ({}/2)", reloads);
+                    }
+                    let _ = cdp.call(
+                        "Page.reload",
+                        "{\"ignoreCache\":false}",
+                        Duration::from_secs(8),
+                    );
+                    last_widget_seen = None;
+                }
             }
-            IuamPageState::Unknown => {}
         }
-        backoff = (backoff + Duration::from_secs(8)).min(Duration::from_secs(30));
+
+        std::thread::sleep(Duration::from_millis(900));
     }
+}
+
+/// CF 的交互挂件 iframe 固定 300x65，复选框在左侧内缩 ~13px、垂直居中，
+/// 所以页面坐标 = iframe 原点 + (21, 33)。可用 IUAM_CLICK_OFFSET 覆盖。
+fn iuam_widget_click_offset() -> (f64, f64) {
+    let raw = std::env::var("IUAM_CLICK_OFFSET").unwrap_or_else(|_| "21,33".to_string());
+    let mut parts = raw.split(',');
+    let x = parts
+        .next()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .unwrap_or(21.0);
+    let y = parts
+        .next()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .unwrap_or(33.0);
+    (x, y)
+}
+
+/// 从 AX 快照的 iframe 列表里挑出 CF 挂件：优先取「像挂件盒子」的
+/// （宽 ≥150 高 ≥40），否则取面积最大的那个（CF 还会塞 1x1 的隐形 iframe）。
+fn pick_iuam_widget_box(iframes: &[(f64, f64, f64, f64)]) -> Option<(f64, f64, f64, f64)> {
+    let mut candidates: Vec<&(f64, f64, f64, f64)> = iframes
+        .iter()
+        .filter(|item| item.2 >= 150.0 && item.3 >= 40.0)
+        .collect();
+    if candidates.is_empty() {
+        candidates = iframes.iter().collect();
+    }
+    candidates
+        .into_iter()
+        .max_by(|a, b| {
+            (a.2 * a.3)
+                .partial_cmp(&(b.2 * b.3))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|item| *item)
+}
+
+/// 页面标题像不像还在 CF 挑战页。
+///
+/// 旧实现是 evaluate 一段 JS 去读 document.title + 表单特征；现在改成读
+/// AX 树里 RootWebArea 的 name（同一个值，不执行页面 JS）。
+fn iuam_title_looks_like_challenge(title: &str) -> bool {
+    let lowered = title.to_lowercase();
+    const MARKERS: [&str; 8] = [
+        "just a moment",
+        "attention required",
+        "verify you are human",
+        "verifying you are human",
+        "checking your browser",
+        "请稍候",
+        "安全验证",
+        "验证您是人类",
+    ];
+    MARKERS.iter().any(|marker| lowered.contains(marker))
 }
 
 
