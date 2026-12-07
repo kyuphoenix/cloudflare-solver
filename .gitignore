@@ -7,3 +7,6 @@ api.txt
 .tsw/
 tools/test-sites/*/.wrangler/
 .tmp/
+# wrangler 本地缓存（含账号信息，别提交）
+worker/.wrangler/
+worker/node_modules/
