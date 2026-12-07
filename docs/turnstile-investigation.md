@@ -855,3 +855,23 @@ IUAM 现在只允许四个 CDP 域：
    仍会被重新挑战（403 + `Just a moment...`）。走同一个代理（解题 + 重放同出口）就正常。
 2. **重放端要像浏览器**。用 curl_cffi `impersonate="chrome"` 能过；裸 curl 在有些 IP 上也能过，
    但不保证（CF 会把 clearance 和 UA / TLS 指纹 / 出口 IP 关联）。
+
+### 17.6 客户端视角的完整链路（按请求传 proxy + 客户端同代理重放）
+
+产品主链路是**调用方自己指定出口代理**，实测（客户端 WSL → 公网入口
+`https://solver.kyuhou.org`（caddy → 容器 407）→ 客户端本地重放）：
+
+```
+POST https://solver.kyuhou.org/cf_clearance
+{"url":"https://t.kyuhou.org/","proxy":"socks5://user:pass@host:port","timeout":120}
+→ ready，solution.ip = 62.210.90.50   ← 出题确实走了请求里指定的代理
+→ 客户端用**同一个代理**重放 → 200 "CF Target"   ✅
+→ 客户端直连（换一个出口）重放 → 403 "Just a moment..."  ❌
+```
+
+3/3 轮都是 18~24s 通过。结论：
+
+1. **请求里的 `proxy` 参数生效**：返回的 `solution.ip` 是代理的出口 IP，不是服务器自身 IP。
+2. **重放必须和出题同一个出口**：同一个 clearance，换出口立刻 403。
+3. 顺带发现：公网入口在 Cloudflare 后面，**用 python `urllib` 调 API 会被 CF 403**
+   （curl 同一个请求 200 正常）—— 客户端用 curl / curl_cffi / fetch（带正常浏览器头）更稳。
