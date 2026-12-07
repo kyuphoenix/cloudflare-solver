@@ -1754,7 +1754,9 @@ fn iuam_probe_page(cdp: &mut DevTools, timeout: Duration) -> IuamPageState {
     let state = iuam_probe_page_of(raw);
     if std::env::var("DEBUG").is_ok() {
         println!("[IUAM] probe: {}", raw.replace('\u{1}', " | "));
-        if state != IuamPageState::Passed {
+        // 单独的开关：DEBUG=1 时不要再额外多发一条 evaluate，
+        // 挑战期间多一条命令都可能把它打断（排查完就该关掉）
+        if state != IuamPageState::Passed && std::env::var("IUAM_DEBUG_DOM").is_ok() {
             iuam_dom_dump(cdp);
         }
     }
@@ -1877,6 +1879,9 @@ fn wait_for_iuam_cookies(
     // 2) 检查循环：靠 Page.frameNavigated 事件唤醒（读事件不发命令），
     //    醒来只做一次探针；没有事件就按 IUAM_EVENT_POLL_MS 兜底。
     let mut attempts = 0usize;
+    // 每轮没通过就把下一次检查往后推 8s（上限 30s）：慢机器（2 核 ARM）上
+    // 挑战初始化得比 12s 静默更久，探针去得太勤会把它打断重来。
+    let mut backoff = Duration::ZERO;
     let mut last_click = Instant::now()
         .checked_sub(click_interval)
         .unwrap_or_else(Instant::now);
@@ -1897,7 +1902,8 @@ fn wait_for_iuam_cookies(
             }
         };
 
-        let _ = cdp.wait_for_event("Page.frameNavigated", remaining.min(heartbeat));
+        let wait = heartbeat.max(backoff);
+        let _ = cdp.wait_for_event("Page.frameNavigated", remaining.min(wait));
 
         if !verify {
             // 旧行为（IUAM_VERIFY=0）：只看 cookie，不判断页面是否真的过了
@@ -1947,6 +1953,7 @@ fn wait_for_iuam_cookies(
             }
             IuamPageState::Unknown => {}
         }
+        backoff = (backoff + Duration::from_secs(8)).min(Duration::from_secs(30));
     }
 }
 
