@@ -123,12 +123,20 @@ curl "http://localhost:407/cf_clearance?url=https://example.com&proxy=http://use
    "cf_clearance": {"name": "cf_clearance", "value": "u1Lq...", "domain": "", "path": "/"},
    "userAgent": "Mozilla/5.0 ...",
    "user_agent": "Mozilla/5.0 ...",
-   "ip": "1.2.3.4"
+   "ip": "1.2.3.4",
+   "cookies": [
+     {"name": "cf_clearance", "value": "u1Lq...", "domain": "", "path": "/"},
+     {"name": "__cf_bm", "value": "...", "domain": "", "path": "/"}
+   ]
  },
  "elapsed_time": 12.5}
 ```
 
 > `cf_clearance.domain` 目前返回空串（内部只保存 cookie 的 name/value，拿不到 domain）。
+>
+> `solution.cookies` 是出题时那个浏览器 **cookie jar 的全部内容**。重放时建议整包带上：
+> CF 的 clearance 可能依赖同 jar 里的 `__cf_bm`（设备指纹），只带 `cf_clearance` 有可能被重新挑战。
+> 另外重放必须**和出题同一个出口 IP**、同一个 UA，否则一样会被重新挑战。
 
 **失败（可直接重试）：**
 
