@@ -2032,6 +2032,45 @@ fn read_all_cookies_now(cdp: &mut DevTools, url: &str) -> Option<Vec<(String, St
         &["cf_clearance", "__ts_bm", "cf_chl_rc_ni"],
     ))
 }
+
+/// 取目标 URL 上的**全部** cookie（不只是 cf_clearance）。
+///
+/// 下游要用同出口、同 UA 重放才能过 CF，而 CF 的 clearance 可能还依赖
+/// 同一个 jar 里的 __cf_bm（设备指纹）。只回一个 cf_clearance，
+/// 重放端很容易被重新挑战。
+fn read_iuam_cookie_jar(cdp: &mut DevTools, url: &str) -> Vec<(String, String)> {
+    let params = format!("{{\"urls\":[{}]}}", json::string(url));
+    let response = match cdp.call("Network.getCookies", &params, Duration::from_millis(4000)) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    find_all_cookie_values(&response)
+}
+
+/// 从 Network.getCookies 的响应里取出全部 (name, value)。
+fn find_all_cookie_values(response: &str) -> Vec<(String, String)> {
+    let value = match json::parse(response) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    let cookies = match value
+        .get("result")
+        .and_then(|result| result.get("cookies"))
+        .and_then(|cookies| cookies.as_array())
+    {
+        Some(cookies) => cookies,
+        None => return Vec::new(),
+    };
+    let mut found = Vec::new();
+    for cookie in cookies {
+        let name = cookie.get("name").and_then(|v| v.as_str());
+        let cookie_value = cookie.get("value").and_then(value_to_string);
+        if let (Some(name), Some(cookie_value)) = (name, cookie_value) {
+            found.push((name.to_string(), cookie_value));
+        }
+    }
+    found
+}
 #[allow(dead_code)]
 
 fn iuam_verify_enabled() -> bool {
@@ -2143,7 +2182,16 @@ fn wait_for_iuam_cookies(
                 if debug {
                     println!("[IUAM] verified on real page, returning fresh clearance");
                 }
-                return Ok(cookies);
+                // 返回**整个 cookie jar**（含 __cf_bm 等），下游重放要用
+                let mut jar = read_iuam_cookie_jar(cdp, url);
+                if !jar.iter().any(|(name, _)| name == "cf_clearance") {
+                    for (name, value) in cookies {
+                        if !jar.iter().any(|(existing, _)| existing == &name) {
+                            jar.push((name, value));
+                        }
+                    }
+                }
+                return Ok(jar);
             }
             // 有些站点（pixiv 实测）页面真的进站了，但压根不发 cf_clearance。
             passed_without_cookie += 1;

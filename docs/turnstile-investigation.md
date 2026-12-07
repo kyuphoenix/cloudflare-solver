@@ -782,3 +782,76 @@ real 模式只加载 `url` 指向的**一个页面**，没有：cookie 注入、
 
 - reCAPTCHA v3 / Enterprise：无此端点
 - cf_clearance 的 domain 字段：cookies 只存 name/value，拿不到 domain，返回空串
+
+---
+
+## 17. IUAM 一直过不去的真正原因：挑战页里的 `Runtime.evaluate`（2026-12-07 定案）
+
+### 17.1 现象
+
+IUAM（整页 Cloudflare 挑战 / `cf_clearance`）在容器里**永远过不去**：
+
+- 点完勾选框后 CF **立刻换发一个新的挑战**（`__cf_chl_rt_tk` 变了），死循环；
+- 日志里能看到 `cf_clearance` 拿到了，但页面标题一直是 `Just a moment...`；
+- 换出口 IP 没用；换代理类型（浏览器级 / 系统级 / 透明）没用。
+
+之前一直怀疑是「出口 IP 信誉差」（第 13 节的思路），**那是误判**。
+
+### 17.2 决定性对照实验
+
+同一台机、同一份 Chrome for Testing 158、同一法国出口（Scaleway 62.210.90.50）：
+
+| # | 场景 | 调试端口 | CDP 客户端 | 页面内执行 JS | 结果 |
+|---|------|:---:|:---:|:---:|------|
+| 1 | 裸 Chrome + **人工**点击 | 无 | 无 | 无 | ✅ 过（标题变 `CF Target`） |
+| 2 | 裸 Chrome + **人工**点击 | 有 | **无** | 无 | ✅ 过 |
+| 3 | 裸 Chrome + **人工**点击 | 有 | 有 | **有（evaluate）** | ❌ 换发新挑战 |
+| 4 | CDP 客户端 + **只截图 / 只读 cookie** + 人工点击 | 有 | 有 | 无 | ✅ 过 |
+| 5 | CDP 客户端 + 只截图 / 只读 cookie + **合成点击** | 有 | 有 | 无 | ✅ 过（15~25s） |
+
+结论（3）×（4）的唯一差异就是「页面里有没有跑过 `Runtime.evaluate`」：
+**只要 evaluate 过一次，哪怕只是读 `document.title`，CF 就会把这次挑战判成机器人并换发新挑战**，
+人在同一个浏览器里手动点也一样过不去。调试端口、代理方式、点击方式全都不是原因。
+
+> 这也是为什么之前那些「按坐标点中勾选框、CF 也下发了 cf_clearance」的观察会误导方向：
+> 那个 clearance 是**中间态**，CF 紧接着就重新挑战了。
+
+### 17.3 新实现：全程不执行页面 JS
+
+IUAM 现在只允许四个 CDP 域：
+
+| CDP 域 | 用途 | 为什么不用别的 |
+| --- | --- | --- |
+| `Accessibility.getFullAXTree` | 页面标题（RootWebArea 的 name）+ 挂件 iframe 节点 | 挂件 iframe 在**闭源 shadow DOM** 里，`DOM.getDocument` / `DOM.querySelector` 根本看不到，只有 AX 树有 |
+| `DOM.getBoxModel(backendNodeId)` | 挂件 iframe 在视口里的坐标 | 不用 `DOM.getDocument`（避免老 Chrome 的 `cdc_` 属性泄漏） |
+| `Input.dispatchMouseEvent` | 带移动轨迹的点击 | 凭空出现的一次点击本身就是自动化特征 |
+| `Network.getCookies` | 读 `cf_clearance` | 不需要读页面 JS |
+
+配套细节：
+
+- 页面状态判定（还在挑战页 / 已进站）从「evaluate 探针」改成读 **AX 根节点标题**；
+  空标题（加载中）不算「已通过」。
+- UA 改用 `Browser.getVersion` 读浏览器真实 UA（IUAM 不做 UA 伪装），
+  不再 evaluate `navigator.userAgent`。
+- Chrome 启动旗标去掉 `--disable-renderer-accessibility` —— 否则 AX 树是空的。
+- 挂件坐标 = iframe 原点 + `(21, 33)`（CF 的挂件 iframe 固定 300×65，
+  复选框在左侧内缩 ~13px、垂直居中），可用 `IUAM_CLICK_OFFSET` 覆盖。
+- 挂件长时间不出现才 reload（reload 会把跑了一半的挑战整个重置）。
+- `solution` 里额外返回**整个 cookie jar**（`cookies` 数组），下游重放要用。
+
+### 17.4 实测
+
+| 环境 | 结果 |
+| --- | --- |
+| WSL 法国透明代理 | 7/7 拿到 clearance；同出口同 UA 用 curl 重放 **200**（`CF Target`） |
+| WSL 直连出口 | ✅（那次 CF 直接自动签发，不用点） |
+| Oracle aarch64 容器（新镜像） | 3/3，19s 内完成，日志 `clicked widget at (263,337)` → `PASSED` → 正式 clearance |
+| Oracle 容器 + 代理出口 | ✅ 同出口同 UA 用 curl_cffi 重放 **200 / `CF Target`** |
+
+### 17.5 重放端的两条硬规矩（不是 solver 的锅）
+
+1. **重放必须和出题同一个出口 IP**。Oracle 直连那个机房 IP（129.146.x）连**不带 cookie** 的
+   curl 都会被 CF 挑战；出题浏览器过了、拿到的 clearance 也是真的，但换成本机直连去重放
+   仍会被重新挑战（403 + `Just a moment...`）。走同一个代理（解题 + 重放同出口）就正常。
+2. **重放端要像浏览器**。用 curl_cffi `impersonate="chrome"` 能过；裸 curl 在有些 IP 上也能过，
+   但不保证（CF 会把 clearance 和 UA / TLS 指纹 / 出口 IP 关联）。

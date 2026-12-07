@@ -573,6 +573,27 @@ fn solution_json(outcome: &SolveOutcome) -> String {
         solution.push(("userAgent", json::string(ua)));
         solution.push(("user_agent", json::string(ua)));
     }
+    // 整个 cookie jar：CF 的 clearance 可能依赖同 jar 里的 __cf_bm（设备指纹），
+    // 只回一个 cf_clearance 的话下游重放容易被重新挑战。
+    if let Some(ref cookies) = outcome.cookies {
+        if !cookies.is_empty() {
+            let items: Vec<String> = cookies
+                .iter()
+                .map(|(name, value)| {
+                    json::object(&[
+                        ("name", json::string(name)),
+                        ("value", json::string(value)),
+                        ("domain", json::string("")),
+                        ("path", json::string("/")),
+                    ])
+                })
+                .collect();
+            solution.push((
+                "cookies",
+                format!("[{}]", items.join(",")),
+            ));
+        }
+    }
     if let Some(ref ip) = outcome.ip {
         solution.push(("ip", json::string(ip)));
     }
