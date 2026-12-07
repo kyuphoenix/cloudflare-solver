@@ -1543,6 +1543,13 @@ fn click_turnstile_like_puppeteer(cdp: &mut DevTools, timeout: Duration) -> bool
 // 失败，只能退回到「拿挂件容器的 bounding rect，按坐标点」。
 // 勾选框在挂件盒子左侧约 20~25px 处，竖直居中。
 fn click_iuam_widget_by_rect(cdp: &mut DevTools, timeout: Duration) -> bool {
+    // 勾选框在挂件盒子里的水平偏移各站点/版本略有差异（实测 left+40 才命中，
+    // left+22 落在图标区）。按调用次数轮换几个偏移，多试几次总能踩中。
+    let offset = {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        const OFFSETS: [u32; 4] = [30, 40, 22, 50];
+        OFFSETS[N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % OFFSETS.len()]
+    };
     const RECT_JS: &str = r#"
 (function () {
   var input = document.querySelector('input[id^="cf-chl-widget-"]');
@@ -1551,14 +1558,15 @@ fn click_iuam_widget_by_rect(cdp: &mut DevTools, timeout: Duration) -> bool {
   for (var i = 0; i < 5 && el; i++) {
     var r = el.getBoundingClientRect();
     if (r.width > 100 && r.height > 30) {
-      return (r.left + 22) + ',' + (r.top + r.height / 2);
+      return (r.left + __OFFSET__) + ',' + (r.top + r.height / 2);
     }
     el = el.parentElement;
   }
   return '';
 })()
 "#;
-    let value = match cdp.evaluate_value(RECT_JS, false, timeout) {
+    let js = RECT_JS.replace("__OFFSET__", &offset.to_string());
+    let value = match cdp.evaluate_value(&js, false, timeout) {
         Ok(value) => value,
         Err(_) => return false,
     };

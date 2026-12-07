@@ -165,12 +165,15 @@ curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KE
 
 - `proxy`：不传时，若服务端设了 `DEFAULT_PROXY` 环境变量就走该默认代理，否则直连；传了则用客户端的。
 >
-> **IPv4-only 代理的已知噪音（2026-12 实测）**：Turnstile 挂件 iframe 会尝试
-> `brunhild.challenges.cloudflare.com`，该域名**只有 AAAA 记录**；连不通时 CF 会回退到
-> `challenges.cloudflare.com`，**不影响挑战成败**。所以 DEBUG 日志里的
-> `upstream proxy CONNECT brunhild.challenges.cloudflare.com:443 failed with HTTP 502`
-> 属于正常噪音，别当成失败原因去查。
-
+> **出口 IP 信誉是决定性的（2026-12 实测）**：同一台机、同一份代码
+>   * 直连（家庭宽带出口）→ `ready` 13~15s，cf_clearance 重放 **200**（506KB 真页面）
+>   * 机房代理（出口信誉差）→ CF 一律要求「Verify you are human」交互；
+>     即使按坐标点中勾选框、CF 也下发了 cf_clearance，页面仍会**立刻再次挑战**，
+>     形成死循环（日志：`IUAM clearance obtained but challenge never cleared`）。
+>
+> 所以遇到「一直过不去」先换出口 IP 自测，而不是怀疑代码。判断办法：用同一个
+> 浏览器直连访问目标站，若直连能自动通过、走代理不能，就是代理 IP 的问题。
+>
 - `timeout`：不传时用服务端默认（`timeOut` 环境变量，桩模式 29s / 真页面 90s）；传了则覆盖本次预算。
 
 > **完整接口文档（参数、响应结构、错误码、Python/Node/cURL 示例）见
