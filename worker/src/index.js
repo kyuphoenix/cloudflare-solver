@@ -32,6 +32,8 @@ export default {
     switch (url.pathname) {
       case '/':
         return htmlPage(env);
+      case '/api/cf':
+        return json({ cf: request.cf || null, headers: Object.fromEntries(request.headers) });
       case '/api/ping':
         return json({ ok: true, ts: Date.now() });
       case '/api/verify':

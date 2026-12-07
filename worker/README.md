@@ -13,6 +13,7 @@
 | GET | `/api/protected` | 未放行返回 403，放行返回业务数据 |
 | GET | `/api/clearance` | 回显收到的 `cf_clearance`（长度 + sha256 前 32 位） |
 | GET | `/api/clearance-check` | **反查**：用当前（或 `?cookie=` 指定）的 cf_clearance 向本站发子请求，报告 CF 是否放行（看 `cf-mitigated`） |
+| GET | `/api/cf` | 回显 Cloudflare 眼中的请求画像（`request.cf`：colo/asn/country/tls 等） |
 | GET | `/api/ping` | 极简端点，给 clearance-check 用 |
 
 ## 部署
