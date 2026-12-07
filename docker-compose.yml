@@ -5,8 +5,7 @@ services:
     image: ghcr.io/kyuphoenix/cloudflare-solver:latest
     # build: .
     #
-    # 镜像包默认是私有的，未改成 Public 前需要先登录一次：
-    #   echo $CR_PAT | docker login ghcr.io -u <你的GitHub用户名> --password-stdin
+    # 该镜像包已设为 Public，可直接 pull，无需 docker login。
     # 更新到最新一次手动构建：docker compose pull && docker compose up -d
     #
     # 宿主机端口:容器端口。容器内端口由下面的 PORT 决定（默认 407），

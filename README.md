@@ -125,7 +125,7 @@ gh workflow run docker            # 或 Actions 页面 → docker → Run workfl
 也可以在触发时选目标平台（`linux/amd64,linux/arm64` / 单 amd64 / 单 arm64）和额外标签。
 产物标签：`latest`、`sha-<短 commit>`，加上你手动填的额外标签。
 
-拉取即用（ARM 设备不用自己编译）：
+拉取即用（ARM 设备不用自己编译，镜像包已设为 **Public**，无需登录）：
 
 ```
 docker pull ghcr.io/kyuphoenix/cloudflare-solver:latest
@@ -134,9 +134,6 @@ docker run -d -p 407:407 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudflare
 
 用 compose 时无需再写 `build`，`docker-compose.yml` 已经是拉镜像的形态：
 `docker compose pull && docker compose up -d` 即可更新。
-
-首次发布后如果 `pull` 提示 denied/unauthorized，去 GitHub → 你的 Packages → 该镜像 →
-Package settings，把可见性改成 Public（公开仓库不会自动把镜像包设为公开）。
 
 ## API
 
