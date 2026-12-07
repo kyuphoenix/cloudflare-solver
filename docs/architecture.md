@@ -26,6 +26,7 @@
 12. [代码导航：想改 X 去哪看](#12-代码导航想改-x-去哪看)
 13. [设计约束与坑（DO / DON'T）](#13-设计约束与坑do--dont)
 14. [调试与测试入口](#14-调试与测试入口)
+15. [自建靶站（测试目标）](#15-自建靶站测试目标)
 
 ---
 
@@ -446,4 +447,123 @@ curl -s "http://127.0.0.1:407/result?id=<taskId>" -H "x-api-key: k"
 # IUAM / cf_clearance（建议带上同出口的 proxy）
 curl -s -X POST "http://127.0.0.1:407/cf_clearance" -H "x-api-key: k" -H "Content-Type: application/json" \
   -d '{"url":"https://nowsecure.nl","proxy":"socks5://user:pass@host:port","timeout":120}'
+```
+
+---
+
+## 15. 自建靶站（测试目标）
+
+排查「过不去」时，**第一件该做的事是把"站点特殊"和"环境/参数问题"拆开** —— 那就需要
+一个**完全可控的靶站**：sitekey 是自己的、服务端逻辑是自己的、放行判定也是自己的。
+仓库里自带两套，都是 Cloudflare Worker（免费、无需服务器）：
+
+| 目录 | 是什么 | 用来回答 |
+|---|---|---|
+| `worker/` | **cf-target**：Turnstile 校验 + 签名放行 cookie + **cf_clearance 检查端点** | 「solver 交回来的 token / clearance 到底是不是真的能用」 |
+| `tools/test-sites/` | **site-a / site-b**：纯 Turnstile 靶站（同一份 `worker.js`，靠环境变量分化） | 「打桩对**真 sitekey** 能不能出 token；action / cData 影响哪一步」 |
+
+> 两者部署方式相同（wrangler），区别：`worker/` 侧重 **clearance 有效性反查**，
+> `tools/test-sites/` 侧重 **桩模式 token 与 action/cData 矩阵**。
+
+### 15.1 部署 `worker/`（cf-target，验 clearance 用）
+
+```bash
+cd worker
+npx wrangler login            # 首次
+npx wrangler deploy           # 部署到 cf-target.<你的子域>.workers.dev
+```
+
+默认用 Cloudflare **官方测试密钥**（siteverify 永远通过），所以不注册 widget 也能跑通全链路：
+
+- sitekey `1x00000000000000000000AA`
+- secret  `1x0000000000000000000000000000000AA`
+
+换成自己的 widget：
+
+```bash
+npx wrangler secret put TURNSTILE_SECRET   # 你的 secret
+npx wrangler secret put COOKIE_SECRET      # 给 target_pass 签名（强烈建议）
+# 再把 wrangler.jsonc 里的 TURNSTILE_SITEKEY 改成你的 sitekey，然后 npx wrangler deploy
+```
+
+关键端点（详见 `worker/README.md`）：
+
+| 端点 | 作用 |
+|---|---|
+| `GET /` | 带 Turnstile 挂件的落地页 |
+| `POST /api/verify` | `{token}` → 调 CF `siteverify`，成功下发 HMAC 签名的 `target_pass` cookie |
+| `GET /api/protected` | 无 `target_pass` → 403；有 → 200 业务数据 |
+| `GET /api/clearance` | 回显收到的 `cf_clearance`（长度 + sha256 摘要），确认 cookie 真的送达 |
+| `GET /api/clearance-check?cookie=<v>` | **反查**：用该 clearance 向一个**外部** CF 保护地址发子请求，报告 CF 是否放行（看 `cf-mitigated`） |
+| `GET /api/cf` | 回显 CF 眼中的请求画像（`request.cf`：colo/asn/country/tls），对比不同出口 |
+
+### 15.2 部署 `tools/test-sites/`（site-a / site-b，验桩 token 用）
+
+同一份 `worker.js`，两个站的差异全部来自环境变量：
+
+| 站 | 形态 | 用途 |
+|---|---|---|
+| `site-a` | 无 action / 无 cData，服务端不校验 | 打桩对真 key 能不能出 token（排除 action/cData 干扰） |
+| `site-b` | `action=test-login` + `cData=trace-v1`，服务端**强校验** | action/cData 影响"签发"还是"校验" |
+
+```bash
+# 先在面板建 sitekey（Turnstile → Add widget → Domains 填 <子域>.workers.dev）
+# site-b 必须选 Managed 模式（否则 CF 会静默签发，测不到交互路径）
+cd tools/test-sites/site-a
+#   编辑 wrangler.toml 把 TURNSTILE_SITEKEY 换成真 sitekey
+npx wrangler deploy
+npx wrangler secret put TURNSTILE_SECRET
+# site-b 同理
+```
+
+`POST /verify` 会把 `siteverify` 的原始返回一并回传，且 `ok` 与 `siteverify` 分开：
+于是能区分 **"token 有效但 cData 没对上"** 和 **"token 根本没拿到"** —— 这是拆解
+桩模式失败原因的关键信号。
+
+### 15.3 接上 solver 测
+
+**A) 只测 Turnstile 链路（workers.dev 就能用）**
+
+```bash
+# 桩模式：url 用靶站，sitekey 用靶站的 sitekey
+curl -s "http://127.0.0.1:407/turnstile?url=https://<靶站>.workers.dev/&sitekey=1x00000000000000000000AA" \
+  -H "x-api-key: $API_KEY"
+# 拿到 token 后 POST /api/verify，再把 Set-Cookie 带上访问 /api/protected 应为 200
+# 或用一键脚本：
+node worker/tools/e2e.mjs https://<靶站>.workers.dev http://127.0.0.1:407 $API_KEY
+```
+
+**B) 测 cf_clearance（必须挂在「自己的域名」上并开 WAF 挑战）**
+
+`*.workers.dev` 域名**无法配置 WAF**，所以真正测 clearance 需要：
+
+1. 在 Cloudflare 给一个自己的子域（如 `target.example.com`）加 `routes` 指向这个 Worker；
+2. 给该域名加一条 **WAF 自定义规则 → Managed Challenge**（或开 Bot Fight Mode）；
+3. 这时 solver 打 `https://target.example.com/` 走的就是**真实的整页挑战**。
+
+```bash
+# solver 现场解 clearance，再用【同一出口 + 同一 UA】反查
+node worker/tools/verify-clearance.mjs https://target.example.com http://127.0.0.1:407 $API_KEY "socks5://..."
+```
+
+判定：`ok: true`（200 且无 `cf-mitigated`）+ 不带 cookie 返回 403 挑战 ⇒ **clearance 真实有效**。
+若 `cf_mitigated: "challenge"` ⇒ 假 cookie / 已失效 / **重放端出口或 UA 与出题不一致**。
+
+> 本仓库线上验收站是 `https://t.kyuhou.org`（就是这套 worker 挂在自定义域上 + WAF 挑战），
+> `docs/turnstile-investigation.md` §17 的那些实测数据就是在它上面跑的。
+
+### 15.4 三个坑（都已写进 `worker/README.md`）
+
+1. **`error code: 1010`**：workers.dev 开了浏览器完整性检查，`curl`/`python` 默认 UA 打
+   `/api/verify` 会被直接拦。**带浏览器 UA** 即可（`-A "Mozilla/5.0 ... Chrome/158..."`）。
+2. **`error code: 1042`**：Worker **不能 fetch 自己所在的 zone**。所以
+   `/api/clearance-check` 默认的 `target` 必须是**外部** CF 地址，本站自请求一定 1042。
+3. **`workers.dev` 没有 WAF**：测 clearance 必须绑自定义域 + 开 WAF 挑战，否则永远是 200 直通，
+   测不出 clearance 到底有没有用。
+
+### 15.5 本地联调
+
+```bash
+cd worker
+npx wrangler dev              # 本地跑，默认 http://127.0.0.1:8787（不经过 CF 的真实挑战）
 ```
