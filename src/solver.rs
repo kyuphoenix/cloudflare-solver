@@ -1735,6 +1735,7 @@ const IUAM_STATE_PROBE: &str = r#"
 })()
 "#;
 
+#[derive(PartialEq, Eq)]
 enum IuamPageState {
     // 已经落在真实页面上（标题/正文有内容，且不是挑战壳子）
     Passed,
@@ -1753,8 +1754,38 @@ fn iuam_probe_page(cdp: &mut DevTools, timeout: Duration) -> IuamPageState {
     let state = iuam_probe_page_of(raw);
     if std::env::var("DEBUG").is_ok() {
         println!("[IUAM] probe: {}", raw.replace('\u{1}', " | "));
+        if state != IuamPageState::Passed {
+            iuam_dom_dump(cdp);
+        }
     }
     state
+}
+
+// DEBUG 专用：挑战页到底加载了什么（定位「只有转圈 logo、没有挂件 iframe」）
+fn iuam_dom_dump(cdp: &mut DevTools) {
+    const DUMP: &str = r#"
+(function () {
+  var scripts = [].slice.call(document.querySelectorAll('script[src]')).map(function (s) { return s.src; });
+  var cf = scripts.filter(function (s) { return s.indexOf('challenge-platform') >= 0 || s.indexOf('turnstile') >= 0; });
+  var frames = [].slice.call(document.querySelectorAll('iframe')).map(function (f) { return (f.src || f.getAttribute('src') || '').slice(0, 120); });
+  var out = [
+    'readyState=' + document.readyState,
+    'html=' + document.documentElement.outerHTML.length,
+    'scripts=' + scripts.length,
+    'cfScripts=' + cf.length,
+    'iframes=' + frames.length,
+    'turnstileGlobal=' + (typeof window.Turnstile),
+    'cfStage=' + (document.getElementById('challenge-stage') ? document.getElementById('challenge-stage').innerHTML.length : -1),
+    'body=' + (document.body ? document.body.innerHTML.length : -1)
+  ].join(' | ');
+  return out + ' || cf: ' + cf.slice(0, 3).join(' , ') + ' || frames: ' + frames.slice(0, 3).join(' , ');
+})()
+"#;
+    if let Ok(value) = cdp.evaluate_value(DUMP, Duration::from_secs(3)) {
+        if let Some(text) = value.as_str() {
+            println!("[IUAM] dom: {}", text);
+        }
+    }
 }
 
 fn iuam_probe_page_of(raw: &str) -> IuamPageState {
