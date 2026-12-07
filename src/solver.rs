@@ -1781,7 +1781,7 @@ fn iuam_dom_dump(cdp: &mut DevTools) {
   return out + ' || cf: ' + cf.slice(0, 3).join(' , ') + ' || frames: ' + frames.slice(0, 3).join(' , ');
 })()
 "#;
-    if let Ok(value) = cdp.evaluate_value(DUMP, Duration::from_secs(3)) {
+    if let Ok(value) = cdp.evaluate_value(DUMP, false, Duration::from_secs(3)) {
         if let Some(text) = value.as_str() {
             println!("[IUAM] dom: {}", text);
         }
