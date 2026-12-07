@@ -611,11 +611,11 @@ pub fn run_solve_on_cdp(
     //   NO_EMU=fp,ua,headers 时 cuttly 仍 0/3（30s 超时）；
     //   改成 all 之后 靶站A 3/3、glados 3/3、cuttly 3/3，全部 3-5 秒。
     // 真实页面模式不会走到这里（run_solve_on_cdp 一开始就分流）。
-    let default_skip = if request.mode == "turnstile" {
-        "all"
-    } else {
-        ""
-    };
+    // IUAM（真页面）默认也不做任何 CDP 身份覆盖，理由同桩模式，且更硬：
+    // 同一台机器、同一个 CfT 浏览器、同一个代理出口，只差「UA/平台伪装」这一项
+    // ——不伪装：11.2s 通过、拿到真 clearance；伪装成 Windows Chrome：
+    // 68s 仍停在 Just a moment...，连交互挂件都不渲染（iframes=0）。
+    let default_skip = "all";
     let skip: Vec<String> = std::env::var("TURNSTILE_NO_EMU")
         .unwrap_or_else(|_| default_skip.to_string())
         .split(',')
@@ -650,7 +650,20 @@ pub fn run_solve_on_cdp(
     if want("metrics") {
         setup_calls.push(("Emulation.setDeviceMetricsOverride", &device_metrics));
     }
-    setup_calls.push(("Fetch.enable", &fetch_params));
+    // IUAM 真页面：只有「代理需要 CDP 注入鉴权」时才必须开 Fetch 拦截。
+    // 否则一律不开 —— 实测开拦截（哪怕只是 continueRequest 放行）会让
+    // challenges.cloudflare.com 的挑战 iframe 挂住不加载：页面上只剩 CF 的
+    // 转圈 logo，「Verify you are human」挂件盒子根本不出现（iframes=0），
+    // 于是永远停在 Just a moment...。
+    // 诊断用 IUAM_NO_FETCH=0 可以强制开回去。
+    let iuam_needs_fetch = request.mode != "iuam" || proxy_needs_cdp_auth(request.proxy.as_ref());
+    let iuam_no_fetch = !env_bool("IUAM_NO_FETCH", false);
+    let enable_fetch = iuam_needs_fetch || !iuam_no_fetch;
+    if enable_fetch {
+        setup_calls.push(("Fetch.enable", &fetch_params));
+    } else if std::env::var("DEBUG").is_ok() {
+        println!("[Cloudflare Solver] IUAM 真页面：跳过 Fetch 拦截（没有鉴权代理要处理）");
+    }
     if want("fp") {
         setup_calls.push(("Page.addScriptToEvaluateOnNewDocument", &fingerprint_params));
     }
@@ -688,8 +701,20 @@ pub fn run_solve_on_cdp(
 
     // fresh context every time, so no cookies to clear here
     let navigation_started = Instant::now();
+    // 新 context 的标签页在 Xvfb（没有窗口管理器）里可能根本不是活动页，
+    // 于是 document.hasFocus() 为 false、整个页面处于未聚焦态。CF 的托管挑战
+    // 只在「有焦点」时才渲染交互挂件（Verify you are human），没焦点就一直转圈，
+    // 页面上只剩 CF logo —— 实测这就是容器里 IUAM 永远过不去的直接原因。
+    // 除了 bringToFront，再用 CDP 强制焦点仿真兜底。
+    let _ = cdp.call("Page.bringToFront", "{}", Duration::from_secs(3));
+    let _ = cdp.call(
+        "Emulation.setFocusEmulationEnabled",
+        "{\"enabled\":true}",
+        Duration::from_secs(3),
+    );
     let navigate_params = format!("{{\"url\":{}}}", json::string(&request.url));
     cdp.call("Page.navigate", &navigate_params, timeout)?;
+    let _ = cdp.call("Page.bringToFront", "{}", Duration::from_secs(2));
 
     if request.mode == "turnstile" {
         let navigation_wait = turnstile_navigation_wait_timeout(timeout);
@@ -1411,7 +1436,7 @@ fn wait_turnstile_with_clicker(
     // 自动通过的站点（靶站 A、WSL 上的 glados/cuttly）通常 3-5 秒就出 token，
     // 正好赶在第一条点击之前返回，等于完全没点过。
     let click_delay = Duration::from_millis(turnstile_click_delay_ms());
-    let click_interval = Duration::from_millis(turnstile_click_interval_ms());
+    let click_interval = Duration::from_millis(iuam_click_interval_ms());
     let click_timeout = turnstile_click_action_timeout(timeout);
     let max_attempts = turnstile_click_max_attempts();
     let mut attempts = 0usize;
@@ -1526,6 +1551,35 @@ fn iuam_auto_click_enabled() -> bool {
     env_bool("IUAM_AUTO_CLICK", true)
 }
 
+fn iuam_quiet_ms() -> u64 {
+    // 挑战期间对 CDP 干扰极其敏感：默认先静默 12 秒再开始检查。
+    env::var("IUAM_QUIET_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(12_000)
+        .clamp(0, 120_000)
+}
+
+fn iuam_event_poll_ms() -> u64 {
+    // 没有导航事件时的兜底轮询间隔（毫秒）。默认 5s，别调太小：
+    // 挑战期间的高频 CDP 调用正是过不了的主因。
+    env::var("IUAM_EVENT_POLL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(5000)
+        .clamp(500, 60_000)
+}
+
+fn iuam_click_interval_ms() -> u64 {
+    // IUAM 默认 1500ms（比 Turnstile 桩模式的 800ms 更缓）。点太勤会把刚起来的
+    // 挑战重新打断，实测容器里 800ms 连点 6 次反而更差。
+    env::var("IUAM_CLICK_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(1500)
+        .clamp(200, 10_000)
+}
+
 fn iuam_stub_api_js_enabled() -> bool {
     // 默认关：IUAM 真页面的 api.js 一律走网络。打开 = 回到旧行为
     // （用启动时抓的固定 sitekey 那份顶掉，实测会让挂件永远停在挑战页）。
@@ -1540,13 +1594,6 @@ fn turnstile_click_delay_ms() -> u64 {
         .clamp(0, 60_000)
 }
 
-fn turnstile_click_interval_ms() -> u64 {
-    env::var("TURNSTILE_CLICK_INTERVAL_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(800)
-        .clamp(100, 10_000)
-}
 
 fn turnstile_click_action_timeout(total_timeout: Duration) -> Duration {
     let millis = env::var("TURNSTILE_CLICK_ACTION_TIMEOUT_MS")
@@ -1671,11 +1718,14 @@ const IUAM_STATE_PROBE: &str = r#"
 (function(){
   try{
     var t=document.title||'';
+    // 只认真正的挑战页特征。**不要**把 .cf-turnstile / challenges.cloudflare.com
+    // 的 iframe 当成挑战标记：目标站自己的登录框就挂着 Turnstile，
+    // 真实页面会被误判成「还在挑战」（实测 linux.do 整站正文都出来了还在死等）。
     var re=/just a moment|attention required|verify(ing)? you are human|checking your browser|请稍候|安全验证|验证您是人类/i;
-    var form=!!document.querySelector('#challenge-form,#challenge-running,#challenge-stage,#cf-challenge-running,.cf-turnstile,iframe[src*="challenges.cloudflare.com"]');
+    var stage=!!document.querySelector('#challenge-form,#challenge-running,#challenge-stage,#cf-challenge-running');
     var body='';
-    try{body=(document.body&&document.body.innerText||'').replace(/\s+/g,' ').slice(0,60);}catch(e){}
-    return (re.test(t)||form?'CHALLENGE':'OK')+'\u0001'+t+'\u0001'+(document.readyState||'')+'\u0001'+(location.href||'')+'\u0001'+body;
+    try{body=(document.body&&document.body.innerText||'').replace(/\s+/g,' ');}catch(e){}
+    return (re.test(t)||stage?'CHALLENGE':'OK')+'\u0001'+t+'\u0001'+(document.readyState||'')+'\u0001'+(location.href||'')+'\u0001'+body.length+'\u0001'+body.slice(0,80);
   }catch(e){return 'ERR\u0001'+e;}
 })()
 "#;
@@ -1708,11 +1758,17 @@ fn iuam_probe_page_of(raw: &str) -> IuamPageState {
     let title = parts.next().unwrap_or("");
     let _ready = parts.next().unwrap_or("");
     let href = parts.next().unwrap_or("");
-    let body = parts.next().unwrap_or("");
+    let body_len = parts
+        .next()
+        .unwrap_or("0")
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(0);
     match kind {
         "CHALLENGE" => IuamPageState::Challenged,
         "OK" => {
-            let has_content = !title.trim().is_empty() || !body.trim().is_empty();
+            // 真实页面：标题或正文有实质内容，且不是 about:blank / 错误页
+            let has_content = !title.trim().is_empty() || body_len > 200;
             let real_url = !href.starts_with("about:") && !href.starts_with("chrome-error");
             if has_content && real_url {
                 IuamPageState::Passed
@@ -1743,152 +1799,118 @@ fn iuam_verify_enabled() -> bool {
     env_bool("IUAM_VERIFY", true)
 }
 
-fn iuam_verify_reload_ms() -> u64 {
-    // 有 clearance 但页面仍在挑战时，等这么久才主动刷新一次（刷新会打断交互式
-    // 挑战进度，所以不能太频繁）
-    env::var("IUAM_VERIFY_RELOAD_MS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(6000)
-        .clamp(500, 120_000)
-}
-
-fn iuam_verify_max_reloads() -> usize {
-    env::var("IUAM_VERIFY_MAX_RELOADS")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(3)
-        .clamp(0, 50)
-}
-
 fn wait_for_iuam_cookies(
     cdp: &mut DevTools,
     url: &str,
     timeout: Duration,
 ) -> Result<Vec<(String, String)>, String> {
     let deadline = Instant::now() + timeout;
-    let params = format!("{{\"urls\":[{}]}}", json::string(url));
     let click_enabled = iuam_auto_click_enabled();
-    let click_interval = Duration::from_millis(turnstile_click_interval_ms());
+    let click_interval = Duration::from_millis(iuam_click_interval_ms());
     let click_timeout = turnstile_click_action_timeout(timeout);
     let max_attempts = turnstile_click_max_attempts();
+    let heartbeat = Duration::from_millis(iuam_event_poll_ms());
     let verify = iuam_verify_enabled();
-    let reload_after = Duration::from_millis(iuam_verify_reload_ms());
-    let max_reloads = iuam_verify_max_reloads();
     let debug = std::env::var("DEBUG").is_ok();
+
+    // 1) 静默窗口：这一段**一次 CDP 命令都不发**。
+    //
+    // 依据（Oracle aarch64 容器与 WSL，CfT 158 + Xvfb，同一代理出口、
+    // 同一指纹，只有「挑战期间有没有发 CDP 命令」这一个变量不同）：
+    //   * 挑战期间持续发命令（哪怕只是每秒一次 Network.getCookies）→ 90s 都停在
+    //     「Just a moment...」，拿到的还是未通过挑战的中间态 clearance；
+    //   * 一次命令都不发、静默 20s → 稳过，且拿到的是可用的 cf_clearance。
+    //   * 同样的浏览器/flags/代理，换成 Playwright 驱动就能在 11s 内过，
+    //     说明不是环境问题，就是「发命令」本身干扰了 CF 的托管挑战。
+    // 所以这里先静默，再进入事件驱动的检查循环。IUAM_QUIET_MS=0 可关掉。
+    let quiet = timeout.min(Duration::from_millis(iuam_quiet_ms()));
+    let quiet_deadline = Instant::now() + quiet;
+    while Instant::now() < quiet_deadline {
+        if crate::shutdown::is_requested() {
+            return Err("shutdown requested".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if debug {
+        println!("[IUAM] quiet window done ({:?}), start checking", quiet);
+    }
+
+    // 2) 检查循环：靠 Page.frameNavigated 事件唤醒（读事件不发命令），
+    //    醒来只做一次探针；没有事件就按 IUAM_EVENT_POLL_MS 兜底。
     let mut attempts = 0usize;
-    let mut reloads = 0usize;
     let mut last_click = Instant::now()
         .checked_sub(click_interval)
         .unwrap_or_else(Instant::now);
-    let mut last_probe = Instant::now()
-        .checked_sub(Duration::from_millis(500))
-        .unwrap_or_else(Instant::now);
-    let mut clearance_seen_at: Option<Instant> = None;
-    let mut candidates: Vec<(String, String)> = Vec::new();
 
     loop {
         if crate::shutdown::is_requested() {
             return Err("shutdown requested".to_string());
         }
-
         let remaining = match deadline.checked_duration_since(Instant::now()) {
             Some(remaining) => remaining,
             None => {
-                return Err(if clearance_seen_at.is_some() {
+                let saw_cookie = read_iuam_cookies_now(cdp, url).is_some();
+                return Err(if saw_cookie {
                     "IUAM clearance obtained but challenge never cleared".to_string()
                 } else {
                     "IUAM timed out waiting for cf_clearance".to_string()
                 });
             }
         };
-        let call_timeout = remaining.min(Duration::from_millis(250));
 
-        match cdp.call("Network.getCookies", &params, call_timeout) {
-            Ok(response) => {
-                let cookies = find_cookie_values(&response, &["cf_clearance", "__ts_bm"]);
-                if cookies.iter().any(|(name, _)| name == "cf_clearance") {
-                    if clearance_seen_at.is_none() {
-                        clearance_seen_at = Some(Instant::now());
-                        if debug {
-                            println!("[IUAM] cf_clearance seen, verifying page really passed");
-                        }
+        let _ = cdp.wait_for_event("Page.frameNavigated", remaining.min(heartbeat));
+
+        if !verify {
+            // 旧行为（IUAM_VERIFY=0）：只看 cookie，不判断页面是否真的过了
+            if let Some(cookies) = read_iuam_cookies_now(cdp, url) {
+                return Ok(cookies);
+            }
+            continue;
+        }
+
+        let probe_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(1500));
+        if probe_timeout.is_zero() {
+            continue;
+        }
+        let state = iuam_probe_page(cdp, probe_timeout);
+        if debug {
+            println!(
+                "[IUAM] check -> {}",
+                match state {
+                    IuamPageState::Passed => "PASSED",
+                    IuamPageState::Challenged => "CHALLENGED",
+                    IuamPageState::Unknown => "UNKNOWN",
+                }
+            );
+        }
+        match state {
+            IuamPageState::Passed => {
+                if let Some(cookies) = read_iuam_cookies_now(cdp, url) {
+                    if debug {
+                        println!("[IUAM] verified on real page, returning fresh clearance");
                     }
-                    candidates = cookies;
+                    return Ok(cookies);
+                }
+                if debug {
+                    println!("[IUAM] page looks real but cf_clearance is gone, keep waiting");
                 }
             }
-            Err(err) if is_transient_navigation_error(&err) => {}
-            Err(err) => return Err(format!("failed to read IUAM cookies: {}", err)),
-        }
-
-        if !candidates.is_empty() {
-            if !verify {
-                return Ok(candidates);
-            }
-            if last_probe.elapsed() >= Duration::from_millis(500) {
-                last_probe = Instant::now();
-                let probe_timeout = call_timeout.min(Duration::from_millis(1200));
-                match iuam_probe_page(cdp, probe_timeout) {
-                    IuamPageState::Passed => {
-                        let final_cookies =
-                            read_iuam_cookies_now(cdp, url).unwrap_or_else(|| candidates.clone());
-                        if debug {
-                            println!(
-                                "[IUAM] verified on real page ({:.1}s since clearance)",
-                                clearance_seen_at
-                                    .map(|seen| seen.elapsed().as_secs_f64())
-                                    .unwrap_or(0.0)
-                            );
-                        }
-                        return Ok(final_cookies);
+            IuamPageState::Challenged => {
+                if click_enabled && attempts < max_attempts && last_click.elapsed() >= click_interval
+                {
+                    attempts += 1;
+                    if click_turnstile_like_puppeteer(cdp, click_timeout) {
+                        last_click = Instant::now();
                     }
-                    IuamPageState::Challenged => {
-                        // 有 clearance 却仍在挑战：主动刷新一次，逼 CF 用这个 cookie 重新判定
-                        let waited = clearance_seen_at
-                            .map(|seen| seen.elapsed())
-                            .unwrap_or_default();
-                        if reloads < max_reloads && waited >= reload_after {
-                            reloads += 1;
-                            clearance_seen_at = Some(Instant::now());
-                            if debug {
-                                println!("[IUAM] still challenged after clearance, reload #{}", reloads);
-                            }
-                            let _ = cdp.call(
-                                "Page.reload",
-                                "{\"ignoreCache\":false}",
-                                Duration::from_secs(3),
-                            );
-                            std::thread::sleep(Duration::from_millis(500));
-                            continue;
-                        }
-                    }
-                    IuamPageState::Unknown => {}
                 }
             }
-        } else if debug && last_probe.elapsed() >= Duration::from_millis(2000) {
-            // 还没拿到 clearance 时也看一下页面状态，方便定位「到底停留在哪一步」
-            last_probe = Instant::now();
-            let _ = iuam_probe_page(cdp, call_timeout.min(Duration::from_millis(1200)));
+            IuamPageState::Unknown => {}
         }
-
-        if click_enabled && attempts < max_attempts && last_click.elapsed() >= click_interval {
-            attempts += 1;
-            if click_turnstile_like_puppeteer(cdp, click_timeout) {
-                last_click = Instant::now();
-            }
-        }
-
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(if clearance_seen_at.is_some() {
-                "IUAM clearance obtained but challenge never cleared".to_string()
-            } else {
-                "IUAM timed out waiting for cf_clearance".to_string()
-            });
-        }
-        std::thread::sleep(Duration::from_millis(75).min(remaining));
     }
 }
+
 
 fn find_cookie_values(response: &str, expected_names: &[&str]) -> Vec<(String, String)> {
     let value = match json::parse(response) {
@@ -2284,7 +2306,10 @@ mod iuam_verify_tests {
     use super::{iuam_probe_page_of, IuamPageState};
 
     fn probe(kind: &str, title: &str, ready: &str, href: &str, body: &str) -> String {
-        format!("{kind}\u{1}{title}\u{1}{ready}\u{1}{href}\u{1}{body}")
+        format!(
+            "{kind}\u{1}{title}\u{1}{ready}\u{1}{href}\u{1}{}\u{1}{body}",
+            body.len()
+        )
     }
 
     #[test]
@@ -2304,6 +2329,21 @@ mod iuam_verify_tests {
         ));
         assert!(matches!(
             iuam_probe_page_of(&raw),
+            IuamPageState::Passed
+        ));
+    }
+
+    #[test]
+    fn real_page_with_own_turnstile_iframe_is_a_pass() {
+        // linux.do 整站正文都出来了，探针不能再把「页面自带的 Turnstile」当挑战
+        assert!(matches!(
+            iuam_probe_page_of(&probe(
+                "OK",
+                "LINUX DO - 新的理想型社区",
+                "interactive",
+                "https://linux.do/",
+                "Skip to main content Log In EN Topics Mini app plaza Upcoming"
+            )),
             IuamPageState::Passed
         ));
     }

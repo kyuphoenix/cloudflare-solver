@@ -103,9 +103,12 @@ services:
       # IUAM_STUB_API_JS: "0"
       # IUAM_VERIFY: "1"
       # 已有 clearance 但仍在挑战页时，多久主动刷新一次（毫秒）。默认 6000
-      # IUAM_VERIFY_RELOAD_MS: "6000"
-      # 主动刷新次数上限。默认 3
-      # IUAM_VERIFY_MAX_RELOADS: "3"
+      # 导航后一次 CDP 命令都不发的静默窗口（毫秒）。默认 12000，0 = 关闭
+      # IUAM_QUIET_MS: "12000"
+      # 静默结束后的事件兜底轮询间隔（毫秒）。默认 5000
+      # IUAM_EVENT_POLL_MS: "5000"
+      # IUAM 模式点击 checkbox 的间隔（毫秒）。默认 1500
+      # IUAM_CLICK_INTERVAL_MS: "1500"
       # 一次请求给多个 sitekey 时的并行渲染数，clamp 1..8。默认 1
       # TURNSTILE_PARALLELISM: "1"
       # 多个 widget 渲染之间的错峰间隔（毫秒），上限 500。默认 0

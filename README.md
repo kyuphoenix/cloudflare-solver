@@ -284,8 +284,9 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 | IUAM_AUTO_CLICK | 1 | IUAM 模式的自动点击开关（不受上一项影响） |
 | IUAM_STUB_API_JS | 0 | IUAM 真页面是否用内置缓存的 `api.js` 顶掉真请求。默认 0（走网络）：缓存那份是按固定 sitekey 哈希抓的，顶掉会让挂件永远停在 `Just a moment...` |
 | IUAM_VERIFY | 1 | IUAM 模式拿到 `cf_clearance` 后**是否验证页面真的过了**。CF 在交互式挑战未通过时也会先下发 clearance（往往还跟着第二、三个 checkbox），直接返回会把中间态 cookie 交给调用方，重放必 403。默认 1：等页面落到真实页（标题/正文有内容且无挑战 DOM）才返回，并重读一次 cookie 拿「通过之后」的正式值 |
-| IUAM_VERIFY_RELOAD_MS | 6000 | 已有 clearance 但页面仍在挑战时，等这么久主动 `Page.reload` 一次逼 CF 重新判定，clamp 500..120000 |
-| IUAM_VERIFY_MAX_RELOADS | 3 | 上面那种主动刷新的次数上限，clamp 0..50 |
+| IUAM_QUIET_MS | 12000 | 导航后**一次 CDP 命令都不发**的静默窗口，让托管挑战在无干扰下自己跑完。实测持续发命令（哪怕 1s 一次）会让挑战永远停在 `Just a moment...`；0 = 关闭 |
+| IUAM_EVENT_POLL_MS | 5000 | 静默结束后靠 `Page.frameNavigated` 事件唤醒检查；没有事件就按这个间隔兜底，clamp 500..60000 |
+| IUAM_CLICK_INTERVAL_MS | 1500 | IUAM 模式下点 checkbox 的间隔，clamp 200..10000（比 Turnstile 桩模式的 800ms 更缓） |
 | TURNSTILE_TOKEN_POLL_MS | 400 | 桩模式 token 轮询间隔，clamp 100..10000 |
 | TURNSTILE_PAGE_MODE | （空） | 设为 `real` 启用真页面模式：加载真实页面并点真实挂件，而不是打桩 |
 | TURNSTILE_REAL_PASSIVE_MS | 15000 | 真页面模式：先静等只看 token，超过这个窗口才动鼠标。避免把「自动签发」的挂件点坏 |
