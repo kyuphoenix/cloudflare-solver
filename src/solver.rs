@@ -279,12 +279,17 @@ impl SolverPool {
                 .manager
                 .lock()
                 .map_err(|err| SolveError::Internal(err.to_string()))?;
+            // 代理在**浏览器级别**设置（带凭据的 http 代理由本地桥转成 127.0.0.1
+            // 上的无鉴权代理），context 里不再传 proxyServer。
+            // 原因：给 Target.createBrowserContext 传 proxyServer 之后，
+            // 紧跟的 Target.createTarget 会一直不返回（带凭据的真代理与本地桥
+            // 都实测过），整条请求就以 websocket read timed out 失败。
             manager
-                .ensure_started(self.headless, None)
+                .ensure_started(self.headless, request.proxy.clone())
                 .map_err(SolveError::Internal)?;
             let product = manager.browser_product_cached();
             let page = manager
-                .create_context_page(request.proxy.as_ref())
+                .create_context_page(None)
                 .map_err(SolveError::Internal)?;
             (page, product)
         };
@@ -2082,8 +2087,11 @@ fn fetch_enable_params(request: &SolveJob, host_pattern: &str) -> String {
 
 // only http proxies with a username need CDP-level auth; socks/no-auth handle it themselves
 fn proxy_needs_cdp_auth(proxy: Option<&ProxyConfig>) -> bool {
+    // 有凭据的 http 代理现在统一交给本地桥（见 ProxyConfig::requires_bridge），
+    // Chrome 看到的是 127.0.0.1 上的无鉴权代理，所以这里再也不需要 CDP 注入凭据。
     proxy
         .filter(|proxy| proxy.scheme == "http")
+        .filter(|proxy| !proxy.requires_bridge())
         .and_then(|proxy| proxy.username.as_ref())
         .is_some()
 }

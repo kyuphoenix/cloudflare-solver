@@ -29,6 +29,11 @@ pub(crate) struct TabHandle {
     pub(crate) browser_context_id: String,
     pub(crate) target_id: String,
     pub(crate) ws_url: String,
+    // 这个 tab 的 context 专用代理桥。带凭据的 http 代理在这里转成 127.0.0.1 上
+    // 的无鉴权代理，Chrome 才不会弹代理认证（否则页面永远加载不完，CDP 读超时）。
+    // 必须活到 tab 销毁为止，否则连接会被桥的 Drop 掐断。
+    #[allow(dead_code)] // 只为「活到 tab 销毁」而持有，不读它的值
+    pub(crate) proxy_bridge: Option<LocalProxyBridge>,
 }
 
 impl ChromeWorker {
@@ -361,11 +366,19 @@ impl ChromeWorker {
             .as_mut()
             .ok_or_else(|| "browser CDP not available".to_string())?;
 
+        let mut proxy_bridge = None;
         let ctx_params = match proxy {
-            Some(proxy) => format!(
-                "{{\"proxyServer\":{}}}",
-                json::string(&proxy.chrome_proxy_server())
-            ),
+            Some(proxy) => {
+                let server = if proxy.requires_bridge() {
+                    let bridge = LocalProxyBridge::start(proxy.clone(), self.timeout)?;
+                    let server = bridge.chrome_proxy_server();
+                    proxy_bridge = Some(bridge);
+                    server
+                } else {
+                    proxy.chrome_proxy_server()
+                };
+                format!("{{\"proxyServer\":{}}}", json::string(&server))
+            }
             None => "{}".to_string(),
         };
         let resp = cdp.call("Target.createBrowserContext", &ctx_params, timeout)?;
@@ -385,6 +398,7 @@ impl ChromeWorker {
             browser_context_id,
             target_id,
             ws_url,
+            proxy_bridge,
         })
     }
 
