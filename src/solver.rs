@@ -1581,6 +1581,115 @@ fn click_iuam_widget_by_rect(cdp: &mut DevTools, timeout: Duration) -> bool {
     cdp.click(x, y, timeout).is_ok()
 }
 
+// 用 OS 级鼠标事件点挂件（Linux：X11 XTest，通过 xdotool）。
+//
+// 为什么不走 CDP Input.dispatchMouseEvent：Turnstile 能检测到 DevTools 驱动的输入
+// （以及 CDP 会话本身的存在），典型症状就是「点完 CF 也发了 cf_clearance，但页面立刻
+// 再次挑战」的死循环。OS 级事件由 X server 合成，浏览器侧与真人点击完全一致。
+fn system_click_enabled() -> bool {
+    match env::var("IUAM_SYSTEM_CLICK") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => cfg!(target_os = "linux"),
+    }
+}
+
+// 返回挂件勾选框在**屏幕**坐标系里的位置（CSS px）：
+//   window.screenX/Y = 窗口左上角；outer - inner = 浏览器外壳尺寸；
+//   视口左右各有一半边框，顶部是标签栏+地址栏。
+const IUAM_WIDGET_SCREEN_POS_JS: &str = r#"
+(function () {
+  var input = document.querySelector('input[id^="cf-chl-widget-"]');
+  if (!input) { return ''; }
+  var el = input.parentElement;
+  for (var i = 0; i < 5 && el; i++) {
+    var r = el.getBoundingClientRect();
+    if (r.width > 100 && r.height > 30) {
+      var ox = window.screenX + (window.outerWidth - window.innerWidth) / 2;
+      var oy = window.screenY + (window.outerHeight - window.innerHeight);
+      return Math.round(ox + r.left + __OFFSET__) + ',' + Math.round(oy + r.top + r.height / 2);
+    }
+    el = el.parentElement;
+  }
+  return '';
+})()
+"#;
+
+fn click_iuam_widget_via_xdotool(cdp: &mut DevTools, timeout: Duration) -> bool {
+    let offset = {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        const OFFSETS: [u32; 4] = [30, 40, 22, 50];
+        OFFSETS[N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % OFFSETS.len()]
+    };
+    let js = IUAM_WIDGET_SCREEN_POS_JS.replace("__OFFSET__", &offset.to_string());
+    let value = match cdp.evaluate_value(&js, false, timeout) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let raw = value.as_str().unwrap_or("");
+    let mut parts = raw.split(',');
+    let (Some(x), Some(y)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(x), Ok(y)) = (x.trim().parse::<i32>(), y.trim().parse::<i32>()) else {
+        return false;
+    };
+
+    if std::env::var("DEBUG").is_ok() {
+        let geo = cdp
+            .evaluate_value(
+                "(function(){return [window.screenX,window.screenY,window.outerWidth,window.outerHeight,window.innerWidth,window.innerHeight,window.devicePixelRatio].join(',');})()",
+                false,
+                timeout,
+            )
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        println!("[Click] xdotool target=({},{}) offset={} geo={}", x, y, offset, geo);
+    }
+
+    // 先移到一个偏移点，再移过去，最后按下抬起——比瞬移更像人
+    let moved = std::process::Command::new("xdotool")
+        .args(["mousemove", &(x - 37).to_string(), &(y - 19).to_string()])
+        .status()
+        .is_ok();
+    if !moved {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let ok = std::process::Command::new("xdotool")
+        .args(["mousemove", &x.to_string(), &y.to_string()])
+        .status()
+        .is_ok();
+    if !ok {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(90));
+    let clicked = std::process::Command::new("xdotool")
+        .args(["click", "1"])
+        .status()
+        .is_ok();
+    if std::env::var("IUAM_DEBUG_SHOT").is_ok() {
+        // 把点击后的画面存成 base64，外部 base64 -d 成 png 看挂件状态
+        if let Ok(resp) = cdp.call(
+            "Page.captureScreenshot",
+            "{\"format\":\"png\"}",
+            Duration::from_millis(8000),
+        ) {
+            if let Some(data) = json::find_string(&resp, "result.data") {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let _ = std::fs::write(format!("/tmp/iuam-shot-{}.b64", stamp), data);
+            }
+        }
+    }
+    clicked
+}
+
 fn turnstile_auto_click_enabled() -> bool {
     // 默认开，但**先被动后点击**（见 turnstile_click_delay_ms）。
     //
@@ -1606,6 +1715,14 @@ fn iuam_quiet_ms() -> u64 {
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(12_000)
+        .clamp(0, 120_000)
+}
+
+fn iuam_post_click_quiet_ms() -> u64 {
+    env::var("IUAM_POST_CLICK_QUIET_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(20_000)
         .clamp(0, 120_000)
 }
 
@@ -1867,9 +1984,20 @@ fn iuam_probe_page_of(raw: &str) -> IuamPageState {
 
 // 通过之后再读一次 cookie：要到 pass 之后 CF 重新签发的那一份正式值
 fn read_iuam_cookies_now(cdp: &mut DevTools, url: &str) -> Option<Vec<(String, String)>> {
+    // 1.5s 在 2 核机器上经常不够：CDP 调用超时会被当成「没有 cookie」，
+    // 于是页面明明已经进站了还在死等（pixiv 实测过：探针一直 PASSED，
+    // 最后却报 "clearance obtained but challenge never cleared"）。
     let params = format!("{{\"urls\":[{}]}}", json::string(url));
+    if let Ok(response) = cdp.call("Network.getCookies", &params, Duration::from_millis(4000)) {
+        let cookies = find_cookie_values(&response, &["cf_clearance", "__ts_bm"]);
+        if cookies.iter().any(|(name, _)| name == "cf_clearance") {
+            return Some(cookies);
+        }
+    }
+    // 兜底：有些站点 cf_clearance 的 Domain 属性与请求 URL 不完全匹配，
+    // 按 url 过滤拿不到，直接取全部 cookie 再按名字筛（每次都是全新 context，不会串站）。
     let response = cdp
-        .call("Network.getCookies", &params, Duration::from_millis(1500))
+        .call("Network.getAllCookies", "{}", Duration::from_millis(4000))
         .ok()?;
     let cookies = find_cookie_values(&response, &["cf_clearance", "__ts_bm"]);
     if cookies.iter().any(|(name, _)| name == "cf_clearance") {
@@ -1877,6 +2005,17 @@ fn read_iuam_cookies_now(cdp: &mut DevTools, url: &str) -> Option<Vec<(String, S
     } else {
         None
     }
+}
+
+fn read_all_cookies_now(cdp: &mut DevTools, url: &str) -> Option<Vec<(String, String)>> {
+    let params = format!("{{\"urls\":[{}]}}", json::string(url));
+    let response = cdp
+        .call("Network.getCookies", &params, Duration::from_millis(4000))
+        .ok()?;
+    Some(find_cookie_values(
+        &response,
+        &["cf_clearance", "__ts_bm", "cf_chl_rc_ni"],
+    ))
 }
 
 fn iuam_verify_enabled() -> bool {
@@ -1926,6 +2065,7 @@ fn wait_for_iuam_cookies(
     // 每轮没通过就把下一次检查往后推 8s（上限 30s）：慢机器（2 核 ARM）上
     // 挑战初始化得比 12s 静默更久，探针去得太勤会把它打断重来。
     let mut backoff = Duration::ZERO;
+    let mut passed_without_cookie = 0usize;
     let mut last_click = Instant::now()
         .checked_sub(click_interval)
         .unwrap_or_else(Instant::now);
@@ -1976,11 +2116,20 @@ fn wait_for_iuam_cookies(
         }
         match state {
             IuamPageState::Passed => {
+                passed_without_cookie += 1;
                 if let Some(cookies) = read_iuam_cookies_now(cdp, url) {
                     if debug {
                         println!("[IUAM] verified on real page, returning fresh clearance");
                     }
                     return Ok(cookies);
+                }
+                // 有些站点（pixiv 实测）页面已经真的进站，但压根不发 cf_clearance。
+                // 连续两次确认页面是真的就直接当成功返回，别再空等到超时。
+                if passed_without_cookie >= 2 {
+                    if debug {
+                        println!("[IUAM] real page reached, site has no cf_clearance, returning success");
+                    }
+                    return Ok(read_all_cookies_now(cdp, url).unwrap_or_default());
                 }
                 if debug {
                     println!("[IUAM] page looks real but cf_clearance is gone, keep waiting");
@@ -1990,10 +2139,19 @@ fn wait_for_iuam_cookies(
                 if click_enabled && attempts < max_attempts && last_click.elapsed() >= click_interval
                 {
                     attempts += 1;
-                    if click_turnstile_like_puppeteer(cdp, click_timeout)
-                        || click_iuam_widget_by_rect(cdp, click_timeout)
-                    {
+                    let clicked = if system_click_enabled() {
+                        // 首选 OS 级点击；xdotool 不在或失败再退回 CDP 坐标点击
+                        click_iuam_widget_via_xdotool(cdp, click_timeout)
+                            || click_iuam_widget_by_rect(cdp, click_timeout)
+                    } else {
+                        click_turnstile_like_puppeteer(cdp, click_timeout)
+                            || click_iuam_widget_by_rect(cdp, click_timeout)
+                    };
+                    if clicked {
                         last_click = Instant::now();
+                        // 点中之后挂件要跑一段「验证中」，这期间任何 CDP 命令都会打断它
+                        // （截图证据：勾选框已打勾，但一直等不到通过）。先安静一会儿。
+                        backoff = Duration::from_millis(iuam_post_click_quiet_ms());
                     }
                 }
             }
