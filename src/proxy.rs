@@ -202,6 +202,11 @@ impl LocalProxyBridge {
             while !thread_shutdown.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // 监听套接字是非阻塞的；在 Windows 上 accept 出来的连接会**继承**
+                        // 非阻塞，于是第一次 read 直接返回 WSAEWOULDBLOCK(10035)，被当成
+                        // 错误把连接掐掉，浏览器侧表现为 ERR_CONNECTION_RESET。
+                        // 这里显式把每个客户端连接设回阻塞（读超时由 set_timeouts 负责）。
+                        let _ = stream.set_nonblocking(false);
                         let upstream = upstream.clone();
                         thread::spawn(move || {
                             if let Err(err) = handle_client(stream, upstream, timeout) {
