@@ -1774,7 +1774,10 @@ fn iuam_dom_dump(cdp: &mut DevTools) {
     'scripts=' + scripts.length,
     'cfScripts=' + cf.length,
     'iframes=' + frames.length,
-    'turnstileGlobal=' + (typeof window.Turnstile),
+    'turnstileGlobal=' + (typeof window.turnstile),
+    'visibility=' + document.visibilityState,
+    'hasFocus=' + document.hasFocus(),
+    'viewport=' + window.innerWidth + 'x' + window.innerHeight,
     'cfStage=' + (document.getElementById('challenge-stage') ? document.getElementById('challenge-stage').innerHTML.length : -1),
     'body=' + (document.body ? document.body.innerHTML.length : -1)
   ].join(' | ');

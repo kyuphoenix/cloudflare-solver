@@ -286,6 +286,9 @@ fn handle_connect(
     timeout: Duration,
 ) -> Result<(), String> {
     let (host, port) = parse_host_port_default(target, 443)?;
+    if std::env::var("DEBUG").is_ok() && host.contains("cloudflare") {
+        println!("[Proxy] CONNECT {}:{}", host, port);
+    }
     let mut remote = connect_to_target(upstream, &host, port, timeout)?;
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -383,7 +386,9 @@ fn connect_via_http_proxy(
 
     if !(200..300).contains(&status) {
         return Err(format!(
-            "upstream proxy CONNECT failed with HTTP {}",
+            "upstream proxy CONNECT {}:{} failed with HTTP {}",
+            display_host(host),
+            port,
             status
         ));
     }
