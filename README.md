@@ -1,8 +1,8 @@
 # Cloudflare Solver
 
 用真实的 Chrome（默认**有头**，容器内由 Xvfb 提供虚拟屏幕）通过 Cloudflare 的 Turnstile 与
-IUAM 挑战：直接走 CDP 协议，不带 driver、不带 Node，零 Rust 依赖。单文件约 2.3 MB，
-返回 `1.` 开头的 token 或 `cf_clearance` cookie。
+IUAM 挑战：直接走 CDP 协议，不带 driver、不带 Node。依赖极少（TLS 用 rustls，其余手写），
+单文件约 2.3 MB，返回 `1.` 开头的 token 或 `cf_clearance` cookie。
 
 求解是**异步**的：提交拿 `taskId`，再轮询 `/result`。下面的示例都假设服务端设了 `API_KEY`
 （未设置时接口开放，去掉 `Authorization` 头即可）。

@@ -1,6 +1,6 @@
 //! WARP 出口：把 WireGuard 协议**转成**本地 HTTP/SOCKS 代理，只给「默认浏览器」用。
 //!
-//! 为什么不是自己实现 WireGuard：本项目零依赖、且约定不自研密码学。这里改成
+//! 为什么不是自己实现 WireGuard：密码学一律不自研。这里改成
 //! 「内置成熟的 sing-box（用户态 gVisor 网络栈）」，由它完成
 //!   WireGuard 握手 ↔ 本地 mixed（HTTP + SOCKS5）代理
 //! 的协议转换。整条链路**不需要 TUN 网卡、不需要 NET_ADMIN**，容器以普通权限即可运行，
@@ -399,7 +399,8 @@ fn generate_keypair(bin: &str) -> Result<(String, String), String> {
     }
 }
 
-/// 匿名注册一个 WARP 账号（不需要邮箱/密码），走 curl 以保持零 TLS 依赖。
+/// 匿名注册一个 WARP 账号（不需要邮箱/密码）。走 curl：只在启动时跑一次，
+/// 不值得为它引一套额外的 TLS 调用层。
 fn register_account(bin: &str, state_path: &Path) -> Result<WarpState, String> {
     let (private_key, public_key) = generate_keypair(bin)?;
     let api = env::var("WARP_API")

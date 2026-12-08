@@ -35,7 +35,10 @@
 一个**常驻 HTTP 服务**：收到 URL（+ sitekey）后，**驱动一个真实的 Chrome**去把
 Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf_clearance` cookie。
 
-- 纯 Rust，**零第三方 crate**（JSON 解析、WebSocket、HTTP server、BASE64、SOCKS 握手全部手写）。
+- 纯 Rust，**依赖极少**：JSON 解析、WebSocket、HTTP server、BASE64、SOCKS 握手仍是手写的；
+  TLS 客户端用 `rustls` + `webpki-roots`（只为一个用途：跟 `https://` 代理握手），
+  WireGuard 协议交给镜像内置的 sing-box 进程。
+- 原则：**能用经过检验的成熟依赖就别手写**（密码学尤其）；只有没有合适依赖、或实现确实简单时才自己写。
 - Chrome 通过 **CDP（Chrome DevTools Protocol）**驱动，不是 Puppeteer/Playwright。
 - 对外是**异步任务接口**：提交立即返回 `taskId`，再轮询 `/result`。
 
@@ -288,7 +291,7 @@ setup
 ### WARP 出口（`src/warp.rs`）
 
 不想外挂代理时，可以把「无代理请求」的出口交给 Cloudflare WARP。注意**不是自己实现 WireGuard**：
-项目零依赖、也不自研密码学，所以改用镜像里内置的 **sing-box** 做协议转换：
+WireGuard 涉及密码学，**不自研**，所以改用镜像里内置的 **sing-box** 做协议转换：
 
 ```
 默认浏览器 ──HTTP 代理──▶ sing-box（127.0.0.1:随机端口）──WireGuard──▶ Cloudflare WARP ──▶ 目标站
@@ -298,7 +301,8 @@ setup
   **不建 TUN 网卡、不需要 NET_ADMIN、不需要 `/dev/net/tun`**，容器普通权限即可。
   它的 `mixed` 入站同时提供 HTTP 与 SOCKS5，所以直接当默认浏览器的 `--proxy-server` 用。
 - **首次启动无配置时自动匿名注册**：`sing-box generate wg-keypair` 生成密钥 → `curl` POST 到
-  `api.cloudflareclient.com/v0a2158/reg`（用 curl 是为了不引入 TLS 依赖）→ 解析出 peer 公钥、
+  `api.cloudflareclient.com/v0a2158/reg`（走 curl：注册只在启动时做一次，不值得为它再引一套 TLS 调用层）
+  → 解析出 peer 公钥、
   endpoint、`reserved`（`config.client_id` 的 3 字节）→ 写进 `WARP_STATE`，以后直接复用。
 - 生成的 sing-box 配置写在 `WARP_STATE` 同目录的 `sing-box-warp.json`（可随时看/手改）。
 - 启动阶段就等端口就绪并探一次出口 IP（日志 `[WARP] 出口已就绪 ... exit_ip=...`）；
@@ -493,8 +497,12 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 
 **通用**
 
-- 本项目零依赖，新增功能尽量手写，别引入 crate（构建链是刻意保持精简的）。
-  例外是 WARP：它不引入 crate，而是把协议转换交给镜像里内置的 sing-box 进程。
+- **优先用经过检验的成熟依赖，不要为了「少一个依赖」而手写**：手写要自己承担正确性、
+  边界条件和安全责任，长期看比多一个依赖贵得多。密码学一律不自己实现。
+- 反过来说，**简单且边界清楚的协议**（JSON、WebSocket 帧、HTTP 头、SOCKS 握手）继续自己写 ——
+  它们代码量小、无状态、容易测；复杂或安全敏感的（TLS、WireGuard、压缩）交给成熟实现。
+- 加依赖时在 `Cargo.toml` 里写清楚「为什么加」，并尽量关掉默认特性（例如 rustls 关掉
+  aws-lc，用 ring 后端，避免 cmake/nasm 污染构建链）。
 - 改动涉及"哪种求解方式"的开关时，优先用**单变量**方式验证（很多开关是叠加效应）。
 
 ---
