@@ -12,7 +12,8 @@
 //!      注册一个 WARP 账号（`api.cloudflareclient.com/v0a2158/reg`，走 curl，无需 TLS 依赖），
 //!      把结果写回 WARP_STATE，之后重启直接复用；
 //!   3. 生成 sing-box 配置（userspace 栈），拉起 `sing-box run`，等本地代理端口就绪，
-//!      再探一次出口 IP 写日志；
+//!      再**探活一次**（真的能过流量、顺便拿出口 IP）；探活不过就重试，连续失败到
+//!      第 4 次换一个全新账号重新注册，5 次都失败直接返回错误退出（不带死隧道运行）；
 //!   4. 运行期看门狗盯着子进程，挂了自动拉起；
 //!   5. 进程退出时杀掉子进程。
 //!
@@ -159,7 +160,7 @@ impl WarpExit {
         println!("[WARP] sing-box: {}", bin);
 
         let state_path = state_path();
-        let state = match load_state(&state_path) {
+        let mut state = match load_state(&state_path) {
             Ok(Some(state)) => {
                 println!(
                     "[WARP] 复用已有配置：{}（endpoint={}:{}）",
@@ -185,47 +186,94 @@ impl WarpExit {
             Err(err) => return Err(err),
         };
 
-        let port = free_local_port()?;
         let config_path = state_path.with_file_name("sing-box-warp.json");
-        let config = build_sing_box_config(&state, port);
         if let Some(parent) = config_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
                     .map_err(|err| format!("failed to create {}: {}", parent.display(), err))?;
             }
         }
-        write_atomic(&config_path, &config)?;
 
-        let child = spawn_sing_box(&bin, &config_path)?;
-        let runtime = Arc::new(Mutex::new(Some(child)));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let proxy = ProxyConfig {
-            scheme: "http".to_string(),
-            host: "127.0.0.1".to_string(),
-            port,
-            username: None,
-            password: None,
-        };
+        // 「端口就绪」不等于「隧道能用」：复用账号时偶尔会碰上 CF 侧旧会话还没释放
+        // （UDP 握手没人应答），现象是本地代理秒回 CONNECT 200，但所有连接在
+        // establishment 阶段超时。这种情况必须重试，最后换一个全新账号。
+        const MAX_TRIES: u8 = 5;
+        const RE_REGISTER_AT: u8 = 4;
 
-        if let Err(err) = wait_ready(&runtime, port, Duration::from_secs(20)) {
-            stop_child(&runtime);
-            return Err(err);
-        }
+        let mut last_detail = String::new();
+        let mut started: Option<(Arc<Mutex<Option<Child>>>, ProxyConfig)> = None;
 
-        // 探一次出口 IP：只是日志，探不到也不算失败（ipify 可能被拦）。
-        let probe = crate::proxy::probe_proxy(&proxy, probe_timeout);
-        if probe.ok {
-            if let Some(ip) = probe.exit_ip.as_deref() {
-                println!("[WARP] 出口已就绪 127.0.0.1:{}  exit_ip={}", port, ip);
-            } else {
-                println!("[WARP] 出口已就绪 127.0.0.1:{}（未取到出口 IP）", port);
+        for attempt in 1..=MAX_TRIES {
+            if attempt == RE_REGISTER_AT {
+                println!(
+                    "[WARP] 连续 {} 次探活失败，换一个全新账号重新注册…",
+                    attempt - 1
+                );
+                let fresh = register_account(&bin, &state_path)?;
+                println!(
+                    "[WARP] 已重新匿名注册 WARP 账号 {}，配置写入 {}",
+                    if fresh.account_id.is_empty() {
+                        "<unknown>"
+                    } else {
+                        &fresh.account_id
+                    },
+                    state_path.display()
+                );
+                state = fresh;
             }
-        } else {
+
+            let port = free_local_port()?;
+            let config = build_sing_box_config(&state, port);
+            write_atomic(&config_path, &config)?;
+
+            let child = spawn_sing_box(&bin, &config_path)?;
+            let runtime = Arc::new(Mutex::new(Some(child)));
+            let proxy = ProxyConfig {
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port,
+                username: None,
+                password: None,
+            };
+
+            if let Err(err) = wait_ready(&runtime, port, Duration::from_secs(20)) {
+                last_detail = err;
+                stop_child(&runtime);
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+
+            // 探一次出口 IP：既是日志，也是「隧道真的能过流量」的唯一证据。
+            let probe = crate::proxy::probe_proxy(&proxy, probe_timeout);
+            if probe.ok {
+                started = Some((Arc::clone(&runtime), proxy));
+                if let Some(ip) = probe.exit_ip.as_deref() {
+                    println!("[WARP] 出口已就绪 127.0.0.1:{}  exit_ip={}", port, ip);
+                } else {
+                    println!("[WARP] 出口已就绪 127.0.0.1:{}（未取到出口 IP）", port);
+                }
+                break;
+            }
+
+            last_detail = probe.detail;
             eprintln!(
-                "[WARP] 出口端口已就绪但探活未通过（{}）——继续运行",
-                probe.detail
+                "[WARP] 第 {}/{} 次探活未通过（{}），1 秒后重试…",
+                attempt, MAX_TRIES, last_detail
             );
+            stop_child(&runtime);
+            thread::sleep(Duration::from_secs(1));
         }
+
+        let (runtime, proxy) = match started {
+            Some(value) => value,
+            None => {
+                return Err(format!(
+                    "WARP 出口连续 {} 次（含换新账号重注册）都无法承载真实流量，最后一次：{}",
+                    MAX_TRIES, last_detail
+                ))
+            }
+        };
+        let stopped = Arc::new(AtomicBool::new(false));
 
         let watchdog = start_watchdog(Arc::clone(&runtime), Arc::clone(&stopped), bin, config_path);
 
