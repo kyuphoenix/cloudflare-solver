@@ -243,8 +243,9 @@ impl WarpExit {
                 continue;
             }
 
-            // 探一次出口 IP：既是日志，也是「隧道真的能过流量」的唯一证据。
-            let probe = crate::proxy::probe_proxy(&proxy, probe_timeout);
+            // 严格探活：必须真的从隧道里取到出口 IP。只验 CONNECT 隧道会被死隧道骗过
+            // （本地代理秒回 200，但数据出不去）。
+            let probe = crate::proxy::probe_proxy_strict(&proxy, probe_timeout);
             if probe.ok {
                 started = Some((Arc::clone(&runtime), proxy));
                 if let Some(ip) = probe.exit_ip.as_deref() {

@@ -506,6 +506,102 @@ pub fn probe_proxy(proxy: &ProxyConfig, timeout: Duration) -> ProbeOutcome {
     }
 }
 
+/// 严格探活：必须真的从隧道里**取到出口 IP** 才算通。
+///
+/// 为什么不能用 `probe_proxy`：它的兜底分支只验证「CONNECT 隧道建立」，
+/// 而**死隧道**（WireGuard 握手没人应答）同样能秒回 `200 Connection established`，
+/// 于是把坏出口判成好的。WARP 复用账号时实测踩过这个坑：判活通过，之后整个
+/// 容器生命周期内所有请求都超时。
+pub fn probe_proxy_strict(proxy: &ProxyConfig, timeout: Duration) -> ProbeOutcome {
+    // 全部走明文 HTTP，不需要 TLS/依赖；任何一个端点取到 IP 就说明隧道真能过流量。
+    const ENDPOINTS: [(&str, &str); 3] = [
+        ("api.ipify.org", "/"),
+        ("icanhazip.com", "/"),
+        ("ifconfig.me", "/ip"),
+    ];
+    let mut detail = String::from("no endpoint answered");
+    for (host, path) in ENDPOINTS {
+        match fetch_plain_exit_ip(proxy, host, path, timeout) {
+            Ok(ip) => {
+                return ProbeOutcome {
+                    ok: true,
+                    exit_ip: Some(ip),
+                    detail: format!("{} ok", host),
+                }
+            }
+            Err(err) => detail = format!("{}: {}", host, err),
+        }
+    }
+    ProbeOutcome {
+        ok: false,
+        exit_ip: None,
+        detail,
+    }
+}
+
+/// 过隧道发一条明文 HTTP GET，要求 200 且正文首行是 IP。
+fn fetch_plain_exit_ip(
+    proxy: &ProxyConfig,
+    host: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut stream = connect_to_target(proxy, host, 80, timeout)?;
+    set_timeouts(&mut stream, timeout)?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: probe\r\n\r\n",
+        path, host
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| format!("write failed: {}", err))?;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > 8192 {
+                    break;
+                }
+            }
+            Err(err) => {
+                if buf.is_empty() {
+                    return Err(format!("read failed: {}", err));
+                }
+                break;
+            }
+        }
+    }
+
+    let text = String::from_utf8_lossy(&buf);
+    let status_ok = text
+        .lines()
+        .next()
+        .map(|line| line.contains(" 200"))
+        .unwrap_or(false);
+    if !status_ok {
+        return Err("non-200 response".to_string());
+    }
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+    let ip = body
+        .lines()
+        .next()
+        .map(|line| line.trim().to_string())
+        .filter(|line| {
+            !line.is_empty()
+                && line
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+        })
+        .ok_or_else(|| "no ip in body".to_string())?;
+    Ok(ip)
+}
+
 fn connect_via_http_proxy(
     upstream: &ProxyConfig,
     host: &str,
