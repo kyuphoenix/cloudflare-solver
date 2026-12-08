@@ -135,20 +135,26 @@ docker run -d -p 407:407 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudflare
 用 compose 时无需再写 `build`，`docker-compose.yml` 已经是拉镜像的形态：
 `docker compose pull && docker compose up -d` 即可更新。
 
-#### 镜像里都是什么（arm64 实测，压缩后 ≈ 1.2 GB）
+#### 镜像里都是什么（arm64 实测）
 
-| 内容 | 大小 | 说明 |
-|------|------|------|
-| `/opt/chrome` | **410 MB** | Chrome for Testing（`chrome` 本体 286 MB + locales 51 MB + resources.pak 22 MB + WidevineCdm 20 MB + swiftshader 17 MB + icudtl 11 MB） |
-| `/usr/lib`（含 `/usr/lib/aarch64-linux-gnu`） | **281 MB** | 几乎全是 Chrome 的运行依赖：X11 / GTK / NSS / Mesa GL / 字体等 |
-| `/app/sing-box` | 73 MB | **仅 WARP 出口用**（Go + gVisor 网络栈 + QUIC 相关）。不设 `WARP=1` 永远不会被启动 |
-| `/usr/bin` + `/usr/share` | 51 MB | Xvfb、curl、terminfo 等 |
-| `/app/turnstile-solver` | 1 MB | 本程序本体（Rust，`strip` + `lto`） |
+镜像体积主要就是浏览器。构建时做了「系统依赖 + Chrome 资源」的精简，
+把跑完一次 Turnstile + IUAM 双求解后**从未被任何进程映射过**的东西都删掉了
+（方法：读 `/proc/<pid>/maps` 反查 `dpkg -S`，逐个删除并回归测试）。
 
-所以体积**主要就是浏览器**：Chrome 本体 + 它依赖的系统库 ≈ 690 MB（约 83%），
-程序本体只占 1 MB，WARP 占 73 MB（约 9%）。
-如果只是不想要 WARP：删掉 `Dockerfile` 里那段 `SING_BOX_VERSION` 的 `RUN` 即可，
-镜像会回落约 73 MB（rootfs）；想再缩只能换更小的浏览器（如 distro chromium，但版本/指纹会更差）。
+| 内容 | 精简后 | 精简前 | 说明 |
+|------|--------|--------|------|
+| `/opt/chrome` | **341 MB** | 410 MB | Chrome 本体 286 MB + resources.pak + icudtl.dat + swiftshader；语言包只留 en-US/en-GB，WidevineCdm / 2x 资源包已删 |
+| `/usr/lib` | **81 MB** | 281 MB | X11/NSS/drm 等真正用到的库；**Mesa(llvmpipe)+libLLVM 137 MB、系统 ICU 35 MB、libz3 23 MB 已删** —— Chrome 改用自带的 SwiftShader 做软件 GL |
+| `/app/sing-box` | 73 MB | 73 MB | **仅 WARP 出口用**；不设 `WARP=1` 永远不会被启动 |
+| `/usr/bin` + `/usr/share` | 37 MB | 51 MB | Xvfb、curl、xkb 数据、字体；perl/openssl/doc/man 已删 |
+| `/app/turnstile-solver` | 1 MB | 1 MB | 本程序本体（Rust，`strip` + `lto`） |
+| **rootfs 合计** | **≈ 553 MB** | ≈ 834 MB | `docker images` 显示 843 MB（原来 1.22 GB） |
+
+**删了会直接坏的东西**（已在 Dockerfile 里注释标明）：`/usr/share/X11/xkb`
+（删了 Xvfb 直接 `Failed to compile keymap` 退出）、`chrome_crashpad_handler`
+（删了 Chrome 起不来）、`libnss3`/`libnspr4`、`libgl1`/`libglx0`、`libdrm2`/`libgbm1`、字体。
+
+想再小只能换浏览器（如 distro chromium），但那会牺牲版本/指纹，实测影响通过率，不建议。
 
 ## API
 
