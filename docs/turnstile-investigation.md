@@ -962,7 +962,8 @@ body（约 4.9 KB）稳定含：`<title>Just a moment...</title>`、`challenge-p
 （`solver.rs` 的 `RouteState`：document → `fulfillRequest` 桩页；`api.js` → 缓存；
 `challenges.cloudflare.com` 其它 → 放行；其余全部 `failRequest`），目标站的 HTML 一次都不会下载。
 
-实测（`t.kyuhou.org`，站点前置 WAF 挑战 + `managed` 真 sitekey）：
+实测（当时的线上靶站 `t.kyuhou.org`，前置 WAF 挑战 + `managed` 真 sitekey；
+该靶站 2026-12-08 已退休，等价能力现在由 `tools/test-sites/` 的 `ts-a` / `ts-b` 自定义域 + WAF 规则提供）：
 
 | 模式 | 结果 |
 | --- | --- |
@@ -996,9 +997,23 @@ body（约 4.9 KB）稳定含：`<title>Just a moment...</title>`、`challenge-p
 
 | 提交方式 | 结果 |
 | --- | --- |
-| token 直接向 `cf-target.*.workers.dev` 提交（无 clearance、跨 IP） | `200 success: true` |
+| token 直接向靶站的 `/verify` 提交（无 clearance、跨 IP） | `200 success: true` |
 | 同一 token 再提交一次 | `403 {"success": false, "error-codes": ["timeout-or-duplicate"]}` |
 | 不带 cookie 向**自定义域** `/api/verify` 提交 | `403` + HTML 挑战页（**WAF 挡在门外，请求没到 Worker**） |
+
+### 19.4b 靶站迁移时踩到的坑：sitekey 的域名白名单
+
+把靶站从 `worker/`（`t.kyuhou.org`）换成 `tools/test-sites/` 的自定义域
+（`ts-a.kyuhou.org` / `ts-b.kyuhou.org`）后，桩模式打码**一直等到超时**
+（`ERROR_CAPTCHA_UNSOLVABLE: websocket read timed out`，150s），看起来像 CF 风控。
+
+真因：Turnstile 的 sitekey 是**按域名白名单**签发的，widget 的 `domains` 里只有
+`*.workers.dev`，从自定义域发起的挂件请求被拒 → 挂件永远不 callback。
+修法是给 widget 的 `domains` 追加自定义域（`PUT /accounts/<acct>/challenges/widgets/<sitekey>`），
+之后立刻恢复：A 站 **4.0s**、B 站 **5.0s** 出 token。
+
+**判读要点**：`websocket read timed out` 是 solver 侧「CDP 命令等不到应答」的通用超时，
+既可能是浏览器挂了，也可能是挂件被域名策略静默拒绝 —— 先查 sitekey 的域名白名单，别急着怀疑 IP。
 
 ### 19.5 判读规矩：两种 403 必须分开
 

@@ -3,7 +3,7 @@
  * 靶站端到端自测：solver 出 token -> 靶站 verify -> 访问受保护接口
  *
  * 用法：
- *   node worker/tools/e2e.mjs [TARGET_URL] [SOLVER_URL] [API_KEY]
+ *   node tools/test-sites/e2e.mjs [TARGET_URL] [SOLVER_URL] [API_KEY]
  * 默认：
  *   TARGET_URL = https://cf-target.850183221.workers.dev
  *   SOLVER_URL = http://127.0.0.1:3000
@@ -13,7 +13,7 @@
  * 所以这里统一带一个 Chrome UA。
  */
 
-const TARGET = process.argv[2] || 'https://cf-target.850183221.workers.dev';
+const TARGET = process.argv[2] || 'https://ts-a.kyuhou.org';
 const SOLVER = process.argv[3] || 'http://127.0.0.1:3000';
 const API_KEY = process.argv[4] || '';
 const SITEKEY = process.env.SITEKEY || '1x00000000000000000000AA';

@@ -505,7 +505,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
   `[IUAM] clicked widget at (x,y)`；请求层会打 timeout 来源、代理来源。
 - `/health`：看 `capacity/available/active`，确认并发是否打满。
 - `tools/`：历史测试脚本与实测矩阵（`tools/test-sites/`）、`verify-clearance.mjs` 等。
-- `worker/`：一个可部署的测试靶站（Turnstile 校验 + 签名 cookie + clearance 检查）+ `/api/cf`
+- `tools/test-sites/`：可部署的测试靶站（Turnstile 校验 + 签名 cookie + clearance 检查端点）
   回显 CF 看到的请求画像（ASN/colo/TLS），便于对比不同出口。
 - `docs/turnstile-investigation.md`：**遇到"过不去"先按里面第 8 节的排查顺序走**，别从零试。
 
@@ -535,34 +535,35 @@ curl -s -X POST "http://127.0.0.1:3000/cf_clearance" -H "x-api-key: k" -H "Conte
 
 | 目录 | 是什么 | 用来回答 |
 |---|---|---|
-| `worker/` | **cf-target**：Turnstile 校验 + 签名放行 cookie + **cf_clearance 检查端点** | 「solver 交回来的 token / clearance 到底是不是真的能用」 |
-| `tools/test-sites/` | **site-a / site-b**：纯 Turnstile 靶站（同一份 `worker.js`，靠环境变量分化） | 「打桩对**真 sitekey** 能不能出 token；action / cData 影响哪一步」 |
+| `tools/test-sites/site-a` | **非交互（non-interactive）**靶站，无 action / 无 cData，服务端不校验 | 「打桩对**真 sitekey** 能不能出 token；action / cData 影响哪一步」 |
+| `tools/test-sites/site-b` | **managed（可交互）**靶站，带 `action/cData` 且服务端强校验 | managed 挂件是不是必须点、action/cData 在哪一层生效 |
 
-> 两者部署方式相同（wrangler），区别：`worker/` 侧重 **clearance 有效性反查**，
-> `tools/test-sites/` 侧重 **桩模式 token 与 action/cData 矩阵**。
+> 2026-12-08 起**不再单独维护一套 worker 靶站**（原 `worker/` 的 cf-target 已退休）：
+> cf-target 里那些只读观测端点（`/api/session`、`/api/clearance`、`/api/clearance-check`、
+> `/api/protected`、`target_pass` 签名 cookie）已经**并进 `tools/test-sites/worker.js`**，
+> 两站共用一份代码，靠环境变量分化。
 
-### 15.1 部署 `worker/`（cf-target，验 clearance 用）
+### 15.1 部署（两站同一套流程）
 
 ```bash
-cd worker
+cd tools/test-sites/site-a
 npx wrangler login            # 首次
-npx wrangler deploy           # 部署到 cf-target.<你的子域>.workers.dev
+npx wrangler secret put TURNSTILE_SECRET   # 该 sitekey 的 secret
+npx wrangler deploy           # 同时部署 workers.dev 子域 + 自定义域（见下）
 ```
 
-默认用 Cloudflare **官方测试密钥**（siteverify 永远通过），所以不注册 widget 也能跑通全链路：
+`wrangler.toml` 里已经写好自定义域（`custom_domain = true` 会自动建 DNS 记录与证书）：
 
-- sitekey `1x00000000000000000000AA`
-- secret  `1x0000000000000000000000000000000AA`
+| 站 | 自定义域 | sitekey | 模式 |
+| --- | --- | --- | --- |
+| A | `https://ts-a.kyuhou.org` | `0x4AAAAAAGg8trPhRqBSgTLj` | non-interactive |
+| B | `https://ts-b.kyuhou.org` | `0x4AAAAAAGg8t0iSYSdezuny` | managed |
 
-换成自己的 widget：
+**为什么要自定义域**：`*.workers.dev` 是 Cloudflare 共享域，**加不了 WAF 规则**；只有挂到
+自己 zone 上，才能给该域名加「Managed Challenge」得到真实的**前置整页挑战**。两条规则都加好后，
+就同时具备「非交互 / managed × 有无前置挑战」四种组合的测试能力。
 
-```bash
-npx wrangler secret put TURNSTILE_SECRET   # 你的 secret
-npx wrangler secret put COOKIE_SECRET      # 给 target_pass 签名（强烈建议）
-# 再把 wrangler.jsonc 里的 TURNSTILE_SITEKEY 改成你的 sitekey，然后 npx wrangler deploy
-```
-
-关键端点（详见 `worker/README.md`）：
+关键端点（两站都有）：
 
 | 端点 | 作用 |
 |---|---|
@@ -606,7 +607,7 @@ curl -s "http://127.0.0.1:3000/turnstile?url=https://<靶站>.workers.dev/&sitek
   -H "x-api-key: $API_KEY"
 # 拿到 token 后 POST /api/verify，再把 Set-Cookie 带上访问 /api/protected 应为 200
 # 或用一键脚本：
-node worker/tools/e2e.mjs https://<靶站>.workers.dev http://127.0.0.1:3000 $API_KEY
+node tools/test-sites/e2e.mjs https://ts-a.kyuhou.org http://127.0.0.1:3000 $API_KEY
 ```
 
 **B) 测 cf_clearance（必须挂在「自己的域名」上并开 WAF 挑战）**
@@ -619,16 +620,17 @@ node worker/tools/e2e.mjs https://<靶站>.workers.dev http://127.0.0.1:3000 $AP
 
 ```bash
 # solver 现场解 clearance，再用【同一出口 + 同一 UA】反查
-node worker/tools/verify-clearance.mjs https://target.example.com http://127.0.0.1:3000 $API_KEY "socks5://..."
+node tools/test-sites/verify-clearance.mjs https://ts-a.kyuhou.org http://127.0.0.1:3000 $API_KEY "socks5://..."
 ```
 
 判定：`ok: true`（200 且无 `cf-mitigated`）+ 不带 cookie 返回 403 挑战 ⇒ **clearance 真实有效**。
 若 `cf_mitigated: "challenge"` ⇒ 假 cookie / 已失效 / **重放端出口或 UA 与出题不一致**。
 
-> 本仓库线上验收站是 `https://t.kyuhou.org`（就是这套 worker 挂在自定义域上 + WAF 挑战），
-> `docs/turnstile-investigation.md` §17 的那些实测数据就是在它上面跑的。
+> 线上验收站现在是 `https://ts-a.kyuhou.org`（非交互）与 `https://ts-b.kyuhou.org`（managed），
+> 两者都挂在 `kyuhou.org` 上并加了 WAF Managed Challenge。`docs/turnstile-investigation.md`
+> §17 / §19 的实测数据来自历史靶站 `t.kyuhou.org`（已退休，结论不受影响）。
 
-### 15.4 三个坑（都已写进 `worker/README.md`）
+### 15.4 三个坑（都已写进 `tools/test-sites/README.md`）
 
 1. **`error code: 1010`**：workers.dev 开了浏览器完整性检查，`curl`/`python` 默认 UA 打
    `/api/verify` 会被直接拦。**带浏览器 UA** 即可（`-A "Mozilla/5.0 ... Chrome/158..."`）。

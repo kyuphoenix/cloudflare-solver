@@ -8,6 +8,12 @@
  *   GET  /            带 Turnstile 挂件的落地页（显式 render，参数全部来自 env）
  *   POST /verify      拿 token 调 siteverify，并按配置校验 action / cdata
  *   GET  /api/config  返回非敏感配置（sitekey / action / cdata / 期望值），供测试脚本对齐
+ *   GET  /api/session    当前会话：target_pass 是否成立、cf_clearance 在不在、ip/colo/ua
+ *   GET  /api/clearance  回显收到的 cf_clearance（长度 + sha256 前 16 字节，不泄露整串）
+ *   GET  /api/clearance-check?target=&cookie=
+ *                        反查：带（或指定）cf_clearance 去请求一个外部 target，报告 cf-mitigated。
+ *                        Worker 不能 fetch 自己所在的 zone（1042），target 必须是外部地址。
+ *   GET  /api/protected  必须 /verify 拿到 target_pass 才返回的业务数据
  *   GET  /health      存活探针
  *
  * 关键设计：/verify 会把 siteverify 的**原始返回**一并回传。
@@ -171,11 +177,64 @@ async function verifyToken(cfg, token, ip) {
   return { ok: accepted, siteverify: raw, actionMatch, cdataMatch, expected: { action: cfg.action, cdata: cfg.cdata } };
 }
 
-function json(data, status) {
+function json(data, status, extraHeaders) {
   return new Response(JSON.stringify(data, null, 2), {
     status: status || 200,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...(extraHeaders || {}),
+    },
   });
+}
+
+/* ------------------------------------------------ clearance / pass 相关工具 */
+
+function cookieSecret(env) {
+  return env.COOKIE_SECRET || 'ts-site-dev-secret-change-me';
+}
+
+async function verifyPass(request, secret) {
+  const raw = getCookie(request, 'target_pass');
+  if (!raw) return false;
+  const [expStr, sig] = raw.split('.');
+  const exp = Number(expStr);
+  if (!exp || exp < Math.floor(Date.now() / 1000)) return false;
+  return timingSafeEqual(sig || '', await hmacHex(secret, `pass.${exp}`));
+}
+
+function getCookie(request, name) {
+  const header = request.headers.get('cookie') || '';
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx < 0) continue;
+    if (part.slice(0, idx).trim() === name) return part.slice(idx + 1).trim();
+  }
+  return null;
+}
+
+async function hmacHex(secret, message) {
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+  return toHex(sig);
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return toHex(digest);
+}
+
+function toHex(buffer) {
+  return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
 }
 
 export default {
@@ -196,6 +255,62 @@ export default {
         action: cfg.action, cdata: cfg.cdata,
         enforceAction: cfg.enforceAction, enforceCdata: cfg.enforceCdata,
       });
+    }
+
+    if (url.pathname === '/api/session') {
+      const passed = await verifyPass(request, cookieSecret(env));
+      const clearance = getCookie(request, 'cf_clearance');
+      return json({
+        passed,
+        name: cfg.name,
+        tag: cfg.tag,
+        cf_clearance: clearance ? { present: true, length: clearance.length } : { present: false },
+        ip, colo: request.cf?.colo || null,
+        ua: request.headers.get('user-agent') || null,
+        ts: Date.now(),
+      });
+    }
+
+    if (url.pathname === '/api/clearance') {
+      const value = getCookie(request, 'cf_clearance');
+      if (!value) return json({ present: false, cf_clearance: null });
+      return json({
+        present: true, length: value.length,
+        sha256_16: (await sha256Hex(value)).slice(0, 32),
+        ip, colo: request.cf?.colo || null, ts: Date.now(),
+      });
+    }
+
+    if (url.pathname === '/api/clearance-check') {
+      const target = url.searchParams.get('target') || env.CHECK_TARGET || '';
+      const override = url.searchParams.get('cookie');
+      if (!target) {
+        return json({
+          ok: false, reason: 'need-target',
+          hint: '传 ?target=https://某个CF保护的外部地址（不能是本站，Worker 自请求会 1042）',
+        }, 400);
+      }
+      const headers = {};
+      if (override) headers.cookie = `cf_clearance=${override}`;
+      try {
+        const r = await fetch(target, { headers, cf: { cacheTtl: 0 } });
+        const mitigated = r.headers.get('cf-mitigated');
+        const body = (await r.text()).slice(0, 200);
+        return json({
+          ok: r.status === 200 && !mitigated, probed_url: target,
+          status: r.status, cf_mitigated: mitigated, body,
+          used_cookie: override ? 'overridden' : 'current-request', ts: Date.now(),
+        });
+      } catch (err) {
+        return json({ ok: false, error: String(err) }, 502);
+      }
+    }
+
+    if (url.pathname === '/api/protected') {
+      if (!(await verifyPass(request, cookieSecret(env)))) {
+        return json({ ok: false, reason: 'not-verified' }, 403);
+      }
+      return json({ ok: true, tag: cfg.tag, ip, ts: Date.now() });
     }
 
     if (url.pathname === '/verify') {
@@ -221,6 +336,14 @@ export default {
           action: result.siteverify.action, cdata: result.siteverify.cdata,
           hostname: result.siteverify.hostname, codes: result.siteverify['error-codes'],
         }));
+        if (result.ok) {
+          const ttl = 30 * 60;
+          const exp = Math.floor(Date.now() / 1000) + ttl;
+          const sig = await hmacHex(cookieSecret(env), `pass.${exp}`);
+          return json(result, 200, {
+            'set-cookie': `target_pass=${exp}.${sig}; Path=/; Max-Age=${ttl}; HttpOnly; Secure; SameSite=Lax`,
+          });
+        }
         return json(result);
       } catch (err) {
         return json({ ok: false, error: 'siteverify 请求失败: ' + err.message }, 502);

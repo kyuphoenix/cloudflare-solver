@@ -17,6 +17,18 @@
 name = "ts-test-b"
 main = "../worker.js"
 compatibility_date = "2024-09-23"
+# 自定义域和 workers.dev 同时保留：前者用来测 WAF，后者用来测纯挂件
+workers_dev = true
+
+# ---- 自定义域（给 WAF 挑战用）------------------------------------------------
+# *.workers.dev 是 Cloudflare 的共享域，**加不了 WAF 规则**；要做「前置整页挑战」必须挂到
+# 自己 zone 的自定义域上。custom_domain = true 会自动建 DNS 记录与证书。
+# 部署后在 Cloudflare 面板给 ts-b.kyuhou.org 加一条 Managed Challenge（或 WAF 自定义规则 →
+# 人机校验），就得到「前置 cf_clearance + Turnstile 挂件」的双条件靶站。
+[[routes]]
+pattern = "ts-b.kyuhou.org"
+zone_name = "kyuhou.org"
+custom_domain = true
 
 [vars]
 SITE_NAME = "Turnstile Test B (action + cdata bound)"

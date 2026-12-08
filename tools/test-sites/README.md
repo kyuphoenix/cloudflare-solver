@@ -17,6 +17,10 @@
 | `POST /verify` | 调 `siteverify`，按配置比对 `action` / `cdata`，**把 siteverify 原始返回一并回传** |
 | `GET /api/config` | 返回非敏感配置（sitekey / 期望的 action / cdata），测试脚本用它对齐 |
 | `GET /health` | 存活探针 |
+| `GET /api/session` | 会话状态：`target_pass` 是否成立、`cf_clearance` 在不在、`ip` / `colo` / `ua` |
+| `GET /api/clearance` | 回显收到的 `cf_clearance`（长度 + sha256 前 16 字节，不泄露整串） |
+| `GET /api/clearance-check?target=&cookie=` | 反查：带（或指定）cookie 去请求**外部** target，报告 `cf-mitigated`（不能是本站，Worker 自请求会 1042） |
+| `GET /api/protected` | 必须 `/verify` 拿到 `target_pass` 才返回的业务数据 |
 
 `/verify` 返回里 `ok` 与 `siteverify` 是分开的，这是关键：
 
@@ -56,11 +60,50 @@ npx wrangler deploy
 npx wrangler secret put TURNSTILE_SECRET
 ```
 
+### 自定义域 + WAF 前置挑战（测 clearance 必须）
+
+`*.workers.dev` 是 **Cloudflare 共享域，加不了 WAF 规则**。要做「前置整页挑战」，
+必须把同一个 Worker 挂到自己的 zone 上 —— `wrangler.toml` 里已经写好了：
+
+```toml
+[[routes]]
+pattern = "ts-a.kyuhou.org"
+zone_name = "kyuhou.org"
+custom_domain = true     # 自动建 DNS 记录与证书
+```
+
+部署完再在面板加规则（wrangler 管不到 WAF）：
+
+1. `kyuhou.org` zone → **Security → WAF → Custom rules**（或 Security Rules）
+2. 表达式 `http.host eq "ts-a.kyuhou.org"`（B 站同理），动作选 **Managed Challenge**
+3. 想方便调试 `/verify`，可在同一条规则里加 `and not http.request.uri.path contains "/api/"`
+
+**⚠️ 必做的一步（否则打不出 token）**：把自定义域加进对应 widget 的 **Domains**。
+Turnstile 的 sitekey 是**按域名白名单**签发的，只写 workers.dev 子域时，从自定义域发起的
+widget 请求会被拒 —— 现象是桩模式打码一直等到超时（`websocket read timed out`），非常像
+“CF 风控”。命令行改（需要 `challenge-widgets.write` 权限）：
+
+```bash
+# 读出 account id：npx wrangler whoami
+# 再把自定义域加进去（保留原有 workers.dev 子域）
+curl -X PUT "https://api.cloudflare.com/client/v4/accounts/<ACCT>/challenges/widgets/0x4AAAAAAGg8trPhRqBSgTLj"   -H "Authorization: Bearer <OAUTH_TOKEN>" -H "Content-Type: application/json"   -d '{"domains":["ts-test-a.850183221.workers.dev","ts-a.kyuhou.org"]}'
+```
+
+这样四种组合就齐了：
+
+| 站 | 挂件模式 | 前置 WAF |
+| --- | --- | --- |
+| `ts-a.kyuhou.org` | non-interactive | ✓（加了规则之后） |
+| `ts-b.kyuhou.org` | managed | ✓（加了规则之后） |
+
 验证：
 
 ```bash
-curl -s https://ts-test-a.<子域>.workers.dev/api/config
-curl -s https://ts-test-a.<子域>.workers.dev/health
+# 没加 WAF 规则时应是 200 直通
+curl -s https://ts-a.kyuhou.org/api/config
+curl -s https://ts-a.kyuhou.org/health
+# 加了规则后应变成 403 + cf-mitigated: challenge
+curl -sI https://ts-a.kyuhou.org/ | head -8
 ```
 
 ## 环境变量
@@ -115,10 +158,14 @@ JSON.stringify(window.__tsEvents)
 
 ## 已部署实例（2026-12-05）
 
-| 站 | URL | sitekey | 模式 |
-| --- | --- | --- | --- |
-| A | https://ts-test-a.850183221.workers.dev | `0x4AAAAAAGg8trPhRqBSgTLj` | non-interactive |
-| B | https://ts-test-b.850183221.workers.dev | `0x4AAAAAAGg8t0iSYSdezuny` | managed |
+| 站 | workers.dev | 自定义域（加 WAF 用） | sitekey | 模式 |
+| --- | --- | --- | --- | --- |
+| A | https://ts-test-a.850183221.workers.dev | https://ts-a.kyuhou.org | `0x4AAAAAAGg8trPhRqBSgTLj` | non-interactive |
+| B | https://ts-test-b.850183221.workers.dev | https://ts-b.kyuhou.org | `0x4AAAAAAGg8t0iSYSdezuny` | managed |
+
+> 2026-12-08：原 `worker/`（cf-target，`t.kyuhou.org`）已退休，它的 clearance 观测端点
+> 已并入本目录的 `worker.js`，两站共用。配套脚本也搬到了本目录：
+> `e2e.mjs`（端到端）、`verify-clearance.mjs`（clearance 重放验收）。
 
 两个 widget 是通过 Cloudflare API（`challenges/widgets`）建的，secret 已用
 `wrangler secret put` 写入，**不在仓库里**（本地副本在 `.tsw/`，已 gitignore）。
@@ -141,8 +188,8 @@ B 站证明 action / cData 会原样回传到 siteverify 并可与期望值比�
 
 ```bash
 # 部署自检（含 secret 配对判断）
-node tools/test-sites/check.mjs https://ts-test-a.850183221.workers.dev
-node tools/test-sites/check.mjs https://ts-test-b.850183221.workers.dev
+node tools/test-sites/check.mjs https://ts-a.kyuhou.org
+node tools/test-sites/check.mjs https://ts-b.kyuhou.org
 
 # 端到端：真浏览器拿 token + 调 /verify（WSL，headed）
 bash tools/events-run.sh

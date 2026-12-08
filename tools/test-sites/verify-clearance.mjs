@@ -4,7 +4,7 @@
  * 带着 clearance 打靶站，看 CF 是否放行。
  *
  * 用法：
- *   node worker/tools/verify-clearance.mjs [TARGET] [SOLVER] [API_KEY] [PROXY]
+ *   node tools/test-sites/verify-clearance.mjs [TARGET] [SOLVER] [API_KEY] [PROXY]
  *
  *   TARGET  默认 https://t.kyuhou.org
  *   SOLVER  默认 http://127.0.0.1:3000
@@ -15,7 +15,7 @@
  *   ✅ /api/clearance 带 cookie 返回 200 JSON、且不带 cookie 返回 403 挑战
  *      => clearance 真实有效，可复用
  */
-const TARGET = process.argv[2] || 'https://t.kyuhou.org';
+const TARGET = process.argv[2] || 'https://ts-a.kyuhou.org';
 const SOLVER = process.argv[3] || 'http://127.0.0.1:3000';
 const API_KEY = process.argv[4] || '';
 const PROXY = process.argv[5] || '';
