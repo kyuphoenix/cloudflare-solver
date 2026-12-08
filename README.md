@@ -157,7 +157,5 @@ docker pull ghcr.io/kyuphoenix/cloudflare-solver:latest
 | [`docs/turnstile-investigation.md`](docs/turnstile-investigation.md) | 攻坚记录：每个坑的根因与解法、已知限制 |
 | [`tools/test-sites/README.md`](tools/test-sites/README.md) | 靶站部署与实验矩阵 |
 
-## 许可
-
-MIT，见 LICENSE。本项目基于 [B00H0O/cloudflare-solver](https://github.com/B00H0O/cloudflare-solver)
-修改（多架构 ARM 构建 + 接口鉴权）。
+## 社区
+### [LINUX DO](https://linux.do/)
