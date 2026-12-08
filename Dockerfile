@@ -34,6 +34,13 @@ FROM debian:bookworm-slim
 
 ARG TARGETARCH
 
+# 系统依赖：装完立刻在同一层里做「精简」。
+#
+# 为什么必须在同一个 RUN 里：分层文件系统下，后一层删掉的文件仍然留在前一层，
+# 镜像体积一点都不会小。所以删除动作必须和 apt install 合并。
+#
+# 删掉的都是实测「跑完一次 Turnstile + IUAM 双求解后，从未被任何进程映射过」的东西
+# （用 /proc/<pid>/maps 反查 dpkg -S，详见提交信息）。实测 amd64：rootfs 825 MB → 525 MB。
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl unzip ca-certificates fonts-liberation \
     libnss3 libnspr4 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 libcups2 libdrm2 \
@@ -41,6 +48,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libcairo2 libasound2 libxshmfence1 libx11-xcb1 libxkbcommon0 \
     xvfb libx11-6 libxext6 libxrender1 libxtst6 libxi6 libxss1 libxcursor1 libxinerama1 \
     libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri \
+    && if [ "${TARGETARCH:-$(dpkg --print-architecture)}" != "arm" ]; then \
+         # Mesa(llvmpipe) + libLLVM：约 137 MB。删掉后 Chrome 退回自带的 \
+         # libvk_swiftshader.so 做软件 GL —— 实测打码通过率不受影响。\
+         # 注意：不能顺带删 xvfb/libgl1/libglx0/libdrm/libgbm，Xvfb 和 Chrome 都要它们。\
+         rm -f /usr/lib/*/libLLVM-*.so* /usr/lib/*/dri/*.so /usr/lib/*/libGLX_mesa.so.*; \
+         # 系统 ICU（约 35 MB）：Chrome 用自带的 icudtl.dat，不碰系统的。\
+         rm -f /usr/lib/*/libicudata.so.* /usr/lib/*/libicui18n.so.* /usr/lib/*/libicuuc.so.*; \
+         # libz3（约 23 MB）+ apt/db/xml2/sepol/ext2fs：运行时从不加载。\
+         rm -f /usr/lib/*/libz3.so.* /usr/lib/*/libapt-pkg.so.* /usr/lib/*/libapt-private.so.* \
+               /usr/lib/*/libdb-5.3.so /usr/lib/*/libxml2.so.* /usr/lib/*/libsepol.so.* /usr/lib/*/libext2fs.so.*; \
+         # perl / Xaw / Xt / brotlienc / zoneinfo / doc：入口脚本、curl、Chrome 都不用。\
+         rm -rf /usr/share/perl /usr/share/perl5 /usr/lib/*/perl-base /usr/lib/*/perl /usr/lib/*/perl5 \
+                /usr/bin/perl* /usr/share/bash-completion /usr/share/common-licenses /usr/share/libthai \
+                /usr/share/zoneinfo /usr/share/doc /usr/share/man; \
+         rm -f /usr/lib/*/libbrotlienc.so.* /usr/lib/*/libXaw7.so.* /usr/lib/*/libXt.so.* \
+               /usr/bin/openssl /usr/bin/localedef /usr/bin/lsblk /usr/bin/c_rehash; \
+         rm -rf /var/lib/apt /var/cache/apt /var/log/*; \
+         # 必须保留：/usr/share/X11/xkb（删了 Xvfb 直接 Fatal）、/usr/share/fonts、\
+         # libnss3/libnspr4、libgl1/libglx0、libdrm/libgbm、chrome_crashpad_handler（删了 Chrome 起不来）。\
+       fi \
     && rm -rf /var/lib/apt/lists/*
 
 # 有头（headed）模式所需：xvfb 提供虚拟 X server，其余是 Chrome 的 X/GL 依赖。
@@ -97,6 +124,13 @@ RUN set -eux; \
       ln -sfn "$real" /opt/chrome/chrome; \
     fi; \
     ln -sfn /opt/chrome/chrome /usr/local/bin/chrome; \
+    # Chrome 自带的多余资源（约 72 MB）：语言包只留 en-US/en-GB，\
+    # 删掉 WidevineCdm（DRM，用不到）和 2x 资源包。\
+    # 不能删 chrome_crashpad_handler：删了 Chrome 直接起不来（实测）。\
+    if [ -d /opt/chrome/locales ]; then \
+      find /opt/chrome/locales -type f ! -name 'en-US.pak' ! -name 'en-GB.pak' -delete; \
+    fi; \
+    rm -rf /opt/chrome/WidevineCdm /opt/chrome/chrome_200_percent.pak; \
     magic="$(od -An -t x1 -N 4 /opt/chrome/chrome | tr -d ' \n')"; \
     test "$magic" = "7f454c46"; \
     machine="$(od -An -t u2 -j 18 -N 2 /opt/chrome/chrome | tr -d ' \n')"; \
