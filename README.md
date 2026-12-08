@@ -135,6 +135,21 @@ docker run -d -p 407:407 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudflare
 用 compose 时无需再写 `build`，`docker-compose.yml` 已经是拉镜像的形态：
 `docker compose pull && docker compose up -d` 即可更新。
 
+#### 镜像里都是什么（arm64 实测，压缩后 ≈ 1.2 GB）
+
+| 内容 | 大小 | 说明 |
+|------|------|------|
+| `/opt/chrome` | **410 MB** | Chrome for Testing（`chrome` 本体 286 MB + locales 51 MB + resources.pak 22 MB + WidevineCdm 20 MB + swiftshader 17 MB + icudtl 11 MB） |
+| `/usr/lib`（含 `/usr/lib/aarch64-linux-gnu`） | **281 MB** | 几乎全是 Chrome 的运行依赖：X11 / GTK / NSS / Mesa GL / 字体等 |
+| `/app/sing-box` | 73 MB | **仅 WARP 出口用**（Go + gVisor 网络栈 + QUIC 相关）。不设 `WARP=1` 永远不会被启动 |
+| `/usr/bin` + `/usr/share` | 51 MB | Xvfb、curl、terminfo 等 |
+| `/app/turnstile-solver` | 1 MB | 本程序本体（Rust，`strip` + `lto`） |
+
+所以体积**主要就是浏览器**：Chrome 本体 + 它依赖的系统库 ≈ 690 MB（约 83%），
+程序本体只占 1 MB，WARP 占 73 MB（约 9%）。
+如果只是不想要 WARP：删掉 `Dockerfile` 里那段 `SING_BOX_VERSION` 的 `RUN` 即可，
+镜像会回落约 73 MB（rootfs）；想再缩只能换更小的浏览器（如 distro chromium，但版本/指纹会更差）。
+
 ## API
 
 求解是**异步**的：提交任务立即拿到 `taskId`，再轮询 `/result` 取结果。
@@ -411,7 +426,7 @@ docker compose run --rm -e WARP=1 -p 407:407 solver
 
 `exit_ip` 是 `104.x` / `172.6x` 这类 Cloudflare 地址就说明出口真的是 WARP 了。
 
-> 代价：镜像里多带一个 sing-box（约 +40~60 MB），启动多几秒做注册/握手。
+> 代价：镜像里多带一个 sing-box（二进制约 73 MB，arm64 实测），启动多几秒做注册/握手。
 > 不设 `WARP=1` 时它完全不会被启动。
 
 ## 扩容

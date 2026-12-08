@@ -121,7 +121,8 @@ RUN chmod +x /app/entrypoint.sh
 # WARP 出口需要 sing-box：它把 WireGuard 协议转换成本地 HTTP/SOCKS5 代理（用户态 gVisor
 # 网络栈），所以容器**不需要 TUN 网卡、也不需要 NET_ADMIN**。
 # 只有 WARP=1 时才会被拉起；不启用就只是一个静静躺在镜像里的二进制。
-# 升版本改 SING_BOX_VERSION 即可；镜像体积会增加约 40-60 MB。
+# 升版本改 SING_BOX_VERSION 即可。体积：sing-box 二进制约 73 MB（arm64 实测），
+# 整镜像 sizeof 约 +100 MB —— 相比 Chrome（410 MB + 281 MB 依赖）完全不是大头。
 ARG SING_BOX_VERSION=1.14.8
 RUN set -eux; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
