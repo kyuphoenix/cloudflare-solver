@@ -2,8 +2,7 @@
 
 Cloudflare Solver 的 HTTP 接口。求解是**异步**的：提交任务立即拿到 `taskId`，再轮询 `/result` 取结果。
 
-> 当前实现只覆盖 **Cloudflare 打码**（Turnstile token / cf_clearance）。
-> reCAPTCHA **未实现**（见文末「未实现的部分」）。
+> 当前实现只覆盖 **Cloudflare 打码**：Turnstile token 与 cf_clearance。
 
 ## 接口地址
 
@@ -255,8 +254,7 @@ curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_K
 
 ## 未实现的部分
 
-以下在目标文档里存在，但**当前实现没有**：
-
-- **reCAPTCHA v3 / Enterprise**：无 `/recaptcha_v3`、`/recaptcha_enterprise` 端点。
-- **前置 Cloudflare 验证 + 组合求解**：`/turnstile` 遇到整页 CF 验证时不会自动先取 clearance，
-  请改用 `/cf_clearance`，或自行先取 clearance 再提交。
+- **前置 Cloudflare 验证 + 组合求解**：`/turnstile` 不会自动先取 clearance。如果目标站有整页
+  挑战（响应头 `cf-mitigated: challenge`、正文 `Just a moment...`），桩模式下 token 仍然打得出，
+  但你去**提交**时会先被 WAF 403 挡住 —— 需要先用 `/cf_clearance` 取 cookie，并且**用同一个出口
+  重放**（clearance 绑定出口 IP + UA，换出口立即 403；token 本身不绑 IP 也不绑 clearance）。

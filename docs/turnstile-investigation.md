@@ -17,6 +17,10 @@
 | **打桩能过，但必须「桌面 profile + 极简旗标 + 关掉 UA/headers/指纹」** | 靶站 A：**3/3，3.1-3.9s**，`/verify` 全 true |
 | **真页面模式覆盖交互型挂件** | 靶站 A 3/3（4.3s）、B 2/2（16.7s） |
 | **cuttly 的打桩数字已不可信** | 探针通过率在同一会话内 1/2 → 0/4（`bodyLen` 退回 259） |
+| **token 不绑 IP、不绑 clearance，但一次性** | A 出口解、B 出口提交仍 `success:true`；复用报 `timeout-or-duplicate` |
+| **clearance 强绑 IP/UA/浏览器栈** | 同出口重放 200，换出口同 cookie 仍 403 |
+| **桩模式对「前置 cf_clearance」免疫** | 前置 WAF 的站桩模式下 5.0s 出真 token；real 模式才报 `no widget` |
+| **`https://` 上游是真 TLS 代理** | `-x http://` 秒断、`-x https://` 200；桥内已用 rustls 支持 |
 
 ---
 
@@ -875,3 +879,168 @@ POST https://solver.kyuhou.org/cf_clearance
 2. **重放必须和出题同一个出口**：同一个 clearance，换出口立刻 403。
 3. 顺带发现：公网入口在 Cloudflare 后面，**用 python `urllib` 调 API 会被 CF 403**
    （curl 同一个请求 200 正常）—— 客户端用 curl / curl_cffi / fetch（带正常浏览器头）更稳。
+
+---
+
+## 18. HTTPS（TLS）代理在桥里的支持（2026-12-08）
+
+### 18.1 现象
+
+一条干净的「脏代理」（高风险 IP，TLS 端口）在**宿主机** `curl -x` 能通，程序里却稳定报
+`代理不可用`；日志：
+
+```
+[Solve] 代理探活失败(proxy connection closed before headers)
+[13:37] | FAIL | 代理不可用: proxy connection closed before headers
+```
+
+### 18.2 根因（两层，必须分开看）
+
+1. **那条代理本身是 HTTPS(TLS) 代理**，不是明文 HTTP 代理。同一台机器、同一容器内实测：
+
+   | 用法 | 结果 |
+   | --- | --- |
+   | `curl -x http://host:7155` | `code=000`，0.04s 被断（`Proxy CONNECT aborted`） |
+   | `curl -x https://host:7155` | **`code=200`**，3.0s |
+
+   它要求**先与代理本身做 TLS 握手**，再在 TLS 通道里发 `CONNECT`。
+
+2. **程序把 `https://` 当 `http://` 用**。`connect_to_target` 里
+   `"http" | "https" => connect_via_http_proxy(...)`，而 `connect_via_http_proxy` 是
+   裸 `TcpStream` + 明文 `CONNECT`，没有任何 TLS 实现。所以探活必然秒断 → 请求还没进浏览器就被拒。
+
+### 18.3 修法
+
+- 引入 `rustls`（ring 后端，避开 aws-lc 的 cmake/nasm）+ `webpki-roots`（内置 Mozilla 根证书）；
+- 新增 `Conn { Plain(TcpStream), Tls(StreamOwned<ClientConnection, TcpStream>) }`，
+  桥的收发、`CONNECT` 握手、探活统一按 `Read + Write` 处理；
+- `connect_plain_upstream()`：`https` 上游先 TLS 握手（超时先设在裸 socket 上），再发 `CONNECT`；
+- `tunnel()` 分派：
+  - 明文上游 → 原实现（两线程对拷，零改动）；
+  - TLS 上游 → **单线程非阻塞轮询**（rustls 连接对象不能拆成读写两半；每轮推进
+    socket→TLS、客户端→TLS、TLS→socket、TLS→客户端四件事，空闲 1ms 睡眠，避免半双工死锁）；
+- `PROXY_TLS_INSECURE=1` 可关闭代理证书校验（脏代理常自签）。
+
+### 18.4 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| WSL amd64，`MAX_BROWSERS=2`（代理浏览器） | `代理探活通过 exit_ip=82.22.105.83` → `status=ready` + 真 clearance |
+| 甲骨文 arm64，`MAX_BROWSERS=2` | ready **19.0s**，`cf_clearance` ✓，出口 = 该脏代理 IP |
+| 甲骨文 arm64，`MAX_BROWSERS=1`（串行，同一个桥） | ready **20.0s**，同一 IP ✓ |
+| 回归：明文 `http://` 代理 / 无代理直连 / WARP | 全部 ready（27.1s / 15.0s / 15.0s） |
+
+### 18.5 教训：探活必须真的取到出口 IP
+
+同一批实验里还暴露了一个更隐蔽的坑：`probe_proxy` 的兜底分支只验证「`CONNECT` 隧道建立」，
+而**死隧道**（WireGuard 握手没人应答）同样能秒回 `200 Connection established` —— 于是把一个
+坏出口判成好的。修法是新增 `probe_proxy_strict`：过隧道发一条明文 HTTP，**必须拿回出口 IP**
+才算通（`api.ipify.org` / `icanhazip.com` / `ifconfig.me` 任一成功）。这条现在用于 WARP 启动自检。
+
+---
+
+## 19. 前置 cf_clearance 校验 与 Turnstile token 的绑定关系（2026-12-08 决定性实验）
+
+这一节的结论直接决定「打桩拿到的 token 到底能不能用」。
+
+### 19.1 WAF 整页挑战的 HTTP 特征（可稳定探测）
+
+直连被挑战的站点，抓包：
+
+```
+HTTP/2 403
+cf-mitigated: challenge            ← 最硬的判据（值 = challenge 才可解；block 是硬拦）
+server: cloudflare
+```
+
+body（约 4.9 KB）稳定含：`<title>Just a moment...</title>`、`challenge-platform`、
+`Enable JavaScript and cookies`。
+
+### 19.2 桩模式对「前置挑战」是免疫的（所以不会有错误特征）
+
+默认桩模式下，`Fetch` 拦截把**顶层 document 换成我们自己的桩页**
+（`solver.rs` 的 `RouteState`：document → `fulfillRequest` 桩页；`api.js` → 缓存；
+`challenges.cloudflare.com` 其它 → 放行；其余全部 `failRequest`），目标站的 HTML 一次都不会下载。
+
+实测（`t.kyuhou.org`，站点前置 WAF 挑战 + `managed` 真 sitekey）：
+
+| 模式 | 结果 |
+| --- | --- |
+| 桩模式（默认） | **ready 5.0s**，拿到**真 token**（`1.sC2EmSfs…`），`/verify` → `success: true` |
+| 真页面模式 `TURNSTILE_PAGE_MODE=real` | 11.1s 后 `ERROR_CAPTCHA_UNSOLVABLE: real-page mode: no Turnstile widget on page` |
+
+结论：**桩模式下不会出现任何「需要代理 / 需要 clearance」的错误特征**；只有真页面模式才会以
+「页面上没有挂件」的形式暴露出来。想按错误特征自动切换，就必须改成**主动探测**目标 URL。
+
+### 19.3 clearance 是强绑定的（同出口才重放得通）
+
+| 步骤 | 出口 | 结果 |
+| --- | --- | --- |
+| 解 clearance（WARP） | `104.28.205.117` | ready 14.0s，`cf_clearance` 418 字符 |
+| 同出口 + 同 UA 重放首页 | `104.28.205.117` | **200**，2151 B，含 `data-sitekey=…` + `CF Target` |
+| 不带 cookie 重放 | 同上 | 403 `Just a moment...` |
+| 换出口（甲骨文本机 `129.146.103.60`）+ cookie 重放 | 不同 | **403**（同 UA、同 cookie 也不放行） |
+
+→ clearance 绑定**出口 IP + UA + 浏览器 TLS 栈**，裸 curl 换出口重放一律失败。
+
+### 19.4 token 不绑 IP、也不绑 clearance（决定性对照）
+
+设计：**token 在 A 出口解、提交发生在 B 出口**。
+
+- A（不带 WARP，直连）= `129.146.103.60` → `/turnstile` ready **5.0s**，730 字符真 token
+- B（`WARP=1`）= `104.28.205.117` → `/cf_clearance` ready 14.0s，拿 cookie
+- 在 B 里用 B 的 cookie 重放首页 → **200**（真网页，`CF Target`）
+- **在同一个重放会话里提交 A 解出的 token** → **`200 {"success": true}`**
+
+补充对照：
+
+| 提交方式 | 结果 |
+| --- | --- |
+| token 直接向 `cf-target.*.workers.dev` 提交（无 clearance、跨 IP） | `200 success: true` |
+| 同一 token 再提交一次 | `403 {"success": false, "error-codes": ["timeout-or-duplicate"]}` |
+| 不带 cookie 向**自定义域** `/api/verify` 提交 | `403` + HTML 挑战页（**WAF 挡在门外，请求没到 Worker**） |
+
+### 19.5 判读规矩：两种 403 必须分开
+
+| 现象 | 含义 |
+| --- | --- |
+| `403` + `text/html` + `Just a moment...` | **WAF 整页挑战**：请求没进业务代码，要 clearance / 换出口 |
+| `403` + JSON `{"success": false, "error-codes": [...]}` | **token 被 siteverify 拒**：`timeout-or-duplicate` = 已用过/过期；`invalid-input-response` = 假 token |
+
+### 19.6 结论
+
+| 断言 | 是否成立 | 依据 |
+| --- | --- | --- |
+| token 绑定 clearance | **不成立** | 无 clearance、跨 IP 提交仍 `success: true` |
+| token 绑定出口 IP | **不成立** | A 出口解、B 出口提交仍 `success: true` |
+| token 一次性 | **成立** | 复用 → `timeout-or-duplicate` |
+| clearance 绑定 IP/UA | **成立** | 换出口重放 403，同出口 200 |
+
+对产品的影响：
+
+1. 「先解 clearance 再打桩」的**必要性不是为了 token 有效性**，而是为了让调用方能**进站提交**
+   （WAF 在前，没有 clearance 连 `/api/verify` 都到不了）。
+2. 因此串行两阶段应输出 `token + cf_clearance(cookie 对象) + user_agent` 三件套，三者取自同一
+   context / 同一出口 / 同一 UA —— 保证 clearance 可用，而不是保证 token 可用。
+3. 前置挑战的检测**只能靠主动探测**（`cf-mitigated: challenge` / `Just a moment` /
+   `challenge-platform`），不能依赖打桩过程中的报错。
+
+---
+
+## 20. 同批运维侧变更（2026-12-08）
+
+- **默认端口 407 → 3000**（`main.rs`、`Dockerfile` EXPOSE/healthcheck、compose、文档全同步）；
+- **启动横幅去掉** `Cf Turnstile Solver v3.2 | By @B00H0 | t.me/HK407` 那行（ASCII 大字与
+  `Server:` 行保留）；
+- **镜像精简**：删的是「跑完一次 Turnstile + IUAM 双求解后从未被任何进程映射」的系统库，
+  rootfs **834 MB → 553 MB**（amd64 实测；Chrome 资源另删 ~72 MB）。删除动作必须与
+  `apt-get install` 同一个 `RUN`，否则被删文件仍留在上一层；
+  会直接坏的三项：`/usr/share/X11/xkb`（Xvfb 编译键位失败）、`chrome_crashpad_handler`（Chrome 起不来）、
+  `libnss3`/`libgl1`/`libdrm`/`gbm`；
+- **WARP 出口启动自检**：端口就绪 ≠ 隧道能用（复用账号时偶发 CF 侧旧会话未释放，现象是代理秒回
+  `CONNECT 200` 但所有连接 establishment 超时）。现在启动必须**探到真实流量**（取到出口 IP），
+  失败重启 sing-box，第 4 次换新账号重注册，5 次都不通 `exit(1)`；
+- **compose 示例改名** `docker-compose.example.yml`（拉取后先 `cp` 再启动，本地副本已入 `.gitignore`）；
+- **并发压测**（甲骨文 4 OCPU，单 WARP 出口，Turnstile）：串行 1 并发 **15.8/min**（3.7s/任务）；
+  单浏览器 4 并发 **28.5/min**（8.3s）；8 并发 25.3/min（18.2s）；16 并发 23.8/min（36.7s）。
+  即 **4 并发是这台机器的甜点**，再高只增延迟不增吞吐（CPU 打满，`cpu≈398%`、`mem≈2.2 GiB`）。
