@@ -46,19 +46,27 @@
 
 然后：
 
+仓库里只放**配置骨架**（`wrangler.example.toml`），真实的 `wrangler.toml` 已被 `.gitignore` 忽略：
+
 ```bash
 # A 站
 cd tools/test-sites/site-a
-# 编辑 wrangler.toml，把 TURNSTILE_SITEKEY 换成真的 sitekey
+cp wrangler.example.toml wrangler.toml
+# 编辑：TURNSTILE_SITEKEY 换成真 sitekey；[[routes]] 里的自定义域换成你自己的 zone
 npx wrangler deploy
 npx wrangler secret put TURNSTILE_SECRET     # 粘贴 Secret Key
+npx wrangler secret put COOKIE_SECRET        # 可选：给 target_pass 签名
 
 # B 站
 cd ../site-b
+cp wrangler.example.toml wrangler.toml
 # 同样替换 TURNSTILE_SITEKEY（建议单独建一个 key，方便区分）
 npx wrangler deploy
 npx wrangler secret put TURNSTILE_SECRET
 ```
+
+> `workers_dev = true` 与 `[[routes]] custom_domain` 可以同时在：前者用来测纯挂件，
+> 后者用来测「前置 WAF 挑战」。
 
 ### 自定义域 + WAF 前置挑战（测 clearance 必须）
 

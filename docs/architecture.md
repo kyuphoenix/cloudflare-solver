@@ -552,7 +552,8 @@ npx wrangler secret put TURNSTILE_SECRET   # 该 sitekey 的 secret
 npx wrangler deploy           # 同时部署 workers.dev 子域 + 自定义域（见下）
 ```
 
-`wrangler.toml` 里已经写好自定义域（`custom_domain = true` 会自动建 DNS 记录与证书）：
+`wrangler.toml`（从 `wrangler.example.toml` 复制，已被 gitignore）里已写好自定义域
+（`custom_domain = true` 会自动建 DNS 记录与证书）：
 
 | 站 | 自定义域 | sitekey | 模式 |
 | --- | --- | --- | --- |

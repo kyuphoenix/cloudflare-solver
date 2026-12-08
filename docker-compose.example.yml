@@ -4,180 +4,29 @@ services:
     # 想改成本地构建：把 image 换成 turnstile-solver，并取消下面 build 的注释。
     image: ghcr.io/kyuphoenix/cloudflare-solver:latest
     # build: .
-    #
+
     # 该镜像包已设为 Public，可直接 pull，无需 docker login。
-    # 更新到最新一次手动构建：docker compose pull && docker compose up -d
+    # 更新到最新一次构建：docker compose pull && docker compose up -d
     #
-    # 宿主机端口:容器端口。容器内端口由下面的 PORT 决定（默认 3000），
-    # 要换对外端口改左边即可，例如 "8080:3000"。
+    # 端口：左边是宿主机、右边是容器内端口。容器内端口由 .env 里的 PORT 决定（默认 3000）。
+    # 想换对外端口只改左边，例如 "8080:3000"。
     ports:
       - "3000:3000"
+
+    # 所有配置都从 .env 读取（全部变量与默认值见 docs/environment-variables.md）。
+    # 先 `cp .env.example .env`，然后按需取消注释。
+    env_file:
+      - .env
+
     # 回收 chrome 僵尸子进程并转发信号，保证容器优雅退出
     init: true
     # /dev/shm 太小 chrome 会崩（docker 默认 64MB，ARM 小板子上更小）
     shm_size: "1gb"
     restart: unless-stopped
-    environment:
-      # ===== 鉴权（唯一默认开启的项）=====================================
-      # 占位 API Key：正式部署前请替换成自己的值，或改成 API_KEY: "" 恢复开放接口。
-      # 优先级：shell 环境变量 > 同级 .env 文件 > 下面这个占位值。
-      # 支持逗号分隔多 key 轮换："new-key,old-key"。
-      # 客户端请求需带 X-API-Key: <key> 或 Authorization: Bearer <key>，
-      # /health 不需要凭据。
-      API_KEY: "${API_KEY:-CHANGE_ME-turnstile-api-key}"
 
-      # ===== 端口与并发 =================================================
-      # 下面所有项都可以不写，注释里的值就是程序内置默认值（写在代码里，不在镜像里）。
-      # 取消注释即生效；改完需要重建容器：docker compose up -d --force-recreate
-      #
-      # 容器内 HTTP 监听端口（改这里要同步改上面 ports 的右侧）
-      # PORT: "3000"
-      # 最大浏览器数（含默认浏览器），clamp 1..16，默认 3。
-      #   其中 1 个是「默认浏览器」（直连或 DEFAULT_PROXY），处理没自带代理的请求；
-      #   剩下的 MAX_BROWSERS-1 个是「代理浏览器」（常驻，桥内热替换上游），
-      #   处理自带代理的请求 —— 所以代理请求并发 = MAX_BROWSERS-1（默认 2）。
-      #   设为 1 时进入「单浏览器串行模式」：单浏览器 + 单桥 + 单队列，
-      #   直连/自带代理/默认代理都排同一个队、总并发固定 1（适合小内存机器）。
-      # MAX_BROWSERS: "3"
-      # 默认浏览器的上下文（tab）数，clamp 1..50（决定「无代理请求」的并发）
-      # TABS: "10"
-
-      # ===== 超时与排队 =================================================
-      # 默认失败时间（毫秒）。客户端请求没带 timeout 时用它；客户端可用 ?timeout=<秒> 覆盖。
-      # 单次求解「每个阶段」的预算，不是整条链路的硬上限；等 token / 等
-      # cf_clearance cookie 这两段是绝对 deadline，最多等这么久。默认 29000。
-      # ARM 小板子挑战 JS 慢可调大到 40000~60000。
-      # 注意：反过来会撞 Cloudflare 代理的 100 秒源站响应上限（超了浏览器看到 524）。
-      # timeOut: "29000"
-      # 没有空闲名额时排队等多久（毫秒），等不到返回 429 Too Many Requests。默认 20000
-      # QUEUE_TIMEOUT_MS: "20000"
-      # 代理探活超时（毫秒）：代理请求轮到前先独立探活，失败直接返回
-      # ERROR_PROXY_UNREACHABLE、不占浏览器； clamp 1000..30000。默认 5000
-      # PROXY_PROBE_TIMEOUT_MS: "5000"
-      # IUAM 模式下顺带探测出口 IP 的预算（毫秒），0 表示跳过。默认 2500
-      # IP_FETCH_TIMEOUT_MS: "2500"
-
-      # ===== 默认代理 ===================================================
-      # 非空时，所有没显式传 proxy 的请求都走这个默认代理（http/https/socks4/socks5，
-      # 可带 user:pass@）。客户端请求里带了 proxy 则用客户端的，忽略默认。空 = 直连。
-      # DEFAULT_PROXY: "http://user:pass@host:port"
-      # DEFAULT_PROXY: "socks5://host:port"
-      # https:// 代理默认严格校验代理证书；脏代理（自签）就打开下面这行关掉校验
-      # PROXY_TLS_INSECURE: "1"
-
-      # ===== WARP 出口 ==================================================
-      # 打开后，**没有自带代理的请求**统一走 Cloudflare WARP 出口：程序用镜像内置的
-      # sing-box 把 WireGuard 协议转成本地 HTTP 代理（用户态 gVisor 栈，
-      # 不需要 TUN 网卡、不需要 NET_ADMIN），再把默认浏览器指向它。
-      #   * 启用 WARP 时 DEFAULT_PROXY 被忽略（WARP 优先）；
-      #   * 自带 proxy 的请求照旧走各自的代理浏览器，完全不受影响。
-      # 首次启动没有配置时自动匿名注册一个 WARP 账号，写进 WARP_STATE 供下次复用。
-      # 注意：这会直接调 sing-box + Cloudflare 注册接口，启动会慢几秒。
-      # WARP: "1"
-      # 账号/密钥缓存文件。只改环境变量重建容器会丢，想跨容器复用就把数据卷挂上去
-      # （见文件末尾注释里的 warp-state）。
-      # WARP_STATE: "/app/warp-state.json"
-      # sing-box 可执行文件，镜像内置 /app/sing-box；换版本时覆盖这里
-      # SING_BOX_BIN: "/app/sing-box"
-      # sing-box 日志等级：warn / info / debug，默认 warn
-      # WARP_LOG_LEVEL: "warn"
-      # 隧道 MTU，clamp 576..1500，默认 1280
-      # WARP_MTU: "1280"
-      # 本地代理监听端口，0/不填 = 自动挑一个空闲端口
-      # WARP_PORT: "0"
-      # 匿名注册接口，一般不填（默认 Cloudflare 官方）
-      # WARP_API: "https://api.cloudflareclient.com/v0a2158/reg"
-
-      # ===== 浏览器 =====================================================
-      # 默认有头（headed）。实测 headless 会让 Turnstile 从「静默签 token」变成
-      # 「要求交互」（headless 0/15、headed 15/15），所以程序默认改成了有头。
-      # 容器里没有显示器，但镜像的 entrypoint 会在 HEADLESS=0 时自动起 Xvfb，
-      # 所以下面这两行都可以直接用：
-      #   HEADLESS: "0"   + TURNSTILE_PAGE_MODE: "real"   → 容器内有头，走真页面
-      #   HEADLESS: "1"                                    → 无头，省内存但过不了 CF
-      # 变量名两种大小写都认：HEADLESS 或 headless（任何一个生效即可）
-      # HEADLESS: "0"
-      # 启动时先拉起每台 Chrome（日志里出现 [Warning] Browser prewarm failed 就是这里失败）。
-      # 设 0 可以跳过预热，让第一次请求承担启动开销。默认 1
-      # PREWARM_BROWSER: "1"
-      # 浏览器可执行文件路径，镜像里已内置 /opt/chrome/chrome；只有自己挂载别的
-      # Chrome/Chromium 时才需要覆盖（CHROME_PATH 是同义备用名）
-      # CHROME_BIN: "/opt/chrome/chrome"
-      # 浏览器时区（指纹的一部分）。默认 Asia/Kolkata
-      # DEVICE_TIMEZONE: "Asia/Kolkata"
-
-      # ===== Turnstile 微调（一般不用动）=================================
-      # 导航后额外等待 domContentEventFired 的时间（毫秒），0 = 不等。默认 0
-      # TURNSTILE_NAV_WAIT_MS: "0"
-      # 等待前先探测并点击一下 widget 的预算（毫秒），0 = 关闭点击路径（默认）。
-      # 只有遇到必须点「Verify you are human」的可见挑战才需要设成 3000 左右。
-      # TURNSTILE_CLICK_TIMEOUT_MS: "0"
-      # 单次点击动作（移动/按下/抬起）的预算（毫秒），受上一项上限约束。默认 250
-      # TURNSTILE_CLICK_ACTION_TIMEOUT_MS: "250"
-      # 两次点击之间的间隔（毫秒），clamp 100..10000。默认 800
-      # TURNSTILE_CLICK_INTERVAL_MS: "800"
-      # 最多点几次，clamp 1..1000。默认 20
-      # TURNSTILE_CLICK_MAX_ATTEMPTS: "20"
-      # 是否启用自动点击兜底（0 关闭）。默认 1，但「先被动后点击」：
-      # 先静等 TURNSTILE_CLICK_DELAY_MS 让 CF 自己签，等不到才点。
-      # CF 静默签发的站点一个点击都不会发。
-      # TURNSTILE_AUTO_CLICK: "1"
-      # 首次点击前的静默窗口（毫秒），clamp 0..60000。默认 4000。别设成 0。
-      # TURNSTILE_CLICK_DELAY_MS: "4000"
-      # 桩模式 token 轮询间隔（毫秒），clamp 100..10000。默认 400
-      # TURNSTILE_TOKEN_POLL_MS: "400"
-      # IUAM 模式是否自动点击，不填则跟随 TURNSTILE_AUTO_CLICK。默认 1
-      # IUAM_AUTO_CLICK: "1"
-      # IUAM 拿到 cf_clearance 后是否验证页面真的过了。默认 1。
-      # 关掉 = 旧行为（一出现 cookie 就返回，可能是未通过挑战的中间态，重放会 403）
-      # IUAM 真页面是否用缓存的 api.js 顶掉真请求。默认 0（走网络）
-      # IUAM_STUB_API_JS: "0"
-      # IUAM_VERIFY: "1"
-      # 已有 clearance 但仍在挑战页时，多久主动刷新一次（毫秒）。默认 6000
-      # 导航后一次 CDP 命令都不发的静默窗口（毫秒）。默认 12000，0 = 关闭
-      # IUAM_QUIET_MS: "12000"
-      # 静默结束后的事件兜底轮询间隔（毫秒）。默认 5000
-      # IUAM_EVENT_POLL_MS: "5000"
-      # IUAM 模式点击 checkbox 的间隔（毫秒）。默认 1500
-      # IUAM_CLICK_INTERVAL_MS: "1500"
-      # 一次请求给多个 sitekey 时的并行渲染数，clamp 1..8。默认 1
-      # TURNSTILE_PARALLELISM: "1"
-      # 多个 widget 渲染之间的错峰间隔（毫秒），上限 500。默认 0
-      # TURNSTILE_STAGGER_MS: "0"
-
-      # ===== 真页面模式（TURNSTILE_PAGE_MODE=real 时生效）===============
-      # 加载真实页面并点真实挂件，而不是打桩。交互型（managed）挂件只有这条路走得通。
-      # 容器内有头跑真页面：HEADLESS=0 + TURNSTILE_PAGE_MODE=real
-      # TURNSTILE_PAGE_MODE: "real"
-      # 先静等只看 token 的窗口（毫秒），过了才动鼠标。默认 15000
-      # TURNSTILE_REAL_PASSIVE_MS: "15000"
-      # 点击预算。设成 0 会导致一次点击都不发生、必然超时。默认 8
-      # TURNSTILE_REAL_MAX_CLICKS: "8"
-      # 窗口尺寸 / 视口 / 点击坐标偏移 / 是否 setWindowBounds
-      # TURNSTILE_REAL_WINDOW: "1380x1000"
-      # TURNSTILE_REAL_VIEWPORT: "1366x900"
-      # TURNSTILE_REAL_CLICK_OFFSET: "33"
-      # TURNSTILE_REAL_SETBOUNDS: "1"
-
-      # ===== 调试 =======================================================
-      # 任意值即开启：每次求解打日志与分阶段耗时。默认关闭
-      # DEBUG: "1"
-      # 仅用于 /health 响应里的 "dyno" 字段（Heroku 风格），默认 local
-      # DYNO: "local"
-      # 把生成的桩页面 dump 到 /tmp/stub-page.html，用于对照排查。默认关闭
-      # TURNSTILE_DUMP_PAGE: "0"
-      # 仅容器：entrypoint 起的虚拟屏幕尺寸，必须不小于 TURNSTILE_REAL_WINDOW
-      # XVFB_SCREEN: "1920x1080x24"
-# ===== 可选：让 WARP 账号跨容器复用 =====================================
-# 默认 WARP_STATE 在容器内的 /app 下：`docker compose up -d --force-recreate`、
-# 换镜像重建容器时容器文件系统会重建，于是会**重新匿名注册**一个 WARP 账号
-# （功能不受影响，只是多注册一次）。想跨容器复用就加一个卷：
-#
-#   services:
-#     solver:
-#       volumes:
-#         - warp-state:/app/warp
-#       environment:
-#         WARP_STATE: "/app/warp/warp-state.json"
-#   volumes:
-#     warp-state:
+    # 想让 WARP 账号跨容器复用就加一个卷：
+    # volumes:
+    #   - warp-state:/app/warp
+    # 并在 .env 里设 WARP_STATE=/app/warp/warp-state.json
+# volumes:
+#   warp-state:

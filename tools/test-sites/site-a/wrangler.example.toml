@@ -1,0 +1,43 @@
+# 测试站 A —— 非交互（non-interactive）形态：无 action / 无 cData，服务端不校验。
+#
+# 用法（不要把 wrangler.toml 提交到仓库）：
+#   cp wrangler.example.toml wrangler.toml
+#   # 把 TURNSTILE_SITEKEY 换成你 widget 的 sitekey；自定义域换成你自己的 zone
+#   npx wrangler deploy
+#   npx wrangler secret put TURNSTILE_SECRET    # 该 sitekey 的 secret
+#   npx wrangler secret put COOKIE_SECRET       # 可选：给 target_pass 签名
+#
+# sitekey 必须把「自定义域」也加进 widget 的 Domains，否则挂件在自定义域上会被拒，
+# 表现是桩模式打码一直超时（websocket read timed out）。
+
+name = "ts-test-a"
+main = "../worker.js"
+compatibility_date = "2024-09-23"
+# 自定义域和 workers.dev 同时保留：前者用来测 WAF，后者用来测纯挂件
+workers_dev = true
+
+# 自定义域：custom_domain = true 会自动建 DNS 记录与证书。
+# *.workers.dev 是共享域，加不了 WAF 规则，所以要测前置挑战必须挂自己的 zone。
+[[routes]]
+pattern = "ts-a.example.com"
+zone_name = "example.com"
+custom_domain = true
+
+[vars]
+SITE_NAME = "Turnstile Test A (unbound)"
+SITE_TAG = "site-a"
+
+# ↓↓↓ 必填：Cloudflare 面板 → Turnstile → Add widget，模式选 Non-interactive 或 Managed
+TURNSTILE_SITEKEY = "0x0000000000000000000AA"
+
+# 故意留空：A 站不带 action / cData，服务端也不校验
+WIDGET_APPEARANCE = "always"
+WIDGET_THEME = "light"
+WIDGET_LANGUAGE = "en"
+WIDGET_ACTION = ""
+WIDGET_CDATA = ""
+ENFORCE_ACTION = "0"
+ENFORCE_CDATA = "0"
+
+# 可选：只读观测端点用来反查「WAF 有没有放行」时的外部 target（不能是本站，Worker 自请求会 1042）
+# CHECK_TARGET = "https://example.com/"

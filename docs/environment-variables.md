@@ -1,0 +1,139 @@
+# 环境变量参考
+
+> 默认值都编译进程序，不在镜像里 —— 改环境变量不需要重新构建镜像，重建容器即可生效。
+> 全部可选，不设就用默认值。客户端请求参数优先于这里的服务端设置（例如 `?timeout=`）。
+
+## 鉴权与端口
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `API_KEY` | 未设置 | 求解端点所需的密钥。**未设置/为空 = 开放接口**（启动时打印警告）。支持逗号分隔多 key 轮换：`new-key,old-key`。`/health` 始终公开 |
+| `PORT` | `3000` | 容器内 HTTP 监听端口。改这里要同步改 compose 的端口映射右侧 |
+| `DYNO` | `local` | 只影响 `/health` 响应里的 `dyno` 字段 |
+
+## 并发
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `MAX_BROWSERS` | `3` | 最大浏览器数（含默认浏览器），clamp 1..16。`1` 个是「默认浏览器」（直连或 `DEFAULT_PROXY`），其余 `MAX_BROWSERS-1` 个是「代理浏览器」（常驻、桥内热替换上游）。**代理请求并发 = MAX_BROWSERS-1**。旧名 `BROWSERS` 仍可用 |
+| `TABS` | `10` | 默认浏览器的上下文数，clamp 1..50 —— 决定「无自带代理请求」的并发 |
+| `PREWARM_BROWSER` | `1` | 启动时先拉起每台 Chrome。设 `0` 可跳过预热，让第一个请求承担启动开销 |
+| `QUEUE_TIMEOUT_MS` | `20000` | 没有空闲名额时排队等多久，超时返回 `ERROR_NO_SLOT_AVAILABLE`（HTTP 429） |
+
+> `MAX_BROWSERS=1` 是**串行模式**：单浏览器 + 单桥 + 单队列，直连/自带代理/默认代理共用一个队列，
+> 总并发固定 1，`/health` 报 `capacity=1`。
+
+## 超时
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `timeOut` | 桩模式 `29000` / 真页面 `90000` | 默认失败时间（毫秒）。客户端可用 `?timeout=<秒>`（10–180）覆盖。是**每个阶段**的预算，不是整条链路硬上限 |
+| `PROXY_PROBE_TIMEOUT_MS` | `5000` | 代理探活超时，clamp 1000..30000。失败直接返回 `ERROR_PROXY_UNREACHABLE`，不占浏览器名额 |
+| `IP_FETCH_TIMEOUT_MS` | `2500` | IUAM 顺带探测出口 IP 的预算，`0` = 跳过 |
+
+## 代理
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `DEFAULT_PROXY` | 空（直连） | 默认出口代理：`http://`、`https://`、`socks4://`、`socks5://`，可带 `user:pass@`。所有**没显式传 `proxy`** 的请求走它；客户端传了则用客户端的。**启用 WARP 时被忽略** |
+| `PROXY_TLS_INSECURE` | 关 | 仅影响 `https://`（TLS）代理：置 `1` 时**不校验代理证书**（自签/错位证书的脏代理）。默认严格校验 |
+
+> `https://` 代理是**真的 TLS 握手**（不是把 https 当 http 用）：本程序在本地桥上做 TLS，
+> 所以串行模式、代理浏览器模式都支持，带鉴权的也支持。
+
+## WARP 出口
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `WARP` | 关 | `1` 开启（`WARP_EXIT` 同义）。无自带代理的请求统一走 Cloudflare WARP：用镜像内置的 sing-box 把 WireGuard 转成本地 HTTP 代理（用户态 gVisor 栈，**不需要 TUN/NET_ADMIN**）。启用时 `DEFAULT_PROXY` 被忽略；自带 `proxy` 的请求不受影响 |
+| `WARP_STATE` | `./warp-state.json` | 账号/密钥缓存。不存在时自动匿名注册（无需邮箱密码），写入私钥、peer 公钥、endpoint、`reserved`。想跨容器复用就挂数据卷 |
+| `SING_BOX_BIN` | 自动查找 | sing-box 可执行文件。顺序：本变量 → `PATH` → `/app/sing-box` → `/usr/local/bin/sing-box` |
+| `WARP_LOG_LEVEL` | `warn` | sing-box 日志等级：`warn` / `info` / `debug` |
+| `WARP_MTU` | `1280` | 隧道 MTU，clamp 576..1500 |
+| `WARP_PORT` | `0` | 本地代理监听端口，`0` = 自动挑空闲端口 |
+| `WARP_API` | Cloudflare 官方 | 匿名注册接口，一般不用改 |
+
+> 启动自检是硬条件：本地端口就绪**不算**成功，必须真的从隧道取到出口 IP。取不到就重启 sing-box
+> 重试；第 4 次仍不通会换一个全新账号重注册；5 次都不通直接 `exit(1)`，不会带着死隧道运行。
+
+## 浏览器
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `HEADLESS` | `0`（有头） | 无头会让 Turnstile 从「静默签 token」变成「要求交互」，实测 headless 0/15 vs headed 15/15。容器内有头由 entrypoint 自动起 Xvfb |
+| `CHROME_BIN` | 自动查找 | 浏览器可执行文件。镜像内置 `/opt/chrome/chrome`；只有自挂别的 Chrome/Chromium 才需要覆盖。别名 `CHROME_PATH` |
+| `DEVICE_TIMEZONE` | `Asia/Kolkata` | 浏览器时区（指纹的一部分） |
+| `XVFB_SCREEN` | `1920x1080x24` | 仅容器：entrypoint 起的虚拟屏幕尺寸，**必须不小于 `TURNSTILE_REAL_WINDOW`** |
+
+### 指纹与旗标
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `TURNSTILE_DEVICE_PROFILE` | `desktop` | `desktop` / `mobile` / `random`。`random` 是旧的桩模式行为 |
+| `TURNSTILE_NO_EMU` | 空 | 例 `all`：关掉全部覆盖（UA / headers / 指纹）。桩模式下**改 UA 单独就是致命的**，见排查文档 §14 |
+| `TURNSTILE_MINIMAL_FLAGS` | `1` | 极简旗标集（实测最优） |
+| `TURNSTILE_FULL_FLAGS` | `0` | 打开「业界标配」旗标集。实测净负面：桩模式拿不到 token，真页面模式靶站 B 从 16.7s 降到 4.0s |
+| `TURNSTILE_EXTRA_FLAGS` | `0` | 追加额外旗标（调试用） |
+| `TURNSTILE_FETCH_ALL` | `1` | Fetch 拦截范围（调试用） |
+
+## Turnstile（桩模式）
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `TURNSTILE_PAGE_MODE` | 桩模式 | 设 `real` = 加载真实页面并点真实挂件。**交互型（managed/可点）挂件只有这条路**。注意：真页面模式下若目标站有前置整页挑战，会报 `no Turnstile widget on page` |
+| `TURNSTILE_NAV_WAIT_MS` | `0` | 导航后额外等待 domContentEventFired 的时间 |
+| `TURNSTILE_AUTO_CLICK` | `1` | 自动点击兜底。默认「先被动后点击」：先静等 `TURNSTILE_CLICK_DELAY_MS` 让 CF 自己签，等不到才点 |
+| `TURNSTILE_CLICK_DELAY_MS` | `4000` | 首次点击前的静默窗口，clamp 0..60000。**别设成 0** |
+| `TURNSTILE_CLICK_TIMEOUT_MS` | `0` | 等待并点击挂件的预算，`0` = 关闭点击路径 |
+| `TURNSTILE_CLICK_ACTION_TIMEOUT_MS` | `250` | 单次点击动作（移动/按下/抬起）预算 |
+| `TURNSTILE_CLICK_INTERVAL_MS` | `800` | 两次点击之间的间隔，clamp 100..10000 |
+| `TURNSTILE_CLICK_MAX_ATTEMPTS` | `20` | 最多点几次，clamp 1..1000 |
+| `TURNSTILE_TOKEN_POLL_MS` | `400` | 桩模式 token 轮询间隔，clamp 100..10000 |
+| `TURNSTILE_PARALLELISM` | `1` | 一次请求含多个 sitekey 时的并行渲染数，clamp 1..8 |
+| `TURNSTILE_STAGGER_MS` | `0` | 多个挂件渲染之间的错峰间隔，上限 500 |
+| `TURNSTILE_DUMP_PAGE` | 关 | 把生成的桩页面 dump 到 `/tmp/stub-page.html` 便于对照排查 |
+
+## 真页面模式（`TURNSTILE_PAGE_MODE=real`）
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `TURNSTILE_REAL_PASSIVE_MS` | `15000` | 先静等只看 token 的窗口，过了才动鼠标 |
+| `TURNSTILE_REAL_MAX_CLICKS` | `8` | 点击预算。**不要设成 0** —— 会让一次点击都不发生、必然超时 |
+| `TURNSTILE_REAL_WINDOW` | `1380x1000` | 窗口尺寸 |
+| `TURNSTILE_REAL_VIEWPORT` | `1366x900` | 视口尺寸 |
+| `TURNSTILE_REAL_CLICK_OFFSET` | `33` | 点击坐标偏移 |
+| `TURNSTILE_REAL_SETBOUNDS` | `1` | 是否 `Browser.setWindowBounds`。WSLg/Xvfb 上会随机挪窗，默认行为已按实测收敛 |
+
+## IUAM / cf_clearance
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `IUAM_AUTO_CLICK` | 跟随 `TURNSTILE_AUTO_CLICK` | IUAM 是否自动点击 |
+| `IUAM_CLICK_INTERVAL_MS` | `1500` | 点 checkbox 的间隔 |
+| `IUAM_CLICK_OFFSET` | 空 | 点击坐标偏移（调试） |
+| `IUAM_SYSTEM_CLICK` | 空 | 走系统级点击（xdotool）而不是 CDP 合成事件 |
+| `IUAM_QUIET_MS` | `12000` | 导航后一次 CDP 命令都不发的静默窗口。**挑战页里执行任何 JS 都会立即换发新挑战**，见排查文档 §17 |
+| `IUAM_EVENT_POLL_MS` | `5000` | 静默结束后的事件兜底轮询间隔 |
+| `IUAM_POST_CLICK_QUIET_MS` | — | 点击后的静默窗口 |
+| `IUAM_NO_FETCH` | — | 关掉 IUAM 期间的 Fetch 拦截 |
+| `IUAM_STUB_API_JS` | `0` | 用启动时缓存的 api.js 顶掉真请求。`1` 会让挂件停在「Just a moment...」，默认走网络 |
+| `IUAM_VERIFY` | `1` | 拿到 `cf_clearance` 后是否验证页面真的过了。关掉 = 旧行为（一出现 cookie 就返回，可能交出无效 cookie） |
+| `IUAM_DEBUG_DOM` | 关 | dump 挑战页 DOM（调试） |
+| `IUAM_DEBUG_SHOT` | 关 | dump 截图（调试） |
+
+## 日志与调试
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `DEBUG` | 关 | 任意值即开启：每次求解打日志与分阶段耗时，`Device profile:` 一行会如实标明档位和实际生效的覆盖组 |
+| `LOG_LEVEL` | 空 | 日志等级（调试用） |
+| `COLUMNS` | 终端宽度 | 覆盖日志的终端宽度（换行计算用） |
+
+---
+
+## 关于「哪些不该动」
+
+- `TURNSTILE_FULL_FLAGS=1`、`TURNSTILE_NO_EMU` 的随意改动、`TURNSTILE_PAGE_MODE=real` 用在非交互站上，
+  都属于**实测净负面**，具体数据见 [`turnstile-investigation.md`](turnstile-investigation.md)。
+- 排查「拿不到 token」的推荐顺序：先看 `DEBUG=1` 的日志与 `__tsEvents`，再怀疑 sitekey 的
+  **域名白名单**（自定义域忘了加进 widget 的 Domains 时，表现是 `websocket read timed out`），最后才怀疑 IP。

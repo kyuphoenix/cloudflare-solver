@@ -1,0 +1,47 @@
+# 测试站 B —— managed（可交互）形态：带 action + cData，且服务端强校验两者。
+#
+# 用途：回答「action / cData 影响哪一步」——
+#   * 打桩不传 action/cData 也能拿到 token，但 /verify 判 ok:false（actionMatch/cdataMatch 为 false）
+#     → token 有效性与它们无关，只是站点校验层的事；
+#   * 连 token 都拿不到 → 卡点在更前面（CF 风控 / sitekey 域名白名单），与 action/cData 无关。
+#
+# 用法（不要把 wrangler.toml 提交到仓库）：
+#   cp wrangler.example.toml wrangler.toml
+#   npx wrangler deploy
+#   npx wrangler secret put TURNSTILE_SECRET
+#   npx wrangler secret put COOKIE_SECRET       # 可选
+#
+# 注意：要让 B 站真的「强制交互」，widget 在面板里必须选 Managed 模式；
+# Non-interactive / Invisible 下 CF 可能静默签发，就测不到交互路径了。
+
+name = "ts-test-b"
+main = "../worker.js"
+compatibility_date = "2024-09-23"
+workers_dev = true
+
+# 自定义域：custom_domain = true 会自动建 DNS 记录与证书
+[[routes]]
+pattern = "ts-b.example.com"
+zone_name = "example.com"
+custom_domain = true
+
+[vars]
+SITE_NAME = "Turnstile Test B (action + cdata bound)"
+SITE_TAG = "site-b"
+
+# ↓↓↓ 必填：Managed 模式建一个 sitekey（建议与 A 站分开，方便区分）
+TURNSTILE_SITEKEY = "0x0000000000000000000AA"
+
+# 挂件显式带上 action / cData
+WIDGET_APPEARANCE = "always"
+WIDGET_THEME = "light"
+WIDGET_LANGUAGE = "en"
+WIDGET_ACTION = "test-login"
+WIDGET_CDATA = "trace-v1"
+
+# 服务端强校验：siteverify 回来的 action / cdata 必须一模一样
+ENFORCE_ACTION = "1"
+ENFORCE_CDATA = "1"
+
+# 可选：只读观测端点反查 WAF 时用的外部 target
+# CHECK_TARGET = "https://example.com/"
