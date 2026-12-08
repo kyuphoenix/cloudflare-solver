@@ -50,7 +50,8 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
 | `src/tasks.rs` | ~140 | 异步任务层：`taskId → Processing/Ready/Failed`，10 分钟 TTL，按 API key 隔离 |
 | `src/solver.rs` | ~2788 | **核心**：`SolverPool`（浏览器池/并发调度）、`run_solve_on_cdp`（一次求解的编排）、三种求解实现、桩页面生成、Fetch 拦截处理 |
 | `src/browser.rs` | ~1369 | `ChromeWorker`（启停 Chrome、建/销毁上下文页）、`DevTools`（CDP 收发：`call`/`click`/`ax_snapshot`/`click_with_path` 等）、找 Chrome 可执行文件 |
-| `src/proxy.rs` | ~782 | `ProxyConfig` 解析；**本地代理桥 `LocalProxyBridge`**（把 Chrome 说不懂的代理转成 `127.0.0.1` 上的无鉴权代理，手写 SOCKS4/5、HTTP CONNECT） |
+| `src/proxy.rs` | ~935 | `ProxyConfig` 解析；**本地代理桥 `LocalProxyBridge`**（把 Chrome 说不懂的代理转成 `127.0.0.1` 上的无鉴权代理，手写 SOCKS4/5、HTTP CONNECT）；上游三态 `Upstream{Unset,Direct,Proxy}` |
+| `src/warp.rs` | ~600 | **WARP 出口**：匿名注册 WARP 账号、生成 sing-box 配置、拉起并看门狗看守 `sing-box run`，把 WireGuard 协议转成本地 HTTP 代理（用户态 gVisor 栈，无 TUN / 无 NET_ADMIN） |
 | `src/fingerprint.rs` | ~692 | 设备 profile 库、UA / Client Hints / 指纹脚本生成（Turnstile 桩模式用；IUAM 不用） |
 | `src/ws.rs` | ~304 | 手写 WebSocket 客户端（CDP 走它） |
 | `src/tui.rs` | ~224 | 启动 banner |
@@ -276,15 +277,37 @@ setup
 
 ```
 请求带 proxy=...   → 代理浏览器（MAX_BROWSERS-1 个，常驻，桥内热替换上游）
-请求不带 proxy    → 默认浏览器（直连 或 DEFAULT_PROXY）
+请求不带 proxy    → 默认浏览器（直连 / DEFAULT_PROXY / WARP 出口）
 ```
 
 - **`DEFAULT_PROXY` 只作用于「没有自带代理」的请求**（默认浏览器）。设置了 `DEFAULT_PROXY`
   就没有「真直连」——默认浏览器统一走它。
 - 单次请求参数 `proxy=...`（POST body / GET query）优先于一切：带了就走代理浏览器、用这个代理。
+- **`WARP=1` 时 `DEFAULT_PROXY` 被忽略**：默认浏览器改走 WARP 出口（见下），代理浏览器完全不受影响。
+
+### WARP 出口（`src/warp.rs`）
+
+不想外挂代理时，可以把「无代理请求」的出口交给 Cloudflare WARP。注意**不是自己实现 WireGuard**：
+项目零依赖、也不自研密码学，所以改用镜像里内置的 **sing-box** 做协议转换：
+
+```
+默认浏览器 ──HTTP 代理──▶ sing-box（127.0.0.1:随机端口）──WireGuard──▶ Cloudflare WARP ──▶ 目标站
+```
+
+- sing-box 的 `wireguard` **endpoint 用 `system: false`**（用户态 gVisor 网络栈）：
+  **不建 TUN 网卡、不需要 NET_ADMIN、不需要 `/dev/net/tun`**，容器普通权限即可。
+  它的 `mixed` 入站同时提供 HTTP 与 SOCKS5，所以直接当默认浏览器的 `--proxy-server` 用。
+- **首次启动无配置时自动匿名注册**：`sing-box generate wg-keypair` 生成密钥 → `curl` POST 到
+  `api.cloudflareclient.com/v0a2158/reg`（用 curl 是为了不引入 TLS 依赖）→ 解析出 peer 公钥、
+  endpoint、`reserved`（`config.client_id` 的 3 字节）→ 写进 `WARP_STATE`，以后直接复用。
+- 生成的 sing-box 配置写在 `WARP_STATE` 同目录的 `sing-box-warp.json`（可随时看/手改）。
+- 启动阶段就等端口就绪并探一次出口 IP（日志 `[WARP] 出口已就绪 ... exit_ip=...`）；
+  **启用 WARP 但建不起来会直接退出**，避免静默用错出口。运行期有看门狗，`sing-box` 挂了自动重启。
+- 实现上 WARP 就是「默认代理 = 本地 sing-box」，所以 `MAX_BROWSERS=1` 串行模式自动兼容：
+  无代理请求的上游是 `Upstream::Proxy(warp)`。
 
 > **`MAX_BROWSERS=1` 例外（串行模式）**：此时不再分两类浏览器，退化为「单浏览器 + 单桥 + 单队列、总并发 1」。
-> 直连 / 自带代理 / `DEFAULT_PROXY` 都通过同一个 `LocalProxyBridge` 热替换上游来路由，见 §10。
+> 直连 / 自带代理 / `DEFAULT_PROXY` / WARP 都通过同一个 `LocalProxyBridge` 热替换上游来路由，见 §10。
 
 ### ProxyConfig 与三种落地方式
 
@@ -389,7 +412,9 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 | 变量 | 作用 |
 |---|---|
 | `PORT` / `MAX_BROWSERS` / `TABS` | 监听端口 / 最大浏览器数（默认 3，代理并发=MAX_BROWSERS-1；=1 时进入单浏览器串行模式，总并发 1）/ 默认浏览器 tab 数 |
-| `API_KEY` / `DEFAULT_PROXY` | 鉴权 key（逗号分隔可轮换）/ 默认浏览器用的代理（仅无自带代理的请求） |
+| `API_KEY` / `DEFAULT_PROXY` | 鉴权 key（逗号分隔可轮换）/ 默认浏览器用的代理（仅无自带代理的请求；启用 WARP 时被忽略） |
+| `WARP` / `WARP_STATE` / `SING_BOX_BIN` | 是否启用 WARP 出口 / 账号与密钥缓存 / sing-box 可执行文件（默认找 `/app/sing-box`） |
+| `WARP_MTU` / `WARP_PORT` / `WARP_LOG_LEVEL` | 隧道 MTU（1280）/ 本地代理端口（0=自动）/ sing-box 日志等级 |
 | `QUEUE_TIMEOUT_MS` / `PROXY_PROBE_TIMEOUT_MS` | 排队超时 / 代理探活超时 |
 | `HEADLESS` | 默认有头；headless 会让 Turnstile 拿不到 token（镜像里由 Xvfb 兜底有头） |
 | `timeOut` | 单次默认预算（ms）；桩 29s，real 90s |
@@ -411,6 +436,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 | 改鉴权方式 | `server.rs::authorize` / `presented_key` |
 | 改任务生命周期/TTL | `tasks.rs`（`TASK_TTL`、`submit`、`view`） |
 | 改并发/队列/容量 | `solver.rs::SolverPool`（`FairGate`/`solve_on_default_browser`/`solve_on_proxy_browser`/单浏览器串行模式的 `solve_single`）、`queue_timeout`、`main.rs` 的 `MAX_BROWSERS/TABS` |
+| 改 WARP 出口 | `warp.rs::WarpExit::start`（注册 → 配置 → 起 sing-box → 等就绪）、`build_sing_box_config`、`main.rs` 里覆盖 `default_proxy` 的那几行 |
 | 改一次求解的编排 | `solver.rs::run_solve_on_cdp` |
 | 改 Turnstile 桩页面 | `solver.rs::build_challenge_html`、`handle_paused_request` |
 | 改 Turnstile 取 token / 点击 | `solver.rs::solve_turnstile` / `wait_turnstile_with_clicker` / `browser.rs::find_turnstile_click_target(s)` |
@@ -447,6 +473,16 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 - ✅ Chrome 说不懂的代理（带凭据 / socks）走 `LocalProxyBridge`。
 - ✅ 代理请求轮到前先 `probe_proxy` 独立探活；失败返回 `ERROR_PROXY_UNREACHABLE`，**不换上游、不占名额**。
 
+**WARP 出口**
+
+- ❌ **不要自己实现 WireGuard / 自研密码学**：用镜像内置的 sing-box 做协议转换。
+- ❌ **不要用 `system: true` 的 wireguard endpoint**，也不要建 TUN：那需要 `NET_ADMIN` + `/dev/net/tun`。
+  用 `system: false`（用户态 gVisor 栈），容器普通权限即可。
+- ❌ **不要引入 TLS/crypto crate 来做注册**：注册走 `curl`（与 Turnstile 脚本拉取同一套做法）。
+- ✅ 启用 WARP 时 `DEFAULT_PROXY` 必须被忽略，且只影响「无自带代理」的请求；
+  代理浏览器的行为一行都不能变。
+- ✅ 建立失败要**直接退出**（详见 `main.rs`）：静默回退到直连会让 clearance 绑定到错误出口。
+
 **Turnstile / 指纹**
 
 - ❌ **不要堆反检测旗标**（`--disable-blink-features=AutomationControlled`、`--hide-scrollbars` 等）
@@ -458,6 +494,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 **通用**
 
 - 本项目零依赖，新增功能尽量手写，别引入 crate（构建链是刻意保持精简的）。
+  例外是 WARP：它不引入 crate，而是把协议转换交给镜像里内置的 sing-box 进程。
 - 改动涉及"哪种求解方式"的开关时，优先用**单变量**方式验证（很多开关是叠加效应）。
 
 ---

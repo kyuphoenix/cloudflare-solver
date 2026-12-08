@@ -118,6 +118,27 @@ COPY --from=build /src/src/devices.json /app/src/devices.json
 COPY docker/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
+# WARP 出口需要 sing-box：它把 WireGuard 协议转换成本地 HTTP/SOCKS5 代理（用户态 gVisor
+# 网络栈），所以容器**不需要 TUN 网卡、也不需要 NET_ADMIN**。
+# 只有 WARP=1 时才会被拉起；不启用就只是一个静静躺在镜像里的二进制。
+# 升版本改 SING_BOX_VERSION 即可；镜像体积会增加约 40-60 MB。
+ARG SING_BOX_VERSION=1.14.8
+RUN set -eux; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in \
+      amd64) sbarch=amd64 ;; \
+      arm64) sbarch=arm64 ;; \
+      arm)   sbarch=armv7 ;; \
+      *)     sbarch=amd64 ;; \
+    esac; \
+    name="sing-box-${SING_BOX_VERSION}-linux-${sbarch}"; \
+    url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${name}.tar.gz"; \
+    curl -fsSL --retry 3 --retry-all-errors -o /tmp/sb.tgz "$url"; \
+    tar -xzf /tmp/sb.tgz -C /tmp; \
+    install -m 0755 "/tmp/${name}/sing-box" /app/sing-box; \
+    rm -rf /tmp/sb.tgz "/tmp/${name}"; \
+    /app/sing-box version | head -1
+
 # 可选运行时旋钮：-e API_KEY=<key> 给 solve 接口加鉴权，
 #                 -e BROWSERS/-e TABS 定池子大小，-e DEBUG=1 出调试日志
 #

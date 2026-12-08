@@ -63,6 +63,29 @@ services:
       # DEFAULT_PROXY: "http://user:pass@host:port"
       # DEFAULT_PROXY: "socks5://host:port"
 
+      # ===== WARP 出口 ==================================================
+      # 打开后，**没有自带代理的请求**统一走 Cloudflare WARP 出口：程序用镜像内置的
+      # sing-box 把 WireGuard 协议转成本地 HTTP 代理（用户态 gVisor 栈，
+      # 不需要 TUN 网卡、不需要 NET_ADMIN），再把默认浏览器指向它。
+      #   * 启用 WARP 时 DEFAULT_PROXY 被忽略（WARP 优先）；
+      #   * 自带 proxy 的请求照旧走各自的代理浏览器，完全不受影响。
+      # 首次启动没有配置时自动匿名注册一个 WARP 账号，写进 WARP_STATE 供下次复用。
+      # 注意：这会直接调 sing-box + Cloudflare 注册接口，启动会慢几秒。
+      # WARP: "1"
+      # 账号/密钥缓存文件。只改环境变量重建容器会丢，想跨容器复用就把数据卷挂上去
+      # （见文件末尾注释里的 warp-state）。
+      # WARP_STATE: "/app/warp-state.json"
+      # sing-box 可执行文件，镜像内置 /app/sing-box；换版本时覆盖这里
+      # SING_BOX_BIN: "/app/sing-box"
+      # sing-box 日志等级：warn / info / debug，默认 warn
+      # WARP_LOG_LEVEL: "warn"
+      # 隧道 MTU，clamp 576..1500，默认 1280
+      # WARP_MTU: "1280"
+      # 本地代理监听端口，0/不填 = 自动挑一个空闲端口
+      # WARP_PORT: "0"
+      # 匿名注册接口，一般不填（默认 Cloudflare 官方）
+      # WARP_API: "https://api.cloudflareclient.com/v0a2158/reg"
+
       # ===== 浏览器 =====================================================
       # 默认有头（headed）。实测 headless 会让 Turnstile 从「静默签 token」变成
       # 「要求交互」（headless 0/15、headed 15/15），所以程序默认改成了有头。
@@ -143,3 +166,16 @@ services:
       # TURNSTILE_DUMP_PAGE: "0"
       # 仅容器：entrypoint 起的虚拟屏幕尺寸，必须不小于 TURNSTILE_REAL_WINDOW
       # XVFB_SCREEN: "1920x1080x24"
+# ===== 可选：让 WARP 账号跨容器复用 =====================================
+# 默认 WARP_STATE 在容器内的 /app 下：`docker compose up -d --force-recreate`、
+# 换镜像重建容器时容器文件系统会重建，于是会**重新匿名注册**一个 WARP 账号
+# （功能不受影响，只是多注册一次）。想跨容器复用就加一个卷：
+#
+#   services:
+#     solver:
+#       volumes:
+#         - warp-state:/app/warp
+#       environment:
+#         WARP_STATE: "/app/warp/warp-state.json"
+#   volumes:
+#     warp-state:

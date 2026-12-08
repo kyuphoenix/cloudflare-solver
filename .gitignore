@@ -10,3 +10,7 @@ tools/test-sites/*/.wrangler/
 # wrangler 本地缓存（含账号信息，别提交）
 worker/.wrangler/
 worker/node_modules/
+
+# WARP 账号/私钥缓存（含 WireGuard 私钥，绝对不能提交）
+warp-state.json
+sing-box-warp.json

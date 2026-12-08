@@ -306,7 +306,28 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| DEFAULT_PROXY | 空（不启用） | 给一个代理串（`http://`、`https://`、`socks4://`、`socks5://`，可带 `user:pass@`）。非空时，**所有没显式传 `proxy` 的请求都走这个默认代理**。客户端请求里带了 `proxy` 参数则用客户端的，不用默认 |
+| DEFAULT_PROXY | 空（不启用） | 给一个代理串（`http://`、`https://`、`socks4://`、`socks5://`，可带 `user:pass@`）。非空时，**所有没显式传 `proxy` 的请求都走这个默认代理**。客户端请求里带了 `proxy` 参数则用客户端的，不用默认。**启用 WARP 时被忽略**（WARP 优先） |
+
+**WARP 出口**
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| WARP | 关 | `WARP=1` 开启（`WARP_EXIT` 同义）。开启后**没有自带代理的请求**统一走 Cloudflare WARP 出口：程序用镜像内置的 sing-box 把 WireGuard 协议**转成本地 HTTP 代理**（用户态 gVisor 栈，**不需要 TUN 网卡、不需要 NET_ADMIN**），再把默认浏览器指向它。启用时 `DEFAULT_PROXY` 被忽略；**自带 `proxy` 的请求照旧走各自的代理浏览器，不受影响**。镜像里已内置 `/app/sing-box` |
+| WARP_STATE | `./warp-state.json` | 账号/密钥缓存。**文件不存在时自动匿名注册**一个 WARP 账号（无需邮箱/密码），把私钥、peer 公钥、endpoint、`reserved` 写进去，下次启动直接复用 |
+| SING_BOX_BIN | 自动查找 | sing-box 可执行文件。查找顺序：本变量 → `PATH` 里的 `sing-box` → `/app/sing-box` → `/usr/local/bin/sing-box` |
+| WARP_LOG_LEVEL | warn | sing-box 日志等级（`warn`/`info`/`debug`） |
+| WARP_MTU | 1280 | 隧道 MTU，clamp 576..1500 |
+| WARP_PORT | 0 | 本地代理监听端口，0 = 自动挑一个空闲端口 |
+| WARP_API | Cloudflare 官方 | 匿名注册接口，一般不用改 |
+
+WARP 出口的行为细节：
+
+- 启动时就把隧道拉起来（注册 → 生成 sing-box 配置 → 绑定本地端口 → 探一次出口 IP 写日志），
+  所以首请求不吃延迟；**启用了 WARP 但建立失败会直接退出**，不会静默用错出口。
+- 运行期有看门狗盯着 sing-box，进程挂了自动重启（重启后仍是同一个账号/同一出口）。
+- `MAX_BROWSERS=1` 串行模式下同样生效：无代理请求走 WARP，自带代理请求走客户端代理。
+- 换容器重建时容器内 `/app/warp-state.json` 会丢，于是会重新匿名注册（功能不受影响）。
+  想跨容器复用就把数据卷挂到 `WARP_STATE`（`docker-compose.yml` 末尾有示例）。
 
 **浏览器**
 
@@ -360,6 +381,38 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 | DEBUG | 关 | 设置为任意值即输出每次求解的日志与耗时。其中 `Device profile:` 一行会如实标明档位和**实际生效**的覆盖组（`已应用: ua,headers` / `未应用（NO_EMU=all）`），因为 profile 算出来不等于它会生效 |
 | DYNO | local | 只影响 `/health` 响应里的 `dyno` 字段 |
 | XVFB_SCREEN | 1920x1080x24 | 仅容器：entrypoint 起的虚拟屏幕尺寸，**必须不小于 `TURNSTILE_REAL_WINDOW`** |
+
+## WARP 出口
+
+不想自己准备代理、又需要一条不容易被 CF 判为「机房 IP」的出口时，用内置的 WARP 出口：
+
+```bash
+# 只开这一个开关就行（镜像里已经内置 sing-box）
+docker compose run --rm -e WARP=1 -p 407:407 solver
+# 或者写进 .env / compose：WARP: "1"
+```
+
+开启后的行为：
+
+- **没有自带代理的请求**统一走 WARP。程序启动时用 sing-box 把 WireGuard 协议转成本地
+  HTTP 代理（用户态 gVisor 栈，**不需要 TUN / NET_ADMIN**，容器普通权限即可），
+  然后让默认浏览器指向它。
+- **自带 `proxy` 的请求完全不受影响** —— 仍走各自的代理浏览器、用客户端的代理。
+- **`DEFAULT_PROXY` 被忽略**（WARP 优先）。
+- 首次启动没有配置时**自动匿名注册**一个 WARP 账号（无需邮箱/密码），写进
+  `WARP_STATE`，以后直接复用；运行中 sing-box 挂了会被自动拉起。
+
+怎么确认真的生效：启动日志里会有
+
+```
+[WARP] 已匿名注册 WARP 账号 xxxxxxxx-...，配置写入 /app/warp-state.json
+[WARP] 出口已就绪 127.0.0.1:41234  exit_ip=104.28.225.103
+```
+
+`exit_ip` 是 `104.x` / `172.6x` 这类 Cloudflare 地址就说明出口真的是 WARP 了。
+
+> 代价：镜像里多带一个 sing-box（约 +40~60 MB），启动多几秒做注册/握手。
+> 不设 `WARP=1` 时它完全不会被启动。
 
 ## 扩容
 
