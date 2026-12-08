@@ -62,6 +62,8 @@ services:
       # 可带 user:pass@）。客户端请求里带了 proxy 则用客户端的，忽略默认。空 = 直连。
       # DEFAULT_PROXY: "http://user:pass@host:port"
       # DEFAULT_PROXY: "socks5://host:port"
+      # https:// 代理默认严格校验代理证书；脏代理（自签）就打开下面这行关掉校验
+      # PROXY_TLS_INSECURE: "1"
 
       # ===== WARP 出口 ==================================================
       # 打开后，**没有自带代理的请求**统一走 Cloudflare WARP 出口：程序用镜像内置的

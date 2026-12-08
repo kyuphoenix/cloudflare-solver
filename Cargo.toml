@@ -4,6 +4,11 @@ version = "3.2.0"
 edition = "2021"
 
 [dependencies]
+# 只为一个目的引入：让本地代理桥能跟「HTTPS(TLS) 代理」握手。
+# 用 ring 后端（aws-lc 需要 cmake/nasm，cross 构建麻烦），并关掉不需要的特性。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# 内置 Mozilla 根证书，不依赖宿主机的 /etc/ssl（容器里也一致）
+webpki-roots = "0.26"
 
 [[bin]]
 name = "turnstile-solver"

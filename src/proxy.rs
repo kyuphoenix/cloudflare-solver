@@ -1,8 +1,13 @@
 use crate::base64;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    StreamOwned,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -302,6 +307,171 @@ impl Drop for LocalProxyBridge {
     }
 }
 
+/// 到上游代理的隧道句柄：明文 TCP 或 已握手完成的 TLS。
+///
+/// 为什么需要这一层：HTTPS(TLS) 代理要求先跟**代理本身**做 TLS 握手，再在
+/// TLS 通道里发 `CONNECT`。裸 `TcpStream` 表达不了这个，所以统一成 `Conn`，
+/// 桥的收发与探活都按 `Read + Write` 处理。
+pub enum Conn {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Conn {
+    pub fn set_timeouts(&mut self, timeout: Duration) -> Result<(), String> {
+        match self {
+            Conn::Plain(stream) => set_timeouts(stream, timeout),
+            // TLS 场景：超时必须在握手前设在裸 socket 上（见 wrap_tls），这里不重复设。
+            Conn::Tls(stream) => set_timeouts(&mut stream.sock, timeout),
+        }
+    }
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(stream) => stream.read(buf),
+            Conn::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(stream) => stream.write(buf),
+            Conn::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(stream) => stream.flush(),
+            Conn::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+fn tls_client_config() -> Arc<ClientConfig> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // 显式指定 ring provider：不依赖全局默认 provider（未安装时 builder() 会 panic）
+        #[allow(deprecated)] // 新版改名 ring::default_provider_v2 之类，这里刻意固定用 ring
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder =
+            ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()
+                .expect("ring provider supports default protocol versions");
+        let config = if env_flag("PROXY_TLS_INSECURE") {
+            // 脏代理常见自签/错位证书；显式开关才关校验，默认严格。
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoVerify))
+                .with_no_client_auth()
+        } else {
+            builder
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        };
+        Arc::new(config)
+    }))
+}
+
+fn env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(value) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
+#[derive(Debug)]
+struct NoVerify;
+
+impl rustls::client::danger::ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
+/// TLS 包装：超时先设在裸 socket 上，握手期间也生效。
+fn wrap_tls(
+    mut stream: TcpStream,
+    host: &str,
+    timeout: Duration,
+) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
+    set_timeouts(&mut stream, timeout)?;
+    let server_name = match ServerName::try_from(host.to_string()) {
+        Ok(name) => name,
+        Err(_) => match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => ServerName::IpAddress(ip.into()),
+            Err(_) => return Err(format!("invalid TLS proxy host '{}'", host)),
+        },
+    };
+    let connection = ClientConnection::new(tls_client_config(), server_name)
+        .map_err(|err| format!("failed to init TLS to proxy: {}", err))?;
+    Ok(StreamOwned::new(connection, stream))
+}
+
+/// 连到上游代理本身（HTTP/HTTPS 都支持），HTTPS 会先做完 TLS 握手。
+fn connect_plain_upstream(
+    upstream: &ProxyConfig,
+    timeout: Duration,
+) -> Result<Conn, String> {
+    let stream = TcpStream::connect((upstream.host.as_str(), upstream.port))
+        .map_err(|err| format!("failed to connect upstream proxy: {}", err))?;
+    if upstream.scheme == "https" {
+        let tls = wrap_tls(stream, &upstream.host, timeout)?;
+        Ok(Conn::Tls(Box::new(tls)))
+    } else {
+        let mut stream = stream;
+        set_timeouts(&mut stream, timeout)?;
+        Ok(Conn::Plain(stream))
+    }
+}
+
 struct HttpHead {
     header: Vec<u8>,
     pending: Vec<u8>,
@@ -352,7 +522,7 @@ fn handle_connect(
             let mut stream = TcpStream::connect((host.as_str(), port))
                 .map_err(|err| format!("failed to connect origin: {}", err))?;
             set_timeouts(&mut stream, timeout)?;
-            stream
+            Conn::Plain(stream)
         }
         Upstream::Proxy(cfg) => connect_to_target(cfg, &host, port, timeout)?,
     };
@@ -377,23 +547,19 @@ fn handle_http_request(
     let (host, port, path) = target_from_request(header_text)?;
     let mut remote = match upstream {
         Upstream::Proxy(cfg) if cfg.scheme == "http" || cfg.scheme == "https" => {
-            let mut stream = TcpStream::connect((cfg.host.as_str(), cfg.port))
-                .map_err(|err| format!("failed to connect upstream proxy: {}", err))?;
-            set_timeouts(&mut stream, timeout)?;
+            let mut conn = connect_plain_upstream(cfg, timeout)?;
             let header = rewrite_header_for_upstream_proxy(header_text, cfg)?;
-            stream
-                .write_all(header.as_bytes())
+            conn.write_all(header.as_bytes())
                 .map_err(|err| format!("failed to write upstream proxy request: {}", err))?;
-            stream
+            conn
         }
         Upstream::Proxy(cfg) => {
             // socks: 连到 origin，改写成 origin-form
-            let mut stream = connect_to_target(cfg, &host, port, timeout)?;
+            let mut conn = connect_to_target(cfg, &host, port, timeout)?;
             let header = rewrite_header_for_origin(header_text, &path)?;
-            stream
-                .write_all(header.as_bytes())
+            conn.write_all(header.as_bytes())
                 .map_err(|err| format!("failed to write proxied request: {}", err))?;
-            stream
+            conn
         }
         Upstream::Direct => {
             let mut stream = TcpStream::connect((host.as_str(), port))
@@ -403,7 +569,7 @@ fn handle_http_request(
             stream
                 .write_all(header.as_bytes())
                 .map_err(|err| format!("failed to write proxied request: {}", err))?;
-            stream
+            Conn::Plain(stream)
         }
         Upstream::Unset => return Err("upstream not set".to_string()),
     };
@@ -421,7 +587,7 @@ fn connect_to_target(
     host: &str,
     port: u16,
     timeout: Duration,
-) -> Result<TcpStream, String> {
+) -> Result<Conn, String> {
     match upstream.scheme.as_str() {
         "http" | "https" => connect_via_http_proxy(upstream, host, port, timeout),
         "socks5" => connect_via_socks5(upstream, host, port, timeout),
@@ -445,7 +611,7 @@ pub struct ProbeOutcome {
 pub fn probe_proxy(proxy: &ProxyConfig, timeout: Duration) -> ProbeOutcome {
     // 1) 明文 HTTP GET，拿出口 IP
     if let Ok(mut stream) = connect_to_target(proxy, "api.ipify.org", 80, timeout) {
-        let _ = set_timeouts(&mut stream, timeout);
+        let _ = stream.set_timeouts(timeout);
         let req = "GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\nUser-Agent: probe\r\n\r\n";
         if stream.write_all(req.as_bytes()).is_ok() {
             let mut buf = Vec::new();
@@ -547,7 +713,7 @@ fn fetch_plain_exit_ip(
     timeout: Duration,
 ) -> Result<String, String> {
     let mut stream = connect_to_target(proxy, host, 80, timeout)?;
-    set_timeouts(&mut stream, timeout)?;
+    stream.set_timeouts(timeout)?;
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: probe\r\n\r\n",
         path, host
@@ -607,10 +773,9 @@ fn connect_via_http_proxy(
     host: &str,
     port: u16,
     timeout: Duration,
-) -> Result<TcpStream, String> {
-    let mut stream = TcpStream::connect((upstream.host.as_str(), upstream.port))
-        .map_err(|err| format!("failed to connect upstream proxy: {}", err))?;
-    set_timeouts(&mut stream, timeout)?;
+) -> Result<Conn, String> {
+    // https 上游：先跟代理做 TLS 握手，再在 TLS 里发 CONNECT
+    let mut stream = connect_plain_upstream(upstream, timeout)?;
 
     let mut request = format!(
         "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nProxy-Connection: keep-alive\r\n",
@@ -654,7 +819,7 @@ fn connect_via_socks5(
     host: &str,
     port: u16,
     timeout: Duration,
-) -> Result<TcpStream, String> {
+) -> Result<Conn, String> {
     let mut stream = TcpStream::connect((upstream.host.as_str(), upstream.port))
         .map_err(|err| format!("failed to connect SOCKS5 proxy: {}", err))?;
     set_timeouts(&mut stream, timeout)?;
@@ -707,7 +872,7 @@ fn connect_via_socks5(
     }
     read_socks_bound_address(&mut stream, response[3])?;
 
-    Ok(stream)
+    Ok(Conn::Plain(stream))
 }
 
 // user/password sub-negotiation, RFC 1929
@@ -782,7 +947,7 @@ fn connect_via_socks4(
     host: &str,
     port: u16,
     timeout: Duration,
-) -> Result<TcpStream, String> {
+) -> Result<Conn, String> {
     let mut stream = TcpStream::connect((upstream.host.as_str(), upstream.port))
         .map_err(|err| format!("failed to connect SOCKS4 proxy: {}", err))?;
     set_timeouts(&mut stream, timeout)?;
@@ -811,10 +976,10 @@ fn connect_via_socks4(
         return Err(format!("SOCKS4 connect failed with status {}", response[1]));
     }
 
-    Ok(stream)
+    Ok(Conn::Plain(stream))
 }
 
-fn read_http_head(stream: &mut TcpStream) -> Result<HttpHead, String> {
+fn read_http_head<S: Read>(stream: &mut S) -> Result<HttpHead, String> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
 
@@ -1004,7 +1169,18 @@ fn set_timeouts(stream: &mut TcpStream, timeout: Duration) -> Result<(), String>
         .map_err(|err| format!("failed to set proxy write timeout: {}", err))
 }
 
-fn tunnel(client: TcpStream, remote: TcpStream) -> Result<(), String> {
+fn tunnel(client: TcpStream, remote: Conn) -> Result<(), String> {
+    match remote {
+        Conn::Plain(remote) => tunnel_plain(client, remote),
+        Conn::Tls(stream) => {
+            let StreamOwned { conn, sock } = *stream;
+            tunnel_tls(client, sock, conn)
+        }
+    }
+}
+
+// 明文上游：两线程对拷（原有实现）
+fn tunnel_plain(client: TcpStream, remote: TcpStream) -> Result<(), String> {
     let mut client_read = client
         .try_clone()
         .map_err(|err| format!("failed to clone client stream: {}", err))?;
@@ -1023,6 +1199,141 @@ fn tunnel(client: TcpStream, remote: TcpStream) -> Result<(), String> {
     let _ = client_write.shutdown(Shutdown::Write);
     let _ = client_to_remote.join();
     Ok(())
+}
+
+// TLS 上游：rustls 的连接对象不能拆成两半，所以用一个线程做「非阻塞轮询 + 双向缓冲」。
+// 每轮把 socket→TLS、客户端→TLS、TLS→socket、TLS→客户端 四件事各推一次；
+// 一点进展都没有才 sleep 1ms（空闲开销可忽略，也不会出现半双工死锁）。
+fn tunnel_tls(
+    mut client: TcpStream,
+    mut sock: TcpStream,
+    mut conn: ClientConnection,
+) -> Result<(), String> {
+    let _ = client.set_nonblocking(true);
+    let _ = sock.set_nonblocking(true);
+
+    let mut buf = [0u8; 32 * 1024];
+    let mut to_upstream: Vec<u8> = Vec::new();
+    let mut to_client: Vec<u8> = Vec::new();
+    let mut client_eof = false;
+    let mut sock_eof = false;
+    let mut close_sent = false;
+
+    loop {
+        let mut progress = false;
+
+        // 1) socket → TLS 记录层
+        if !sock_eof {
+            match conn.read_tls(&mut sock) {
+                Ok(0) => {
+                    sock_eof = true;
+                    progress = true;
+                }
+                Ok(_) => {
+                    progress = true;
+                    if conn.process_new_packets().is_err() {
+                        sock_eof = true;
+                    }
+                }
+                Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => sock_eof = true,
+            }
+        }
+
+        // 2) TLS 明文 → 待发给浏览器
+        loop {
+            match conn.reader().read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    to_client.extend_from_slice(&buf[..n]);
+                    progress = true;
+                }
+                Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    sock_eof = true;
+                    break;
+                }
+            }
+        }
+
+        // 3) 浏览器 → 待加密
+        if !client_eof && to_upstream.len() < 4 * 1024 * 1024 {
+            match client.read(&mut buf) {
+                Ok(0) => {
+                    client_eof = true;
+                    progress = true;
+                }
+                Ok(n) => {
+                    to_upstream.extend_from_slice(&buf[..n]);
+                    progress = true;
+                }
+                Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    client_eof = true;
+                    progress = true;
+                }
+            }
+        }
+
+        // 4) 待加密明文 → TLS 记录层
+        if !to_upstream.is_empty() {
+            match conn.writer().write(&to_upstream) {
+                Ok(0) => {}
+                Ok(n) => {
+                    to_upstream.drain(..n);
+                    progress = true;
+                }
+                Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => return Err(format!("failed to write to TLS proxy: {}", err)),
+            }
+        }
+
+        // 5) TLS 记录层 → socket
+        while conn.wants_write() {
+            match conn.write_tls(&mut sock) {
+                Ok(_) => progress = true,
+                Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(format!("failed to flush TLS to proxy: {}", err)),
+            }
+        }
+
+        // 6) 待发给浏览器的明文 → 浏览器
+        if !to_client.is_empty() {
+            match client.write(&to_client) {
+                Ok(0) => {}
+                Ok(n) => {
+                    to_client.drain(..n);
+                    progress = true;
+                }
+                Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => return Ok(()),
+            }
+        }
+
+        // 收尾：浏览器不给数据了就把 TLS 的 close_notify 发出去；
+        // 上游也给完了就关闭浏览器侧的写端。
+        if (client_eof || sock_eof) && !close_sent && to_upstream.is_empty() {
+            conn.send_close_notify();
+            while conn.wants_write() {
+                match conn.write_tls(&mut sock) {
+                    Ok(_) => {}
+                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            close_sent = true;
+        }
+        if sock_eof && to_client.is_empty() {
+            let _ = client.shutdown(Shutdown::Write);
+        }
+        if sock_eof && client_eof && to_client.is_empty() && to_upstream.is_empty() {
+            return Ok(());
+        }
+
+        if !progress {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {

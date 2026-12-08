@@ -104,6 +104,19 @@ docker buildx build --platform linux/amd64,linux/arm64 -t turnstile-solver .
 
 无论哪种方式，API 都在 `http://localhost:3000`。
 
+### 关于 `https://`（TLS）代理
+
+`proxy` / `DEFAULT_PROXY` 支持真正的 **HTTPS 代理**（TLS 到代理，再在 TLS 里发 `CONNECT`），
+不是把 `https://` 当 `http://` 用。本地代理桥内置了 TLS 客户端（rustls，内置 Mozilla 根证书），
+所以串行模式（`MAX_BROWSERS=1`）和代理浏览器模式都能用：
+
+```bash
+curl "http://localhost:3000/cf_clearance?url=https://example.com&proxy=https://host:7155" -H "Authorization: Bearer $API_KEY"
+```
+
+- 代理证书默认**严格校验**；自签/错位证书的脏代理，加 `PROXY_TLS_INSECURE=1` 关掉校验。
+- 探活同样走 TLS，因此不会再出现「宿主机 curl 通、程序说代理不可用」的不一致。
+
 ### ARM 常见问题
 
 | 现象 | 原因 / 处理 |
@@ -327,6 +340,7 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
+| PROXY_TLS_INSECURE | 关 | 仅影响 `https://` 代理：置 `1` 时**不校验代理的 TLS 证书**（脏代理常见自签证书）。默认严格校验 |
 | DEFAULT_PROXY | 空（不启用） | 给一个代理串（`http://`、`https://`、`socks4://`、`socks5://`，可带 `user:pass@`）。非空时，**所有没显式传 `proxy` 的请求都走这个默认代理**。客户端请求里带了 `proxy` 参数则用客户端的，不用默认。**启用 WARP 时被忽略**（WARP 优先） |
 
 **WARP 出口**
