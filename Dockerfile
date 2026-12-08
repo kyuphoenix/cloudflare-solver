@@ -181,9 +181,9 @@ RUN set -eux; \
 # 容器里没有显示器，entrypoint 会自动起 Xvfb；确实要无头就显式 -e HEADLESS=1。
 ENV CHROME_BIN=/opt/chrome/chrome
 ENV XVFB_SCREEN=1920x1080x24
-EXPOSE 407
+EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${PORT:-407}/health" || exit 1
+    CMD curl -fsS "http://127.0.0.1:${PORT:-3000}/health" || exit 1
 
 ENTRYPOINT ["/app/entrypoint.sh"]

@@ -20,7 +20,6 @@ const BANNER: &[&str] = &[
     "╚██████╗██║            ██║   ╚██████╔╝██║  ██║██║ ╚████║███████║   ██║   ██║███████╗███████╗",
     " ╚═════╝╚═╝            ╚═╝    ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝   ╚═╝╚══════╝╚══════╝",
 ];
-const HEADER: &str = "Cf Turnstile Solver v3.2  |  By @B00H0  |  t.me/HK407";
 const SEP: &str = "─────────────────────────────";
 const DIVIDER: &str =
     "───────────────────────────────────────────────────────────────────────────────────────";
@@ -52,8 +51,6 @@ pub fn banner(port: u16, browsers: usize, tabs: usize) {
     }
 
     out.push('\n');
-    out.push_str(&centered(HEADER, BOLD_CYAN, w));
-    out.push_str("\n\n");
     if debug {
         let cfg = format!("Browsers: {}   |   Tabs: {}   |   Port: {}", browsers, tabs, port);
         out.push_str(&centered(&cfg, CYAN, w));

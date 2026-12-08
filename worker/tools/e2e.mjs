@@ -6,7 +6,7 @@
  *   node worker/tools/e2e.mjs [TARGET_URL] [SOLVER_URL] [API_KEY]
  * 默认：
  *   TARGET_URL = https://cf-target.850183221.workers.dev
- *   SOLVER_URL = http://127.0.0.1:407
+ *   SOLVER_URL = http://127.0.0.1:3000
  *   API_KEY    = （空）
  *
  * 说明：CF 对 workers.dev 开了浏览器完整性检查，非浏览器 UA 会被 1010 拦掉，
@@ -14,7 +14,7 @@
  */
 
 const TARGET = process.argv[2] || 'https://cf-target.850183221.workers.dev';
-const SOLVER = process.argv[3] || 'http://127.0.0.1:407';
+const SOLVER = process.argv[3] || 'http://127.0.0.1:3000';
 const API_KEY = process.argv[4] || '';
 const SITEKEY = process.env.SITEKEY || '1x00000000000000000000AA';
 const UA =

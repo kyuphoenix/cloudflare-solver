@@ -7,7 +7,7 @@
  *   node worker/tools/verify-clearance.mjs [TARGET] [SOLVER] [API_KEY] [PROXY]
  *
  *   TARGET  默认 https://t.kyuhou.org
- *   SOLVER  默认 http://127.0.0.1:407
+ *   SOLVER  默认 http://127.0.0.1:3000
  *   API_KEY solver 的 x-api-key（没设就留空）
  *   PROXY   可选，socks5/http 代理串；必须和 solver 用同一条，否则出口 IP 不一致
  *
@@ -16,7 +16,7 @@
  *      => clearance 真实有效，可复用
  */
 const TARGET = process.argv[2] || 'https://t.kyuhou.org';
-const SOLVER = process.argv[3] || 'http://127.0.0.1:407';
+const SOLVER = process.argv[3] || 'http://127.0.0.1:3000';
 const API_KEY = process.argv[4] || '';
 const PROXY = process.argv[5] || '';
 

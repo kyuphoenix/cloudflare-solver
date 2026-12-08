@@ -308,7 +308,7 @@ bash tools/stub-bisect-emu.sh
 
 # 5) 容器（WSL 里）
 docker build --network host -t turnstile-solver .
-docker run -d -p 407:407 -e API_KEY=t -e HEADLESS=0 -e TURNSTILE_PAGE_MODE=real turnstile-solver
+docker run -d -p 3000:3000 -e API_KEY=t -e HEADLESS=0 -e TURNSTILE_PAGE_MODE=real turnstile-solver
 ```
 
 ### 一个通用排查顺序（下次遇到「拿不到 token」按这个走）
@@ -859,7 +859,7 @@ IUAM 现在只允许四个 CDP 域：
 ### 17.6 客户端视角的完整链路（按请求传 proxy + 客户端同代理重放）
 
 产品主链路是**调用方自己指定出口代理**，实测（客户端 WSL → 公网入口
-`https://solver.kyuhou.org`（caddy → 容器 407）→ 客户端本地重放）：
+`https://solver.kyuhou.org`（caddy → 容器 3000）→ 客户端本地重放）：
 
 ```
 POST https://solver.kyuhou.org/cf_clearance

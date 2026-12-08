@@ -48,8 +48,8 @@ npx wrangler deploy
 ## 一键端到端自测
 
 ```bash
-node worker/tools/e2e.mjs                       # 默认打已部署的靶站 + 本地 407 solver
-node worker/tools/e2e.mjs https://xxx.workers.dev http://127.0.0.1:407 <API_KEY>
+node worker/tools/e2e.mjs                       # 默认打已部署的靶站 + 本地 3000 solver
+node worker/tools/e2e.mjs https://xxx.workers.dev http://127.0.0.1:3000 <API_KEY>
 ```
 
 输出 `✅ 端到端通过` 就说明：solver 出的 token → 靶站 siteverify 通过 → 签名 cookie →
@@ -59,9 +59,9 @@ node worker/tools/e2e.mjs https://xxx.workers.dev http://127.0.0.1:407 <API_KEY>
 
 ```bash
 # solver 现场解 cf_clearance，再用同一出口+同一 UA 反查
-node worker/tools/verify-clearance.mjs https://t.kyuhou.org http://127.0.0.1:407 <API_KEY>
+node worker/tools/verify-clearance.mjs https://t.kyuhou.org http://127.0.0.1:3000 <API_KEY>
 # 带代理（必须和 solver 用同一条，出口 IP 要一致）
-node worker/tools/verify-clearance.mjs https://t.kyuhou.org http://127.0.0.1:407 <API_KEY> "socks5://..."
+node worker/tools/verify-clearance.mjs https://t.kyuhou.org http://127.0.0.1:3000 <API_KEY> "socks5://..."
 ```
 
 判定：带 cookie 返回 200 JSON、不带 cookie 返回 403 挑战 => ✅ clearance 有效。
@@ -72,7 +72,7 @@ node worker/tools/verify-clearance.mjs https://t.kyuhou.org http://127.0.0.1:407
 
 ```bash
 # 让 solver 用 turnstile 模式，sitekey 用靶站的 sitekey，url 用靶站地址
-curl -s "http://127.0.0.1:407/turnstile" \
+curl -s "http://127.0.0.1:3000/turnstile" \
   -H "x-api-key: $API_KEY" \
   -H "content-type: application/json" \
   -d '{"sitekey":"1x00000000000000000000AA","url":"https://cf-target.<你的子域>.workers.dev/"}'

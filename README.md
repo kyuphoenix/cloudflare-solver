@@ -13,21 +13,21 @@
 ## Turnstile
 
 ```
-$ curl "http://localhost:407/turnstile?url=https://bypass.city&sitekey=0x4AAAAAAAGzw6rXeQWJ_y2P" \
+$ curl "http://localhost:3000/turnstile?url=https://bypass.city&sitekey=0x4AAAAAAAGzw6rXeQWJ_y2P" \
     -H "Authorization: Bearer $API_KEY"
 {"errorId":0,"taskId":"18ee9164f540b6a4..."}
 
-$ curl "http://localhost:407/result?id=18ee9164f540b6a4..." -H "Authorization: Bearer $API_KEY"
+$ curl "http://localhost:3000/result?id=18ee9164f540b6a4..." -H "Authorization: Bearer $API_KEY"
 {"errorId":0,"status":"ready","solution":{"token":"1.kMLfH4VM8kCMPXvMy-QcrmUMz4HA4cM44y6qmbYfCgDF16nE1Dh2ExaYPB..."},"elapsed_time":2.94}
 ```
 
 ## IUAM / cf_clearance
 
 ```
-$ curl "http://localhost:407/cf_clearance?url=https://nowsecure.nl" -H "Authorization: Bearer $API_KEY"
+$ curl "http://localhost:3000/cf_clearance?url=https://nowsecure.nl" -H "Authorization: Bearer $API_KEY"
 {"errorId":0,"taskId":"18ee916a0b1c2d3e..."}
 
-$ curl "http://localhost:407/result?id=18ee916a0b1c2d3e..." -H "Authorization: Bearer $API_KEY"
+$ curl "http://localhost:3000/result?id=18ee916a0b1c2d3e..." -H "Authorization: Bearer $API_KEY"
 {"errorId":0,"status":"ready","solution":{"cf_clearance":{"name":"cf_clearance","value":"155jEz2BCC8oFRCOu0x8...","domain":"","path":"/"},"userAgent":"Mozilla/5.0 ...","ip":"45.152.31.27"},"elapsed_time":2.87}
 ```
 
@@ -60,7 +60,7 @@ target\release\turnstile-solver.exe
 **Linux / 容器内的有头模式：** 镜像里内置了 `xvfb`，entrypoint 在 `HEADLESS=0`（默认）时会自动
 起一个 1920x1080 的虚拟屏幕并把 `DISPLAY=:99` 传下去。所以要在容器里跑真页面模式：
 ```
-docker run -d -p 407:407 -e API_KEY=<你的密钥> \
+docker run -d -p 3000:3000 -e API_KEY=<你的密钥> \
   -e HEADLESS=0 -e TURNSTILE_PAGE_MODE=real turnstile-solver
 ```
 实测（`tools/test-sites/RESULTS-matrix.md`）：同一份镜像，headless 拿不到 Turnstile token，
@@ -102,7 +102,7 @@ docker buildx build --platform linux/amd64,linux/arm64 -t turnstile-solver .
 （`chrome-linux64` / `chrome-linux-arm64`）。其它架构（例如 `linux/arm/v7`）回退到 Debian 的
 `chromium` 包。构建阶段会校验浏览器架构与目标架构是否一致，不一致直接失败，不会产出坏镜像。
 
-无论哪种方式，API 都在 `http://localhost:407`。
+无论哪种方式，API 都在 `http://localhost:3000`。
 
 ### ARM 常见问题
 
@@ -129,7 +129,7 @@ gh workflow run docker            # 或 Actions 页面 → docker → Run workfl
 
 ```
 docker pull ghcr.io/kyuphoenix/cloudflare-solver:latest
-docker run -d -p 407:407 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudflare-solver:latest
+docker run -d -p 3000:3000 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudflare-solver:latest
 ```
 
 用 compose 时无需再写 `build`，`docker-compose.yml` 已经是拉镜像的形态：
@@ -172,11 +172,11 @@ docker run -d -p 407:407 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudflare
 
 ```bash
 # 提交 → 拿 taskId
-curl "http://localhost:407/turnstile?url=https://example.com&sitekey=0x4AAAAAAA..." \
+curl "http://localhost:3000/turnstile?url=https://example.com&sitekey=0x4AAAAAAA..." \
   -H "Authorization: Bearer $API_KEY"
 
 # 轮询 → 拿 token
-curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
+curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
 ```
 
 请求参数：`url`、`sitekey` 必填，可选 `action`、`cdata`、`proxy`、`timeout`（秒，10-180）。
@@ -223,7 +223,7 @@ curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KE
 - 逗号分隔的多个值全部有效，便于无停机轮换：`API_KEY="new-key,old-key"`。
 
 ```
-docker run -d -p 407:407 -e API_KEY=$(openssl rand -hex 24) turnstile-solver
+docker run -d -p 3000:3000 -e API_KEY=$(openssl rand -hex 24) turnstile-solver
 ```
 
 用 `docker-compose.yml` 时，`environment.API_KEY` 的默认值是一个**占位密钥**（见文件里的
@@ -310,7 +310,7 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| PORT | 407 | 容器内 HTTP 端口 |
+| PORT | 3000 | 容器内 HTTP 端口 |
 | MAX_BROWSERS | 3 | **最大浏览器数**（含默认浏览器），clamp 1..16。1 个是「默认浏览器」（直连或 `DEFAULT_PROXY`）处理无自带代理的请求；剩下的 `MAX_BROWSERS-1` 个是「代理浏览器」（常驻，桥内热替换上游）处理自带代理的请求，**代理并发 = MAX_BROWSERS-1（默认 2）**。旧变量 `BROWSERS` 仍作为别名。**`MAX_BROWSERS=1` 进入串行模式**：单浏览器 + 单桥（上游热替换）+ 单队列，直连 / 自带代理 / `DEFAULT_PROXY` 都走同一个桥、排同一个队，总并发固定 1（详见「扩容」一节） |
 | TABS | 10 | 默认浏览器的上下文数（决定「无代理请求」的并发），clamp 1..50 |
 
@@ -413,7 +413,7 @@ WARP 出口的行为细节：
 
 ```bash
 # 只开这一个开关就行（镜像里已经内置 sing-box）
-docker compose run --rm -e WARP=1 -p 407:407 solver
+docker compose run --rm -e WARP=1 -p 3000:3000 solver
 # 或者写进 .env / compose：WARP: "1"
 ```
 
@@ -462,13 +462,13 @@ docker compose run --rm -e WARP=1 -p 407:407 solver
 
 ```
 # 四个副本，各自一个端口（compose 无法把同一宿主机端口发布两次）
-docker run -d --name solver-1 --shm-size=1g -p 407:407 -e API_KEY=<你的密钥> turnstile-solver
-docker run -d --name solver-2 --shm-size=1g -p 408:407 -e API_KEY=<你的密钥> turnstile-solver
-docker run -d --name solver-3 --shm-size=1g -p 409:407 -e API_KEY=<你的密钥> turnstile-solver
-docker run -d --name solver-4 --shm-size=1g -p 410:407 -e API_KEY=<你的密钥> turnstile-solver
+docker run -d --name solver-1 --shm-size=1g -p 3000:3000 -e API_KEY=<你的密钥> turnstile-solver
+docker run -d --name solver-2 --shm-size=1g -p 3001:3000 -e API_KEY=<你的密钥> turnstile-solver
+docker run -d --name solver-3 --shm-size=1g -p 3002:3000 -e API_KEY=<你的密钥> turnstile-solver
+docker run -d --name solver-4 --shm-size=1g -p 3003:3000 -e API_KEY=<你的密钥> turnstile-solver
 ```
 
-4 个容器占用 407-410 端口，每个各自一套浏览器池。请求在这几个端口间轮询，吞吐随核数近似线性增长。
+4 个容器占用 3000-3003 端口，每个各自一套浏览器池。请求在这几个端口间轮询，吞吐随核数近似线性增长。
 
 单实例并行 20 次（2 浏览器 x 10 上下文）。真实 Linux 机器上约 2-3 秒/次；满载时平均约 5.7 秒
 （24 核机器实测 CPM 566，200/200 成功）。

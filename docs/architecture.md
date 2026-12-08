@@ -513,15 +513,15 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 
 ```bash
 # 起服务（有头，容器外需要自己有显示器或 Xvfb）
-DEBUG=1 PORT=407 API_KEY=k ./turnstile-solver &
+DEBUG=1 PORT=3000 API_KEY=k ./turnstile-solver &
 
 # Turnstile 桩模式
-curl -s "http://127.0.0.1:407/turnstile?url=https://example.com&sitekey=0xAAAA..." -H "x-api-key: k"
+curl -s "http://127.0.0.1:3000/turnstile?url=https://example.com&sitekey=0xAAAA..." -H "x-api-key: k"
 # → {"errorId":0,"taskId":"..."}  然后轮询：
-curl -s "http://127.0.0.1:407/result?id=<taskId>" -H "x-api-key: k"
+curl -s "http://127.0.0.1:3000/result?id=<taskId>" -H "x-api-key: k"
 
 # IUAM / cf_clearance（建议带上同出口的 proxy）
-curl -s -X POST "http://127.0.0.1:407/cf_clearance" -H "x-api-key: k" -H "Content-Type: application/json" \
+curl -s -X POST "http://127.0.0.1:3000/cf_clearance" -H "x-api-key: k" -H "Content-Type: application/json" \
   -d '{"url":"https://nowsecure.nl","proxy":"socks5://user:pass@host:port","timeout":120}'
 ```
 
@@ -602,11 +602,11 @@ npx wrangler secret put TURNSTILE_SECRET
 
 ```bash
 # 桩模式：url 用靶站，sitekey 用靶站的 sitekey
-curl -s "http://127.0.0.1:407/turnstile?url=https://<靶站>.workers.dev/&sitekey=1x00000000000000000000AA" \
+curl -s "http://127.0.0.1:3000/turnstile?url=https://<靶站>.workers.dev/&sitekey=1x00000000000000000000AA" \
   -H "x-api-key: $API_KEY"
 # 拿到 token 后 POST /api/verify，再把 Set-Cookie 带上访问 /api/protected 应为 200
 # 或用一键脚本：
-node worker/tools/e2e.mjs https://<靶站>.workers.dev http://127.0.0.1:407 $API_KEY
+node worker/tools/e2e.mjs https://<靶站>.workers.dev http://127.0.0.1:3000 $API_KEY
 ```
 
 **B) 测 cf_clearance（必须挂在「自己的域名」上并开 WAF 挑战）**
@@ -619,7 +619,7 @@ node worker/tools/e2e.mjs https://<靶站>.workers.dev http://127.0.0.1:407 $API
 
 ```bash
 # solver 现场解 clearance，再用【同一出口 + 同一 UA】反查
-node worker/tools/verify-clearance.mjs https://target.example.com http://127.0.0.1:407 $API_KEY "socks5://..."
+node worker/tools/verify-clearance.mjs https://target.example.com http://127.0.0.1:3000 $API_KEY "socks5://..."
 ```
 
 判定：`ok: true`（200 且无 `cf-mitigated`）+ 不带 cookie 返回 403 挑战 ⇒ **clearance 真实有效**。

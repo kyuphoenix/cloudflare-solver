@@ -8,10 +8,10 @@ services:
     # 该镜像包已设为 Public，可直接 pull，无需 docker login。
     # 更新到最新一次手动构建：docker compose pull && docker compose up -d
     #
-    # 宿主机端口:容器端口。容器内端口由下面的 PORT 决定（默认 407），
-    # 要换对外端口改左边即可，例如 "8080:407"。
+    # 宿主机端口:容器端口。容器内端口由下面的 PORT 决定（默认 3000），
+    # 要换对外端口改左边即可，例如 "8080:3000"。
     ports:
-      - "407:407"
+      - "3000:3000"
     # 回收 chrome 僵尸子进程并转发信号，保证容器优雅退出
     init: true
     # /dev/shm 太小 chrome 会崩（docker 默认 64MB，ARM 小板子上更小）
@@ -31,7 +31,7 @@ services:
       # 取消注释即生效；改完需要重建容器：docker compose up -d --force-recreate
       #
       # 容器内 HTTP 监听端口（改这里要同步改上面 ports 的右侧）
-      # PORT: "407"
+      # PORT: "3000"
       # 最大浏览器数（含默认浏览器），clamp 1..16，默认 3。
       #   其中 1 个是「默认浏览器」（直连或 DEFAULT_PROXY），处理没自带代理的请求；
       #   剩下的 MAX_BROWSERS-1 个是「代理浏览器」（常驻，桥内热替换上游），

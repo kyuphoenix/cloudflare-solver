@@ -27,7 +27,7 @@ fn default_timeout_ms() -> usize {
 }
 
 fn main() {
-    let port = env_usize("PORT", 407) as u16;
+    let port = env_usize("PORT", 3000) as u16;
     // 最大浏览器数：默认浏览器 1 个 + (MAX_BROWSERS-1) 个代理浏览器。
     // 默认 3 → 代理并发 = 2。兼容旧变量 BROWSERS 作为别名。
     let max_browsers = env_usize("MAX_BROWSERS", 0);

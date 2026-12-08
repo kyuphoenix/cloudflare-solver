@@ -7,10 +7,10 @@ Cloudflare Solver 的 HTTP 接口。求解是**异步**的：提交任务立即�
 
 ## 接口地址
 
-部署后默认监听容器内 `407` 端口，对外地址取决于你的映射，例如：
+部署后默认监听容器内 `3000` 端口，对外地址取决于你的映射，例如：
 
 ```
-http://localhost:407
+http://localhost:3000
 ```
 
 ## 认证方式
@@ -61,11 +61,11 @@ GET 用查询参数，POST 用 JSON body 里的同名字段。
 ```
 
 ```bash
-curl "http://localhost:407/turnstile?url=https://example.com&sitekey=0x4AAAAAAA..." \
+curl "http://localhost:3000/turnstile?url=https://example.com&sitekey=0x4AAAAAAA..." \
   -H "Authorization: Bearer $API_KEY"
 
 # POST JSON
-curl -X POST "http://localhost:407/turnstile" -H "Authorization: Bearer $API_KEY" \
+curl -X POST "http://localhost:3000/turnstile" -H "Authorization: Bearer $API_KEY" \
   -H "content-type: application/json" \
   -d '{"url":"https://example.com","sitekey":"0x4AAAAAAA..."}'
 ```
@@ -81,7 +81,7 @@ curl -X POST "http://localhost:407/turnstile" -H "Authorization: Bearer $API_KEY
 | timeout | 否 | 单次求解总预算，10–180 秒（越界 clamp）。不传用服务端默认（`timeOut`）；传了覆盖本次预算 |
 
 ```bash
-curl "http://localhost:407/cf_clearance?url=https://example.com&proxy=http://user:pass@host:port" \
+curl "http://localhost:3000/cf_clearance?url=https://example.com&proxy=http://user:pass@host:port" \
   -H "Authorization: Bearer $API_KEY"
 ```
 
@@ -145,7 +145,7 @@ curl "http://localhost:407/cf_clearance?url=https://example.com&proxy=http://use
 ```
 
 ```bash
-curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
+curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
 ```
 
 ## GET /health
@@ -171,7 +171,7 @@ curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KE
 import time
 import requests
 
-API = "http://localhost:407"
+API = "http://localhost:3000"
 HEADERS = {"Authorization": "Bearer sk-你的令牌"}
 
 
@@ -200,7 +200,7 @@ print(solve_token("https://example.com", "0x4AAAAAAA..."))
 ### Node.js
 
 ```javascript
-const API = "http://localhost:407";
+const API = "http://localhost:3000";
 const headers = { Authorization: "Bearer sk-你的令牌" };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -225,15 +225,15 @@ solveToken("https://example.com", "0x4AAAAAAA...").then(console.log);
 
 ```bash
 # Turnstile
-curl "http://localhost:407/turnstile?url=https://example.com&sitekey=0x4AAAAAAA..." \
+curl "http://localhost:3000/turnstile?url=https://example.com&sitekey=0x4AAAAAAA..." \
   -H "Authorization: Bearer $API_KEY"
 
 # cf_clearance
-curl "http://localhost:407/cf_clearance?url=https://example.com&timeout=60" \
+curl "http://localhost:3000/cf_clearance?url=https://example.com&timeout=60" \
   -H "Authorization: Bearer $API_KEY"
 
 # 轮询结果
-curl "http://localhost:407/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
+curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
 ```
 
 ---
