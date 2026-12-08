@@ -66,12 +66,14 @@ docker run -d -p 3000:3000 -e API_KEY=<你的密钥> \
 实测（`tools/test-sites/RESULTS-matrix.md`）：同一份镜像，headless 拿不到 Turnstile token，
 headed + Xvfb 正常拿到。屏幕尺寸可用 `XVFB_SCREEN` 调。
 
-或者直接用仓库里的 `docker-compose.yml` —— 它拉取 GitHub Actions 构建好的多架构镜像
-（`ghcr.io/kyuphoenix/cloudflare-solver:latest`），不在本地编译：
+或者直接用仓库里的 compose 示例 —— 它拉取 GitHub Actions 构建好的多架构镜像
+（`ghcr.io/kyuphoenix/cloudflare-solver:latest`），不在本地编译。
+仓库里的文件名带 `.example`，**拉取后先复制一份再启动**：
 
 ```
-cp .env.example .env      # 填好自己的 API_KEY
-docker compose up -d      # 首次会自动拉取镜像
+cp docker-compose.example.yml docker-compose.yml
+cp .env.example .env                  # 填好自己的 API_KEY
+docker compose up -d                  # 首次会自动拉取镜像
 ```
 
 更新到最新一次构建：`docker compose pull && docker compose up -d`。
@@ -145,7 +147,7 @@ docker pull ghcr.io/kyuphoenix/cloudflare-solver:latest
 docker run -d -p 3000:3000 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudflare-solver:latest
 ```
 
-用 compose 时无需再写 `build`，`docker-compose.yml` 已经是拉镜像的形态：
+用 compose 时无需再写 `build`，`docker-compose.example.yml` 已经是拉镜像的形态：
 `docker compose pull && docker compose up -d` 即可更新。
 
 #### 镜像里都是什么（arm64 实测）
@@ -239,10 +241,11 @@ curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_K
 docker run -d -p 3000:3000 -e API_KEY=$(openssl rand -hex 24) turnstile-solver
 ```
 
-用 `docker-compose.yml` 时，`environment.API_KEY` 的默认值是一个**占位密钥**（见文件里的
-`CHANGE_ME-...`）。它能让容器开箱即跑，但任何人都猜得到，所以正式部署前务必替换：
+用 compose 时，`environment.API_KEY` 的默认值是一个**占位密钥**（见 `docker-compose.example.yml`
+里的 `CHANGE_ME-...`）。它能让容器开箱即跑，但任何人都猜得到，所以正式部署前务必替换：
 
 ```
+cp docker-compose.example.yml docker-compose.yml
 cp .env.example .env
 # 编辑 .env，填入 openssl rand -hex 24 生成的密钥
 docker compose up -d
@@ -310,8 +313,8 @@ IUAM 模式思路相同，只是把桩页面换成真实目标页，完成后从
 > 架构 / 模块地图 / 请求生命周期 / 代理与指纹的实现细节，见
 > [`docs/architecture.md`](docs/architecture.md)。
 
-全部可选，默认值即可开箱使用。`docker-compose.yml` 与 `.env.example` 里已列出全部变量（注释形式，
-取消注释即生效）。默认值编译进程序，不在镜像里，所以改 `docker-compose.yml` 不需要重新构建镜像。
+全部可选，默认值即可开箱使用。`docker-compose.example.yml` 与 `.env.example` 里已列出全部变量
+（注释形式，取消注释即生效）。默认值编译进程序，不在镜像里，所以改 compose 不需要重新构建镜像。
 
 **鉴权**
 
@@ -366,7 +369,7 @@ WARP 出口的行为细节：
 - 运行期有看门狗盯着 sing-box，进程挂了自动重启（重启后仍是同一个账号/同一出口）。
 - `MAX_BROWSERS=1` 串行模式下同样生效：无代理请求走 WARP，自带代理请求走客户端代理。
 - 换容器重建时容器内 `/app/warp-state.json` 会丢，于是会重新匿名注册（功能不受影响）。
-  想跨容器复用就把数据卷挂到 `WARP_STATE`（`docker-compose.yml` 末尾有示例）。
+  想跨容器复用就把数据卷挂到 `WARP_STATE`（`docker-compose.example.yml` 末尾有示例）。
 
 **浏览器**
 

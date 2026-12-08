@@ -3,6 +3,9 @@ api.txt
 *.log
 .env
 
+# 用户从 .example 复制出来的本地 compose（含密钥），勿提交
+docker-compose.yml
+
 # Turnstile widget 密钥，勿提交
 .tsw/
 tools/test-sites/*/.wrangler/
