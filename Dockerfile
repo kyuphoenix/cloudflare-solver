@@ -11,7 +11,7 @@
 FROM debian:bookworm-slim AS build
 
 ARG TARGETARCH
-ARG RUST_VERSION=1.80.0
+ARG RUST_VERSION=1.88.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates build-essential pkg-config \
