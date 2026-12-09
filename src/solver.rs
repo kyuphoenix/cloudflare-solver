@@ -1290,6 +1290,31 @@ fn real_page_mode() -> bool {
 
 // 真实页面模式下的探针：挂件坐标、token。都是通用选择器，不针对任何具体站点。
 // viewport 下的 x,y,宽 —— 高度可能为 0（挂件刚 create、默认 0x0 时点不中），所以只要求宽度
+/// 把浏览器真实的 UA-CH 完整取下来（需安全上下文），用作 UA 覆盖时的 metadata。
+///
+/// 只给 `userAgent` 不给 metadata，Chrome 会把 brands/fullVersionList 清空（实测
+/// `brands: []`、`platform: "Linux"`），反而造出一个新的矛盾特征。
+const REAL_PAGE_JS_UA_METADATA: &str = r#"
+(async () => {
+  const u = navigator.userAgentData;
+  if (!u) return 'null';
+  const hi = await u.getHighEntropyValues([
+    'architecture', 'bitness', 'fullVersionList', 'model', 'platformVersion', 'uaFullVersion', 'wow64'
+  ]);
+  return JSON.stringify({
+    brands: u.brands,
+    fullVersionList: hi.fullVersionList || u.brands,
+    mobile: u.mobile,
+    platform: u.platform,
+    platformVersion: hi.platformVersion || '',
+    architecture: hi.architecture || '',
+    model: hi.model || '',
+    bitness: hi.bitness || '',
+    wow64: !!hi.wow64,
+  });
+})()
+"#;
+
 const REAL_PAGE_JS_WIDGET: &str = r#"
 (() => {
   const el = document.querySelector('.cf-turnstile, #turnstile-container');
@@ -1470,6 +1495,14 @@ fn solve_turnstile_real_page(
     let setup_started = Instant::now();
     cdp.call("Page.enable", "{}", timeout)?;
     cdp.call("Network.enable", "{}", timeout)?;
+    // headless 的自动化痕迹修补（`TURNSTILE_HEADLESS_TELLS=1`，默认关）。
+    //
+    // 差分实测（docs/turnstile-investigation.md §23）：同一台机器上 headless 与 headed
+    // 的可观测面只差两处根因 —— UA 里的 `HeadlessChrome`，以及 `screen` 的 800x600
+    // （headless 默认屏幕；emulation 只改视口不改 screen）。screen 由下面的
+    // setDeviceMetricsOverride 的 screenWidth/screenHeight 对齐；UA 在本函数
+    // 导航前后的「两段式」修补（见下方）。
+    let patch_tells = crate::browser::patch_headless_tells();
     let setup_ms = setup_started.elapsed().as_millis();
 
     let navigation_started = Instant::now();
@@ -1481,6 +1514,47 @@ fn solve_turnstile_real_page(
     // 不是指纹。改为轮询 document.readyState，天然幂等。
     real_page_wait_ready(cdp, Instant::now() + Duration::from_secs(12));
     std::thread::sleep(Duration::from_millis(1200));
+
+    // 两段式 UA 修补（headless 专用，`TURNSTILE_HEADLESS_TELLS=1`）：
+    // 第一段导航得到的页面是安全上下文，此时才能读到**真实的 UA-CH**（brands /
+    // fullVersionList / architecture 等）；拿完整份备份 → 下发 UA 覆盖 → 重新加载。
+    // 这样文档请求、navigator.userAgent、UA-CH 三者完全一致，不会出现「UA 干净了但
+    // brands 变空」这种更显眼的新矛盾（实测只改 UA 会把 UA-CH 全部清空）。
+    if patch_tells && cdp.headless {
+        let ua = cdp
+            .evaluate_string_with_timeout("navigator.userAgent", Duration::from_secs(5))
+            .unwrap_or_default();
+        if ua.contains("HeadlessChrome") {
+            let meta = cdp
+                .evaluate_string_with_timeout(REAL_PAGE_JS_UA_METADATA, Duration::from_secs(5))
+                .ok()
+                .filter(|text| text.starts_with('{'))
+                .unwrap_or_else(|| "{}".to_string());
+            let fixed = ua.replace("HeadlessChrome", "Chrome");
+            let params = format!(
+                "{{\"userAgent\":{},\"userAgentMetadata\":{}}}",
+                json::string(&fixed),
+                meta
+            );
+            match cdp.call("Network.setUserAgentOverride", &params, Duration::from_secs(5)) {
+                Ok(_) => {
+                    if let Some(t) = trace.as_ref() {
+                        t.note(format!("UA patched: {}", fixed));
+                    }
+                    if std::env::var("DEBUG").is_ok() {
+                        println!("[RealPage] UA 已换成正式 UA（去 HeadlessChrome），metadata={}", meta);
+                    }
+                    // 重载：让文档请求本身也带上干净 UA
+                    let _ = cdp.call("Page.reload", "{}", timeout);
+                    real_page_wait_ready(cdp, Instant::now() + Duration::from_secs(12));
+                    std::thread::sleep(Duration::from_millis(1200));
+                }
+                Err(err) => eprintln!("[RealPage] UA override failed: {}", err),
+            }
+        } else if let Some(t) = trace.as_ref() {
+            t.note(format!("UA patch skipped (current={})", ua));
+        }
+    }
 
     // 新开的标签页可能被挤到窗口可视区外，Page.bringToFront 会把它变成活动页，
     // 否则 Input.dispatchMouseEvent 的坐标对不上真实可点区域
@@ -1500,9 +1574,15 @@ fn solve_turnstile_real_page(
             let mut parts = value.split('x');
             let width = parts.next()?.trim().parse::<u32>().ok()?;
             let height = parts.next()?.trim().parse::<u32>().ok()?;
-            Some(format!("{{\"width\":{},\"height\":{},\"deviceScaleFactor\":1,\"mobile\":false}}", width, height))
+            Some((width, height))
         })
-        .unwrap_or_else(|| "{\"width\":1366,\"height\":900,\"deviceScaleFactor\":1,\"mobile\":false}".to_string());
+        .unwrap_or((1366, 900));
+    // screenWidth/screenHeight 必须一起给：否则 `screen.width/height` 还是 headless 的
+    // 800x600，跟视口 1366x900 自相矛盾（差分实测里这就是第二处不同）。
+    let viewport_params = format!(
+        "{{\"width\":{},\"height\":{},\"deviceScaleFactor\":1,\"mobile\":false,\"screenWidth\":{},\"screenHeight\":{},\"positionX\":20,\"positionY\":20}}",
+        viewport_params.0, viewport_params.1, viewport_params.0, viewport_params.1
+    );
     let _ = cdp.call("Emulation.setDeviceMetricsOverride", &viewport_params, Duration::from_secs(5));
 
     // 真页面模式下窗口会被 Chrome 缩放挪动（1050x1001 @23,5 的变化会污染坐标）。
@@ -1564,6 +1644,8 @@ fn solve_turnstile_real_page(
         t.screenshot(cdp, "widget-found");
         t.ax_snapshot(cdp, "widget-found");
         t.events(cdp, Duration::from_millis(500), "after-nav");
+        // 可观测面快照：headless 与 headed 在同一台机器上的差异清单就从这里来
+        t.fingerprint(cdp, "widget-found");
     }
     if std::env::var("DEBUG").is_ok() {
         let frames = real_page_eval(cdp, REAL_PAGE_JS_FRAMES, Duration::from_secs(5)).unwrap_or_default();
@@ -1811,6 +1893,7 @@ fn solve_turnstile_real_page(
         t.ax_snapshot(cdp, "final");
         t.screenshot(cdp, "final");
         t.sample_page_events(cdp, "final");
+        t.fingerprint(cdp, "final");
         t.events(cdp, Duration::from_millis(1200), "final");
     }
 

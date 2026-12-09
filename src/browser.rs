@@ -215,6 +215,16 @@ impl ChromeWorker {
             args.push("--headless=new".to_string());
             args.push("--hide-scrollbars".to_string());
             args.push("--mute-audio".to_string());
+            // headless 默认对外报 `(pointer: coarse)` / `(hover: none)`：
+            // 一个有鼠标点击行为却「没有指针能力」的浏览器，是 Turnstile 最爱的
+            // 机器人特征之一（headless vs headed 差分实测，见 docs §23）。
+            // Blink 枚举值：PointerType none=1 coarse=2 fine=4；HoverType none=1 hover=2。
+            if patch_headless_tells() {
+                args.push(
+                    "--blink-settings=primaryPointerType=4,primaryHoverType=2,availablePointerTypes=4,availableHoverTypes=2"
+                        .to_string(),
+                );
+            }
         }
 
         args.push("--disable-extensions".to_string());
@@ -479,6 +489,19 @@ pub(crate) struct DevTools {
     pub(crate) pointer: Option<(f64, f64)>,
     // xorshift64* 状态，给轨迹的抖动/弓形/overshoot 用
     pub(crate) rng: u64,
+}
+
+/// `TURNSTILE_HEADLESS_TELLS` 开关（默认关）。
+/// 
+/// 打开后修补 headless 与 headed 的差异：UA 里的 `HeadlessChrome`、`screen` 的
+/// 800x600、以及 `(pointer: fine)` / `(hover: hover)`（对应下面的 --blink-settings）。
+pub(crate) fn patch_headless_tells() -> bool {
+    std::env::var("TURNSTILE_HEADLESS_TELLS")
+        .map(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            value != "0" && value != "off" && value != "false"
+        })
+        .unwrap_or(false)
 }
 
 impl DevTools {

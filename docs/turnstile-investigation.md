@@ -1212,3 +1212,82 @@ Accessibility / DOM.getBoxModel / Page / Input），改动风险大于收益。
 - 也就是说：把「点击」这件事做得再像人，也补不上 headless 的环境特征缺口。
   下一步该做 **headless vs headed 的可观测面差分**（UA-CH、WebGL、`navigator.*`、
   屏幕/`outer*`、字体/canvas 指纹等），单变量逐项验证。
+
+---
+
+## 23. headless vs headed 可观测面差分（2026-12-09）：补平三处，仍是 600010
+
+用同一台机器、同一个二进制、同一个靶站（`ts-test-b.workers.dev`），分别在 headless 与
+headed（Xvfb :99）下把页面可观测面全量采一遍做差分。取证通道见 §21，快照 JS 在
+`src/trace.rs`（`TURNSTILE_TRACE_DIR` 下产出 `fingerprint-*.json`）。
+
+### 23.1 第一轮差分：只有 4 处不同（38 项里）
+
+| 项 | headless | headed | 属性 |
+|---|---|---|---|
+| `navigator.userAgent` / `appVersion` | `... HeadlessChrome/159.0.0.0 ...` | `... Chrome/159.0.0.0 ...` | 根因① |
+| `screen` | `800x600` | `1366x900` | 根因② |
+| `headlessTells` | `uaHasHeadless=true ...` | `false` | 由前两项派生 |
+
+**相同**（这才是关键信息）：`webgl1/webgl2` 的 VENDOR/RENDERER/UNMASKED 串、`canvas2d`
+哈希、`fonts`、`plugins/mimeTypes`、`pdfViewerEnabled`、`notifPerm`、`uad`（UA-CH 低熵）、
+`uadHigh`（UA-CH 高熵：brands / fullVersionList / architecture / bitness / platformVersion）、
+`windowSize/outerSize`、`dpr`、`tz`、`chromeObj/chromeRuntime`、`webdriver`、`hardwareConcurrency`、
+`deviceMemory`、`maxTouchPoints`。
+
+### 23.2 第二轮（补上行为层探针）又暴露两处
+
+| 项 | headless | headed |
+|---|---|---|
+| `matchMedia` | `hover=false anyHover=false pointerFine=false anyPointerFine=false` | 全 `true` |
+| `raf` / `paint` / `connection` | 32 帧/500ms、fp=460ms、downlink=1.55 | 31 帧/500ms、fp=408ms、downlink=1.6 |
+
+`(pointer: fine)=false` 而页面又收到鼠标点击 —— 「没有指针设备的设备却在点鼠标」是经典
+自动化特征。第三轮补测（scrollbar/`docClient`、`windowPos`/`availLeft`、`userActivation`、
+`chrome.loadTimes/csi`、`AudioContext`、`document.fonts.size`、`colorGamut`）全部一致，
+只剩时间戳类差异（`loadTimes/csi` 的绝对时间、`paint` 毫秒数、`downlink` 小数位）—— 都是
+环境固有抖动，不构成特征。
+
+### 23.3 三处已经补平（`TURNSTILE_HEADLESS_TELLS=1`，默认关）
+
+1. **UA**：`Browser.getVersion`/页面读到的 UA 去掉 `HeadlessChrome` → `Chrome`；
+   **必须两段式**：先在已加载的安全上下文里用 `getHighEntropyValues` 把真实 UA-CH 整份备份，
+   再 `Network.setUserAgentOverride(userAgent + userAgentMetadata)`，然后 `Page.reload`。
+   踩过的坑：只给 `userAgent` 会把 UA-CH 清空（`brands: []`、`platform` 变空），
+   等于用一个更显眼的新矛盾换掉旧矛盾。
+2. **screen**：`Emulation.setDeviceMetricsOverride` 补上 `screenWidth/screenHeight/
+   positionX/positionY`（之前只给了 `width/height`，改的只是视口，`screen.*` 还是 800x600）。
+3. **pointer/hover**：headless 启动旗标加
+   `--blink-settings=primaryPointerType=4,primaryHoverType=2,availablePointerTypes=4,availableHoverTypes=2`
+   （Blink 枚举：PointerType none=1 coarse=2 fine=4；HoverType none=1 hover=2）。
+
+补平后重新差分：**JS 可观测面 0 处实质差异**（只剩时间戳抖动）。
+
+### 23.4 结果：仍然过不去
+
+| 组 | 结果 |
+|---|---|
+| headless + 三处补平 ×3（passive 3s，8 次点击，45s） | ✗ 3/3 `ERROR_CAPTCHA_UNSOLVABLE`，页内日志仍是 `before-interactive → after-interactive → 0.4s 后 error 600010` |
+
+### 23.5 判读：判别点在 JS 面之下
+
+- DOM/JS 可观测面已经和 headed 逐项一致（UA、UA-CH、screen、pointer/hover、canvas、
+  WebGL、字体、API 可用性、窗口几何全部相同），CF 还是给 `600010`。
+- 所以剩下的判别维度只能是 **JS 读不到的东西**：输入事件的时间/合并特征（`pointermove`
+  的间隔分布、`getCoalescedEvents`）、渲染/合成层的帧与绘制行为、以及挑战 iframe 自己
+  发出的遥测请求内容。
+- 这也解释了为什么「把点击做得更像人」和「把 DOM 指纹补齐」都不动结果：CF 在这两处
+  都不是主要判据（针对本靶站的 managed 挂件）。
+- 生产默认仍然是 **headed**；`TURNSTILE_HEADLESS_TELLS` 保持默认关，等把判别点定位
+  之后再决定是否打开。
+
+### 23.6 下一步（按性价比排序）
+
+1. **输入事件时间线取证**：在靶站页面上挂 capture 监听，记录 `pointermove/pointerdown/up`
+   的 `timeStamp`、`getCoalescedEvents().length`、`movementX/Y`，headed/headless 各采一份对比
+   —— 这项 JS 可读，且和「人味」直接相关。
+2. **挑战 iframe 的网络取证**：把 `Network.requestWillBeSent` 的 postData 与
+   `Network.responseReceived` 的体积/端点按时间轴对齐（现在的 trace 只留了 URL 过滤后的
+   CDP 事件，需要补 postData 采集），比较 headless 与 headed 是否走了不同的挑战分支。
+3. 若两者仍无差异，则判别点很可能在**合成器/帧调度**（headless 没有真实 vsync 源），
+   这条只能靠 headed + Xvfb 规避 —— 也就是维持现在的默认。

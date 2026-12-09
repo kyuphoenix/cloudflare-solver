@@ -56,6 +56,195 @@ const JS_PAGE_EVENTS: &str = r#"
 })()
 "#;
 
+/// 浏览器可观测面快照（headless vs headed 差分用）。
+///
+/// 全部是**同步**可读的项（不依赖 await），因为挑战页里跑得越少越好；
+/// 目的不是做完整指纹，而是找「headless 与 headed 在同一台机器上不一样」的项。
+const JS_FINGERPRINT: &str = r#"
+(async () => {
+  const out = {};
+  const nav = navigator;
+  const safe = (fn, fallback) => { try { return fn(); } catch (e) { return fallback + ':' + e.message; } };
+  out.ua = nav.userAgent;
+  out.appVersion = nav.appVersion;
+  out.platform = nav.platform;
+  out.vendor = nav.vendor;
+  out.vendorSub = nav.vendorSub;
+  out.productSub = nav.productSub;
+  out.webdriver = String(nav.webdriver);
+  out.language = nav.language;
+  out.languages = (nav.languages || []).join(',');
+  out.hardwareConcurrency = nav.hardwareConcurrency;
+  out.deviceMemory = String(nav.deviceMemory);
+  out.maxTouchPoints = nav.maxTouchPoints;
+  out.plugins = (nav.plugins || []).length;
+  out.pluginNames = Array.from(nav.plugins || []).map((p) => p.name).join('|');
+  out.mimeTypes = (nav.mimeTypes || []).length;
+  out.pdfViewerEnabled = String(nav.pdfViewerEnabled);
+  out.cookieEnabled = nav.cookieEnabled;
+  out.onLine = nav.onLine;
+  out.doNotTrack = String(nav.doNotTrack);
+  out.uad = safe(() => nav.userAgentData ? JSON.stringify({
+    brands: nav.userAgentData.brands,
+    mobile: nav.userAgentData.mobile,
+    platform: nav.userAgentData.platform,
+  }) : 'none', 'ERR');
+  out.chromeObj = safe(() => window.chrome ? Object.keys(window.chrome).join('|') : 'none', 'ERR');
+  out.chromeRuntime = safe(() => String(!!(window.chrome && window.chrome.runtime)), 'ERR');
+  out.windowSize = innerWidth + 'x' + innerHeight + ' outer=' + outerWidth + 'x' + outerHeight;
+  out.screen = [screen.width, screen.height, screen.availWidth, screen.availHeight, screen.colorDepth, screen.pixelDepth, screen.orientation ? screen.orientation.type : 'none'].join('|');
+  out.dpr = devicePixelRatio;
+  out.tz = safe(() => Intl.DateTimeFormat().resolvedOptions().timeZone, 'ERR');
+  out.notifPerm = safe(() => typeof Notification === 'undefined' ? 'none' : Notification.permission, 'ERR');
+  out.colorScheme = safe(() => matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light', 'ERR');
+  out.webgl1 = safe(() => {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+    if (!gl) return 'none';
+    const d = gl.getExtension('WEBGL_debug_renderer_info');
+    return [gl.getParameter(gl.VENDOR), gl.getParameter(gl.RENDERER),
+      d ? gl.getParameter(d.UNMASKED_VENDOR_WEBGL) : '',
+      d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : '',
+      gl.getParameter(gl.VERSION), gl.getParameter(gl.MAX_TEXTURE_SIZE)].join(' | ');
+  }, 'ERR');
+  out.webgl2 = safe(() => {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl2');
+    if (!gl) return 'none';
+    const d = gl.getExtension('WEBGL_debug_renderer_info');
+    return [gl.getParameter(gl.VERSION), d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : ''].join(' | ');
+  }, 'ERR');
+  out.canvas2d = safe(() => {
+    const c = document.createElement('canvas');
+    c.width = 220; c.height = 50;
+    const x = c.getContext('2d');
+    x.textBaseline = 'top';
+    x.font = '14px Arial';
+    x.fillStyle = '#f60';
+    x.fillRect(0, 0, 100, 20);
+    x.fillStyle = '#069';
+    x.fillText('cf solver 测试', 2, 2);
+    const url = c.toDataURL();
+    let h = 0;
+    for (let i = 0; i < url.length; i++) h = (h * 31 + url.charCodeAt(i)) | 0;
+    return url.length + ':' + h;
+  }, 'ERR');
+  out.fonts = safe(() => ['Arial', 'Courier New', 'Times New Roman', 'Segoe UI', 'Wingdings', 'DejaVu Sans', 'Noto Color Emoji']
+    .map((f) => document.fonts.check('12px "' + f + '"') ? 1 : 0).join(''), 'ERR');
+  out.audio = safe(() => (window.OfflineAudioContext || window.webkitOfflineAudioContext) ? 'present' : 'none', 'ERR');
+  out.headlessTells = [
+    'uaHasHeadless=' + /Headless/i.test(nav.userAgent),
+    'outerZero=' + (outerWidth === 0 || outerHeight === 0),
+    'pluginsZero=' + ((nav.plugins || []).length === 0),
+    'webdriverTrue=' + (nav.webdriver === true),
+    'chromeMissing=' + !window.chrome,
+  ].join(' ');
+  // 高熵 UA-CH（需安全上下文；不是 https 时会回空值 —— 那就当参考）
+  try {
+    if (nav.userAgentData && nav.userAgentData.getHighEntropyValues) {
+      const hi = await nav.userAgentData.getHighEntropyValues([
+        'architecture', 'bitness', 'fullVersionList', 'model', 'platformVersion', 'uaFullVersion', 'wow64'
+      ]);
+      out.uadHigh = JSON.stringify(hi);
+    } else {
+      out.uadHigh = 'none';
+    }
+  } catch (e) {
+    out.uadHigh = 'ERR:' + e.message;
+  }
+  out.scrollbar = safe(() => [
+    'inner=' + innerWidth + ',' + innerHeight,
+    'docClient=' + document.documentElement.clientWidth + ',' + document.documentElement.clientHeight,
+    'bodyClient=' + (document.body ? document.body.clientWidth : -1),
+    'scrollHeight=' + document.documentElement.scrollHeight,
+    'vv=' + (window.visualViewport ? Math.round(window.visualViewport.width) + ',' + Math.round(window.visualViewport.height) + ' scale=' + window.visualViewport.scale : 'none'),
+  ].join(' '), 'ERR');
+  out.windowPos = safe(() => [
+    'screenXY=' + screenX + ',' + screenY,
+    'screenLeftTop=' + screenLeft + ',' + screenTop,
+    'availLeftTop=' + screen.availLeft + ',' + screen.availTop,
+    'orientation=' + (screen.orientation ? screen.orientation.angle : 'none'),
+  ].join(' '), 'ERR');
+  out.userActivation = safe(() => nav.userActivation ? ['active=' + nav.userActivation.isActive, 'everActive=' + nav.userActivation.hasBeenActive].join(' ') : 'none', 'ERR');
+  out.chromeTimings = safe(() => {
+    const parts = [];
+    if (window.chrome && window.chrome.loadTimes) parts.push('loadTimes=' + JSON.stringify(window.chrome.loadTimes()));
+    if (window.chrome && window.chrome.csi) parts.push('csi=' + JSON.stringify(window.chrome.csi()));
+    return parts.length ? parts.join(' | ') : 'none';
+  }, 'ERR');
+  out.misc = safe(() => [
+    'historyLen=' + history.length,
+    'windowName=' + JSON.stringify(String(window.name)),
+    'fontCount=' + (document.fonts ? document.fonts.size : -1),
+    'colorGamutSrgb=' + matchMedia('(color-gamut: srgb)').matches,
+    'dynamicRangeStd=' + matchMedia('(dynamic-range: standard)').matches,
+    'storage=' + (nav.storage ? 'present' : 'none'),
+    'idb=' + (window.indexedDB ? 'present' : 'none'),
+  ].join(' '), 'ERR');
+  out.audioCtx = safe(() => {
+    const C = window.AudioContext || window.webkitAudioContext;
+    if (!C) return 'none';
+    const ctx = new C();
+    const info = 'sampleRate=' + ctx.sampleRate + ' state=' + ctx.state + ' baseLatency=' + (ctx.baseLatency || 'n/a');
+    try { ctx.close(); } catch (e) {}
+    return info;
+  }, 'ERR');
+  // 行为层/环境层：纯 DOM 指纹对不上时，这些才是真正区分 headless 的东西
+  out.matchMedia = safe(() => [
+    'hover=' + matchMedia('(hover: hover)').matches,
+    'anyHover=' + matchMedia('(any-hover: hover)').matches,
+    'pointerFine=' + matchMedia('(pointer: fine)').matches,
+    'anyPointerFine=' + matchMedia('(any-pointer: fine)').matches,
+    'reducedMotion=' + matchMedia('(prefers-reduced-motion: reduce)').matches,
+    'forcedColors=' + matchMedia('(forced-colors: active)').matches,
+    'displayMode=' + matchMedia('(display-mode: browser)').matches,
+  ].join(' '), 'ERR');
+  out.connection = safe(() => {
+    const c = nav.connection;
+    return c ? ['effectiveType=' + c.effectiveType, 'rtt=' + c.rtt, 'downlink=' + c.downlink, 'saveData=' + c.saveData].join(' ') : 'none';
+  }, 'ERR');
+  out.gpu = safe(() => (nav.gpu ? 'present' : 'none'), 'ERR');
+  out.voices = safe(() => (window.speechSynthesis ? window.speechSynthesis.getVoices().length : -1), 'ERR');
+  out.documentState = safe(() => ['hasFocus=' + document.hasFocus(), 'vis=' + document.visibilityState, 'hidden=' + document.hidden].join(' '), 'ERR');
+  out.paint = safe(() => performance.getEntriesByType('paint').map((e) => e.name + '=' + Math.round(e.startTime)).join(','), 'ERR');
+  out.timingResolution = safe(() => {
+    const a = performance.now(), b = performance.now();
+    return 'delta=' + (b - a) + ' origin=' + Math.round(performance.timeOrigin);
+  }, 'ERR');
+  out.mediaDevices = await (async () => {
+    try {
+      if (!nav.mediaDevices || !nav.mediaDevices.enumerateDevices) return 'none';
+      const list = await nav.mediaDevices.enumerateDevices();
+      return list.length + ' (' + list.map((d) => d.kind).join(',') + ')';
+    } catch (e) {
+      return 'ERR:' + e.message;
+    }
+  })();
+  // requestAnimationFrame 的节律：headless 若没有真实帧源，这里会明显异常
+  out.raf = await new Promise((resolve) => {
+    let frames = 0;
+    let deltas = [];
+    let last = performance.now();
+    const t0 = last;
+    const tick = () => {
+      const now = performance.now();
+      deltas.push(Math.round((now - last) * 10) / 10);
+      last = now;
+      frames++;
+      if (now - t0 < 500) requestAnimationFrame(tick);
+      else resolve(frames + ' frames/500ms deltas=' + deltas.slice(0, 8).join(','));
+    };
+    requestAnimationFrame(tick);
+    setTimeout(() => resolve('timeout frames=' + frames), 2000);
+  });
+  // pointerrawupdate / getCoalescedEvents 是否可用（真实鼠标遥测的细节）
+  out.pointerCaps = safe(() => ['PointerEvent=' + (typeof PointerEvent !== 'undefined'),
+    'getCoalescedEvents=' + !!(window.PointerEvent && PointerEvent.prototype && PointerEvent.prototype.getCoalescedEvents),
+    'onpointerrawupdate=' + ('onpointerrawupdate' in window)].join(' '), 'ERR');
+  return JSON.stringify(out);
+})()
+"#;
+
 pub struct Trace {
     dir: PathBuf,
     started: Instant,
@@ -244,6 +433,15 @@ impl Trace {
             .evaluate_string_with_timeout(&expression, Duration::from_secs(5))
             .unwrap_or_else(|err| format!("eval failed: {}", err));
         self.note(format!("hit-{} at ({:.1},{:.1}) {}", label, x, y, result));
+    }
+
+    /// 采一张浏览器可观测面快照（headless / headed 差分用）。
+    pub fn fingerprint(&self, cdp: &mut DevTools, label: &str) {
+        let text = cdp
+            .evaluate_string_with_timeout(JS_FINGERPRINT, Duration::from_secs(10))
+            .unwrap_or_else(|err| format!("{{\"error\":\"eval failed: {}\"}}", err));
+        self.append(&format!("fingerprint-{}.json", label), &text);
+        self.note(format!("fingerprint {} captured ({} B)", label, text.len()));
     }
 
     /// 把靶站自己的 Turnstile 事件日志采下来（带绝对时间），用于判断事件的先后。
