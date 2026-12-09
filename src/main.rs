@@ -5,6 +5,7 @@ mod server;
 mod tasks;
 mod proxy;
 mod warp;
+mod trace;
 mod ws;
 mod tui;
 

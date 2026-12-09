@@ -188,6 +188,9 @@
 
 **headless 合计 0/15，headed 15/15，零例外。**
 
+> 「到底是没点中、还是点了被拒」已在 §21 用取证（截图 + AX + 页内回调 + 绝对时间对齐）定案：
+> **点击确实送达挂件，CF 判定失败并不发 token（error 600010）**。
+
 ### 4.2 action / cData 的作用位置（site-B 服务端强校验）
 
 | 打桩时传的 | token | `/verify` | siteverify 回传 |
@@ -1059,3 +1062,101 @@ body（约 4.9 KB）稳定含：`<title>Just a moment...</title>`、`challenge-p
 - **并发压测**（甲骨文 4 OCPU，单 WARP 出口，Turnstile）：串行 1 并发 **15.8/min**（3.7s/任务）；
   单浏览器 4 并发 **28.5/min**（8.3s）；8 并发 25.3/min（18.2s）；16 并发 23.8/min（36.7s）。
   即 **4 并发是这台机器的甜点**，再高只增延迟不增吞吐（CPU 打满，`cpu≈398%`、`mem≈2.2 GiB`）。
+
+---
+
+## 21. headless 到底是「没点中」还是「点了被拒」：600010 取证（2026-12-09 定案）
+
+之前只记了「headless 0/15、headed 15/15」，没回答一个更关键的问题：headless 下是
+**点击根本没送到挂件**，还是**点击送到了、CF 判机器不给 token**？这两件事的修法完全不同
+（前者改坐标/输入通道，后者改可观测特征）。这次加了取证通道，直接看证据。
+
+### 21.1 取证通道（`src/trace.rs`，`TURNSTILE_TRACE_DIR` 开启，默认关闭零开销）
+
+| 产物 | 拿到什么 | 为什么必须用它 |
+|---|---|---|
+| `trace.log` | 带**相对 + 绝对毫秒（`@epoch`）**的时间线 | 把「我们点下去的时刻」和「页面回调的时刻」逐毫秒对齐 |
+| `shot-*.png` | 每一步截图 | headless 下唯一能直接看到「CF 看到的那一帧」的证据 |
+| `ax-*.txt` | Accessibility 树裁剪（含 `checked` 等属性） | 挂件在**闭源 shadow root + 跨域 iframe** 里，`querySelector` 拿不到；AX 树能 |
+| `events-*.log` | `Runtime.consoleAPICalled` / `Runtime.exceptionThrown` / `Log.entryAdded` / `Network.loadingFailed` | 挑战平台自己的报错是「CF 主动拒绝」的直接证据 |
+| `hit-*.txt` | `elementsFromPoint` 栈 | 证明点击坐标下面到底是哪个元素 |
+| `page-events` | 靶站自己的 `window.__tsEvents`（`render` / `before-interactive` / `after-interactive` / `error <code>` / `token`，都带 `Date.now()`） | 事件时刻是**绝对毫秒**，可跟本机时钟直接相减 |
+
+> 顺带一个容易误读的点：`REAL_PAGE_JS_FRAMES` 打印的 `no-iframe/frames=0` **不代表挂件没渲染**。
+> CF 把 iframe 放在**closed** shadow root 里，页面 JS（`querySelectorAll` + `shadowRoot`）看不见它，
+> 而 AX 树看得到（`Iframe | Widget containing a Cloudflare security challenge`）。
+> 这次 headless / headed 两边都打印 `no-iframe`，headed 却能过 —— 所以它只能当“JS 视角”看。
+
+### 21.2 实验设置
+
+- 环境：WSL2 / 2 vCPU / 1.9 GB，Chromium 1255（Chrome for Testing 版，~140），`--headless=new`；
+  对照组 headed 用 `Xvfb :99`（1366x900x24）。
+- 靶站：`https://ts-test-b.850183221.workers.dev/`（managed 模式，sitekey `0x4AAAAAAGg8t0iSYSdezuny`）。
+  **不用自定义域**：`ts-b.kyuhou.org` 现在挂了 WAF 规则，直接返回 IUAM 整页挑战，落地页里根本没有 Turnstile 挂件。
+- 参数（两组完全相同）：`TURNSTILE_PAGE_MODE=real MAX_BROWSERS=1 TABS=1
+  TURNSTILE_REAL_PASSIVE_MS=3000 TURNSTILE_REAL_MAX_CLICKS=8 timeout=45s`，即约 3s 开始点。
+- 点击坐标由挂件容器盒算出（`x+33, y+33`，加抖动），两边同一套代码、同一个 UA 覆盖、同一个出口 IP。
+
+### 21.3 结果（一次代表性运行，时间单位 epoch ms）
+
+**headed（对照组）：过**
+
+```
++2.7s  widget found
++3.18s click1 (406,267)  dispatchMouseEvent ok
++4.99s token issued, len=816        → status ready
+```
+
+**headless：不过，而且能看清发生在哪一步**
+
+```
++2.2s  widget found（页面日志此刻只有 render）
++3.10s click1 (407,267)  dispatchMouseEvent ok      ← 点击已经派发
++6.51s click2 (407,269)
+  页内日志（绝对时刻）：
+    render            t=428877
+    before-interactive t=432021   ← click1（431016）之后 1.0s
+    after-interactive  t=434822   ← click2（434418）之后 0.40s
+    error 600010       t=435181   ← after-interactive 之后 0.36s
+  再往后：click3..click8 只让挂件重复 before-interactive → after-interactive，
+          error 600010 反复出现，token 一直不出现
+```
+
+**headless 零点击对照（38s，`TURNSTILE_REAL_MAX_CLICKS=0`）：**
+
+```
+页内日志只有：render t=…374625 → before-interactive t=…377393
+38s 内没有 after-interactive、没有 error、也没有 token（一直停在「Verify you are human」）
+```
+
+截图对照（同一坐标）：
+
+- 点击前：`Verify you are human` + 空复选框（正常交互态）；
+- 点击后 250ms~1s：`⚠ Verification failed / Troubleshoot`，页面日志 `error 600010`。
+
+### 21.4 判读
+
+1. **点击确实送达挂件**，不是「没点中」：
+   - CDP 三次 `Input.dispatchMouseEvent`（move/press/release）全部成功，无错误；
+   - 命中测试显示点击点下方是 `DIV#turnstile-container.cf-turnstile` 的 shadow host
+     （headed 用同一坐标同一样命中结果，而 headed 能过）；
+   - **CF 自己的 `after-interactive` 回调在点击后 0.36~0.40s 触发** —— 说明挂件收到了这次交互；
+   - 截图从「空复选框」变成「Verification failed」。
+2. **不给 token 的原因是 CF 判定失败**：`error 600010` 属于官方文档里的 `600*` 家族
+   （"generic challenge failure"：挑战看到了它认为是机器人的信号，直接不发 token；
+   单个码的细分含义官方明确写了「其余数字为内部使用」）。
+3. **失败不是点击“打断”了自动验算**：零点击对照 38s 内既不报错也不给 token（停在
+   `before-interactive`）；错误只在**交互之后**出现。headless 下 managed 挂件会渲染出复选框、
+   也接受点击，但一交互就判失败。
+4. **同机同页同坐标同 UA，headed 5s 过** —— 差异只能来自 headless 本身可被 JS/渲染层观测到的特征，
+   与 IP、出口、坐标、输入通道都无关。
+
+### 21.5 结论与后续方向
+
+- headless 过不了属于 **第二类：点了，CF 认机器、不下发 token（600010）**。
+  改点击逻辑（坐标、抖动、悬浮时长、xdotool 真鼠标）**不会**有帮助 —— 这次已经证明点击到达了挂件。
+- 要提 headless 通过率只能动「headless 的可观测特征」，候选按性价比：
+  `--headless=new` 是否仍暴露 HeadlessChrome 系信号、UA-CH（`brands`/`fullVersionList`）与真实 UA 的一致性、
+  WebGL/`webglrenderer`、`navigator.plugins`/`mimeTypes`、`Notification.permission`、
+  屏幕/`window.outer*` 尺寸、字体与 canvas 指纹。逐项单变量验证，别一次改一堆。
+- 生产默认仍然是 headed（本结论不改变默认值）。

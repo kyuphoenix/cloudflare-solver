@@ -1450,6 +1450,23 @@ fn solve_turnstile_real_page(
     let deadline = started_at + timeout;
     cdp.attempted_authentications.clear();
 
+    // 取证模式（`TURNSTILE_TRACE_DIR`）：把过盾过程中的客观证据落盘——
+    // 截图 / AX 快照 / 挑战平台的 console 与网络失败 / 点击命中测试。
+    // 不设环境变量时 `trace` 是 None，下面的钩子全是空转。
+    let trace = crate::trace::Trace::from_env();
+    if let Some(t) = trace.as_ref() {
+        t.note(format!(
+            "solve start headless={} url={} sitekey={} timeout={:?}",
+            cdp.headless,
+            request.url,
+            request.sitekey.join(","),
+            timeout
+        ));
+        // 挑战平台自己说的话（console / JS 异常 / 网络失败）只有在 Log+Runtime 开了才收得到。
+        let _ = cdp.call("Log.enable", "{}", Duration::from_secs(5));
+        let _ = cdp.call("Runtime.enable", "{}", Duration::from_secs(5));
+    }
+
     let setup_started = Instant::now();
     cdp.call("Page.enable", "{}", timeout)?;
     cdp.call("Network.enable", "{}", timeout)?;
@@ -1538,6 +1555,16 @@ fn solve_turnstile_real_page(
             "real-page mode: no Turnstile widget on page (link expired / sitekey mismatch)".to_string(),
         );
     }
+    if let Some(t) = trace.as_ref() {
+        t.note(format!(
+            "widget found at +{}ms: {}",
+            started_at.elapsed().as_millis(),
+            widget
+        ));
+        t.screenshot(cdp, "widget-found");
+        t.ax_snapshot(cdp, "widget-found");
+        t.events(cdp, Duration::from_millis(500), "after-nav");
+    }
     if std::env::var("DEBUG").is_ok() {
         let frames = real_page_eval(cdp, REAL_PAGE_JS_FRAMES, Duration::from_secs(5)).unwrap_or_default();
         println!("[RealPage +{:>6}ms] frames(before clicks) {}", started_at.elapsed().as_millis(), frames);
@@ -1564,6 +1591,15 @@ fn solve_turnstile_real_page(
         if token.len() > 20 {
             let elapsed = started_at.elapsed();
             let elapsed_ms = elapsed.as_millis();
+            if let Some(t) = trace.as_ref() {
+                t.note(format!(
+                    "token issued after {}ms ({} clicks) len={}",
+                    started_at.elapsed().as_millis(),
+                    clicks,
+                    token.len()
+                ));
+                t.screenshot(cdp, "success");
+            }
             let timings = StageTimings {
                 browser_ms: 0,
                 device_ms: 0,
@@ -1601,6 +1637,9 @@ fn solve_turnstile_real_page(
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(15_000);
         if started_at.elapsed() < Duration::from_millis(passive_ms) {
+            if let Some(t) = trace.as_ref() {
+                t.sample_page_events(cdp, "passive");
+            }
             std::thread::sleep(Duration::from_millis(400));
             continue;
         }
@@ -1655,6 +1694,17 @@ fn solve_turnstile_real_page(
                     clicks
                 );
             }
+            if let Some(t) = trace.as_ref() {
+                let label = format!("click{}", clicks + 1);
+                t.note(format!(
+                    "{} target=({:.1},{:.1}) widget=({:.0},{:.0} w{:.0}) statePre={}",
+                    label, target_x, target_y, x, y, width, _state
+                ));
+                // 点之前先证明「这个坐标下面到底是哪个元素」：命中 CF 的 iframe = 点对了；
+                // 命中别的元素 = 坐标/布局问题，和 CF 无关。
+                t.hit_test(cdp, target_x, target_y, &label);
+                t.screenshot(cdp, &format!("{}-before", label));
+            }
             // 人类化轨迹：先从挂件下方移过来，再落到复选框，按下/抬起之间停 60~140ms
             let approach = format!(
                 "{{\"type\":\"mouseMoved\",\"modifiers\":0,\"buttons\":0,\"button\":\"none\",\"x\":{},\"y\":{}}}",
@@ -1685,6 +1735,13 @@ fn solve_turnstile_real_page(
                     println!("[RealPage +{:>6}ms] click error: {}", started_at.elapsed().as_millis(), err);
                 }
             }
+            if let Some(t) = trace.as_ref() {
+                let label = format!("click{}", clicks + 1);
+                match &pressed {
+                    Ok(()) => t.note(format!("{} dispatchMouseEvent ok (move/press/release)", label)),
+                    Err(err) => t.note(format!("{} dispatchMouseEvent FAILED: {}", label, err)),
+                }
+            }
             clicks += 1;
 
             // 点完立刻回读坐标与状态：若页面把挂件移走了（或点击把页面顶偏），下一轮会用新坐标
@@ -1696,6 +1753,16 @@ fn solve_turnstile_real_page(
                     let frames = real_page_eval(cdp, REAL_PAGE_JS_FRAMES, Duration::from_secs(5)).unwrap_or_default();
                     println!("[RealPage +{:>6}ms] afterClick frames={}", started_at.elapsed().as_millis(), frames);
                 }
+            }
+            if let Some(t) = trace.as_ref() {
+                let label = format!("click{}", clicks);
+                t.note(format!("{} after {}ms state={}", label, 250, probe));
+                // 点完这一帧的 AX 树：复选框 checked 没变 → 点击没被挂件接受；
+                // 出现 "Verification failed" / "Error 300030" → 挂件收到了、CF 拒了。
+                t.ax_snapshot(cdp, &format!("{}-after", label));
+                t.screenshot(cdp, &format!("{}-after", label));
+                t.sample_page_events(cdp, &format!("{}-after", label));
+                t.events(cdp, Duration::from_millis(700), &format!("{}-after", label));
             }
         }
         // 点完就等：Turnstile 的判定是异步的，几百毫秒连发只会把挂件反复重置。
@@ -1724,6 +1791,19 @@ fn solve_turnstile_real_page(
                 last_refront = Instant::now();
             }
         }
+    }
+
+    if let Some(t) = trace.as_ref() {
+        let final_state =
+            real_page_eval(cdp, REAL_PAGE_JS_STATE, Duration::from_secs(5)).unwrap_or_default();
+        t.note(format!(
+            "timeout after {} clicks state={}",
+            clicks, final_state
+        ));
+        t.ax_snapshot(cdp, "final");
+        t.screenshot(cdp, "final");
+        t.sample_page_events(cdp, "final");
+        t.events(cdp, Duration::from_millis(1200), "final");
     }
 
     Err(format!(

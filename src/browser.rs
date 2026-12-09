@@ -596,6 +596,43 @@ impl DevTools {
         Ok(())
     }
 
+    /// 在一段窗口内「收而不发」：把这段时间到达的事件都读出来，返回 (method, params)。
+    ///
+    /// 只给调试取证用（`TURNSTILE_TRACE_DIR`）：比如抓挑战平台自己的 console 报错
+    /// 和网络失败 —— 那是「CF 主动拒绝」的直接证据，比看挂件状态更硬。
+    pub(crate) fn drain_events(&mut self, window: Duration) -> Vec<(String, String)> {
+        let deadline = Instant::now() + window;
+        let mut out = Vec::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let slice = std::cmp::min(deadline - now, Duration::from_millis(150));
+            match self.read_message(now + slice) {
+                Ok(message) => {
+                    let Ok(value) = json::parse(&message) else {
+                        continue;
+                    };
+                    let Some(method) = value.get("method").and_then(|item| item.as_str()) else {
+                        continue;
+                    };
+                    let params = value
+                        .get("params")
+                        .map(|item| item.stringify())
+                        .unwrap_or_default();
+                    out.push((method.to_string(), params));
+                    if out.len() >= 400 {
+                        break;
+                    }
+                }
+                // 小窗口读超时 = 这段时间没有更多事件
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
     pub(crate) fn wait_for_event(&mut self, method: &str, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         loop {
