@@ -1160,3 +1160,55 @@ body（约 4.9 KB）稳定含：`<title>Just a moment...</title>`、`challenge-p
   WebGL/`webglrenderer`、`navigator.plugins`/`mimeTypes`、`Notification.permission`、
   屏幕/`window.outer*` 尺寸、字体与 canvas 指纹。逐项单变量验证，别一次改一堆。
 - 生产默认仍然是 headed（本结论不改变默认值）。
+
+---
+
+## 22. 人类化指针轨迹（2026-12-09）：加了，但不是 headless 的瓶颈
+
+按「轨迹不是 headed 的瓶颈，但可能是 headless 的瓶颈」这个假设做了实现 + A/B 实测。
+**结论：轨迹已换成 minimum-jerk 曲线，headed 依旧全过，headless 依旧 100% 600010。**
+
+### 22.1 实现（`src/browser.rs`，`TURNSTILE_POINTER=simple` 可退回旧行为）
+
+旧行为（之前）：一次 `mouseMoved` 从「挂件下方 70px 的中点」直接跳到复选框，坐标 ±3px 抖动，
+press 保持 50–99ms。在 CF 的 pointermove 遥测里就是「凭空出现的一次点击」，而且每次点击
+起点完全相同。
+
+新行为（`click_human`）：
+
+| 要素 | 做法 |
+|---|---|
+| 起点 | 继承**上一次落点**（`DevTools::pointer`）；首次在视口里随机 |
+| 路径 | minimum-jerk 速度剖面 `s(t)=10t³-15t⁴+6t⁵`（先加速后减速到零） |
+| 采样 | ~60Hz（步长 = 时长/步数，16ms 量级），19 步 / 344px 实测量级 |
+| 弯曲 | 垂直方向弓形偏移 = 位移的 2%~6%，方向随机 |
+| 抖动 | 每个采样点 ±0.6px 亚像素噪声 |
+| overshoot | 约 30% 次数冲到位移的 3%~10%（封顶 12px）再回修正 2–4 步；<25px 不算 |
+| 落点 | 最终一帧 ±0.7px（不要求像素级精确） |
+| hover | 按下前随机停 90–280ms |
+| 按压 | 保持 50–99ms 抖动 |
+
+实测轨迹日志（headed，344px 移动）：
+`human path (149,496) -> (407,269) dist=344 steps=19 bow=-8.1 over=0.0`（耗时 ~300ms）。
+
+IUAM（整页挑战）那条路的 `click_with_path` **故意没动** —— 它对 CDP 域有限制（只能
+Accessibility / DOM.getBoxModel / Page / Input），改动风险大于收益。
+
+### 22.2 A/B 实测（同一台 WSL 机、同一靶站 `ts-test-b.workers.dev`、同 UA、同出口）
+
+| 组 | 参数 | 结果 |
+|---|---|---|
+| headed + 人类轨迹 | passive 3s，6 次点击上限，timeout 40s | **3/3 过**，5.82 / 5.92 / 6.04 s（旧实现是 4.99 s，多出来的 0.9s 是轨迹+hover） |
+| headless + 人类轨迹 | passive 3s，8 次，timeout 45s | ✗ `600010`（page-events: `before-interactive` → `after-interactive` → `error 600010`） |
+| headless + 人类轨迹 | passive 3s，6 次，timeout 40s ×2 | ✗ 两次都是 `600010`，各出现 2~3 个「before → after → 600010」循环 |
+| headless + 人类轨迹 | passive **15s**（等挂件真的变成可交互再点），3 次，timeout 45s | ✗ `ERROR_CAPTCHA_UNSOLVABLE`（3 clicks），页内日志 `after-interactive` 后 0.42s 就 `error 600010` |
+
+### 22.3 判读
+
+- 轨迹各种“更像人”的维度（采样密度、速度剖面、弓形、overshoot、hover）**都补上了**，
+  headless 仍然在**交互后 ~0.4s** 被判 `600010`（generic challenge failure）。
+- 同一份代码、同一坐标、同一出口，headed 3/3 全过 —— 说明**差异不在指针输入**，
+  而在 headless 浏览器本身可被 JS/渲染层观测到的特征。
+- 也就是说：把「点击」这件事做得再像人，也补不上 headless 的环境特征缺口。
+  下一步该做 **headless vs headed 的可观测面差分**（UA-CH、WebGL、`navigator.*`、
+  屏幕/`outer*`、字体/canvas 指纹等），单变量逐项验证。

@@ -1705,22 +1705,12 @@ fn solve_turnstile_real_page(
                 t.hit_test(cdp, target_x, target_y, &label);
                 t.screenshot(cdp, &format!("{}-before", label));
             }
-            // 人类化轨迹：先从挂件下方移过来，再落到复选框，按下/抬起之间停 60~140ms
-            let approach = format!(
-                "{{\"type\":\"mouseMoved\",\"modifiers\":0,\"buttons\":0,\"button\":\"none\",\"x\":{},\"y\":{}}}",
-                x + width / 2.0,
-                y + 70.0
-            );
-            let t_approach = Instant::now();
-            let approach_r = cdp.call("Input.dispatchMouseEvent", &approach, Duration::from_secs(5));
-            if std::env::var("DEBUG").is_ok() {
-                println!(
-                    "[RealPage +{:>6}ms] approach took {}ms err={:?}",
-                    started_at.elapsed().as_millis(),
-                    t_approach.elapsed().as_millis(),
-                    approach_r.as_ref().err()
-                );
-            }
+            // 指针轨迹：默认走人类化轨迹（minimum-jerk 曲线 + 弓形偏移 + 亚像素抖动
+            // + overshoot 回修正 + hover 停顿），起点继承上一次落点。
+            // TURNSTILE_POINTER=simple 退回「一次直线跳变」的旧行为，方便 A/B。
+            let human_pointer = std::env::var("TURNSTILE_POINTER")
+                .map(|value| value.trim() != "simple")
+                .unwrap_or(true);
             let backfill = format!(
                 "[RealPage] frames(before click {})",
                 clicks + 1
@@ -1729,7 +1719,25 @@ fn solve_turnstile_real_page(
                 let frames = real_page_eval(cdp, REAL_PAGE_JS_FRAMES, Duration::from_secs(5)).unwrap_or_default();
                 println!("[RealPage +{:>6}ms] {} {}", started_at.elapsed().as_millis(), backfill, frames);
             }
-            let pressed = cdp.click(target_x, target_y, Duration::from_secs(5));
+            if let Some(t) = trace.as_ref() {
+                t.note(format!(
+                    "click{} pointer={}",
+                    clicks + 1,
+                    if human_pointer { "human" } else { "simple" }
+                ));
+            }
+            let pressed = if human_pointer {
+                cdp.click_human(target_x, target_y, Duration::from_secs(5))
+            } else {
+                // 旧行为：一次 mouseMoved 从挂件下方直线跳过来，再按下/松开
+                let approach = format!(
+                    "{{\"type\":\"mouseMoved\",\"modifiers\":0,\"buttons\":0,\"button\":\"none\",\"x\":{},\"y\":{}}}",
+                    x + width / 2.0,
+                    y + 70.0
+                );
+                let _ = cdp.call("Input.dispatchMouseEvent", &approach, Duration::from_secs(5));
+                cdp.click(target_x, target_y, Duration::from_secs(5))
+            };
             if std::env::var("DEBUG").is_ok() {
                 if let Err(err) = &pressed {
                     println!("[RealPage +{:>6}ms] click error: {}", started_at.elapsed().as_millis(), err);
@@ -1738,7 +1746,7 @@ fn solve_turnstile_real_page(
             if let Some(t) = trace.as_ref() {
                 let label = format!("click{}", clicks + 1);
                 match &pressed {
-                    Ok(()) => t.note(format!("{} dispatchMouseEvent ok (move/press/release)", label)),
+                    Ok(()) => t.note(format!("{} dispatchMouseEvent ok (path/hover/press/release)", label)),
                     Err(err) => t.note(format!("{} dispatchMouseEvent FAILED: {}", label, err)),
                 }
             }

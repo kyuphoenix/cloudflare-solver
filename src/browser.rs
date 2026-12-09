@@ -474,16 +474,29 @@ pub(crate) struct DevTools {
     // proxies we've already sent creds for, so we don't loop on authRequired
     pub(crate) attempted_authentications: Vec<String>,
     pub(crate) headless: bool,
+    // 虚拟指针：人类化轨迹的起点必须继承上一次落点（每次都从同一个固定点
+    // 「传送」过去，在 CF 的 pointermove 遥测里是显眼的机器特征）
+    pub(crate) pointer: Option<(f64, f64)>,
+    // xorshift64* 状态，给轨迹的抖动/弓形/overshoot 用
+    pub(crate) rng: u64,
 }
 
 impl DevTools {
     pub(crate) fn connect(url: &str, timeout: Duration, headless: bool) -> Result<Self, String> {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x5DEECE66D)
+            ^ (std::process::id() as u64) << 32
+            | 1;
         Ok(Self {
             ws: WebSocket::connect(url, timeout)?,
             next_id: 1,
             interception_state: None,
             attempted_authentications: Vec::new(),
             headless,
+            pointer: None,
+            rng: seed,
         })
     }
 
@@ -733,7 +746,151 @@ impl DevTools {
         }
         r?;
 
+        self.pointer = Some((x, y));
         Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // 人类化指针（minimum-jerk 轨迹）
+    //
+    // CF 的绕测会把指针轨迹当特征：跳过中间帧直接落在复选框上、每次点击都从同一个
+    // 固定点↔传送“过去，都是自动化标记。人类手部移动可以用 minimum-jerk 速度剖面
+    // 很好地近似（先加速、再减速到零），所以轨迹这么生成：
+    //
+    //   1. 起点 = 上一次的落点（首次在视口里随便一个位置）；
+    //   2. 路径加一个垂直方向的弓形偏移（真实胳膊不是直线运动）；
+    //   3. 每 ~16ms 一个采样点（≈60Hz，和真实 pointermove 一个量级），加亚像素抖动；
+    //   4. 部分次数会 overshoot 几像素再回修正（落地振荡）；
+    //   5. 按下前随机 hover 90~280ms（人不会一到就按）。
+
+    fn rand_unit(&mut self) -> f64 {
+        let mut x = if self.rng == 0 { 0x9E37_79B9_7F4A_7C15 } else { self.rng };
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11;
+        (v as f64) / ((1u64 << 53) as f64)
+    }
+
+    fn rand_range(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + self.rand_unit() * (hi - lo)
+    }
+
+    fn pointer_now(&mut self) -> (f64, f64) {
+        if let Some(p) = self.pointer {
+            return p;
+        }
+        let p = (self.rand_range(120.0, 900.0), self.rand_range(120.0, 620.0));
+        self.pointer = Some(p);
+        p
+    }
+
+    /// 把指针按人类轨迹移到 `(x, y)`（不含按下/松开）。
+    pub(crate) fn move_pointer_human(
+        &mut self,
+        x: f64,
+        y: f64,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let dbg = std::env::var("DEBUG").is_ok();
+        let t0 = Instant::now();
+        let (sx, sy) = self.pointer_now();
+        let dx = x - sx;
+        let dy = y - sy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 1.0 {
+            // 已经在目标上：只做一个 ±1px 的微调，避免“零位移点击”这种非人类形状
+            let px = x + self.rand_range(-1.0, 1.0);
+            let py = y + self.rand_range(-1.0, 1.0);
+            self.send_mouse_moved(px, py, timeout)?;
+            self.pointer = Some((x, y));
+            return Ok(());
+        }
+
+        // 人类完成 300px 左右的移动大约 300~500ms；按距离线性外推，再夹在 160~620ms
+        let duration_ms = (110.0 + dist * 0.55).clamp(160.0, 620.0);
+        // 距离很短时不该还有十几个采样点（2px 的位移人类顶多 3 个点）
+        let steps = if dist < 20.0 {
+            2 + (self.rand_unit() * 3.0) as u32
+        } else {
+            ((duration_ms / 16.0).round() as u32).clamp(8, 40)
+        };
+        // 弓形偏移：位移的 2%~6%，随机方向
+        let bow = dist * self.rand_range(0.02, 0.06) * if self.rand_unit() < 0.5 { -1.0 } else { 1.0 };
+        let nx = -dy / dist;
+        let ny = dx / dist;
+        // 约 30% 的次数冲到目标前方（位移的 3%~10%，封顶 12px），再回修正。
+        // 短距离（<25px）不算 overshoot —— 2px 的位移冲 10px 出奇。
+        let overshoot = if dist > 25.0 && self.rand_unit() < 0.30 {
+            (dist * self.rand_range(0.03, 0.10)).min(12.0)
+        } else {
+            0.0
+        };
+        let ex = x + dx / dist * overshoot;
+        let ey = y + dy / dist * overshoot;
+
+        let step_sleep = Duration::from_millis((duration_ms / steps as f64).round() as u64);
+        for step in 1..=steps {
+            let t = step as f64 / steps as f64;
+            // minimum-jerk: 10t³ - 15t⁴ + 6t⁵
+            let s = 10.0 * t * t * t - 15.0 * t.powi(4) + 6.0 * t.powi(5);
+            let bow_off = bow * (std::f64::consts::PI * t).sin();
+            let px = sx + (ex - sx) * s + nx * bow_off + self.rand_range(-0.6, 0.6);
+            let py = sy + (ey - sy) * s + ny * bow_off + self.rand_range(-0.6, 0.6);
+            self.send_mouse_moved(px, py, timeout)?;
+            std::thread::sleep(step_sleep);
+        }
+
+        // 回修正：overshoot 的补偿，误差逐次变小（落地振荡）
+        if overshoot > 0.0 {
+            let fixes = 2 + (self.rand_unit() * 3.0) as u32;
+            for i in 1..=fixes {
+                let k = i as f64 / (fixes + 1) as f64;
+                let px = ex + (x - ex) * k + self.rand_range(-1.2, 1.2) * (1.0 - k);
+                let py = ey + (y - ey) * k + self.rand_range(-1.2, 1.2) * (1.0 - k);
+                self.send_mouse_moved(px, py, timeout)?;
+                std::thread::sleep(Duration::from_millis(18 + (self.rand_unit() * 22.0) as u64));
+            }
+        }
+
+        // 真正落在目标上（±0.7px，不要求像素级精确）
+        let fx = x + self.rand_range(-0.7, 0.7);
+        let fy = y + self.rand_range(-0.7, 0.7);
+        self.send_mouse_moved(fx, fy, timeout)?;
+        self.pointer = Some((x, y));
+        if dbg {
+            println!(
+                "[Pointer +{:>6}ms] human path ({:.0},{:.0}) -> ({:.0},{:.0}) dist={:.0} steps={} bow={:.1} over={:.1}",
+                t0.elapsed().as_millis(),
+                sx,
+                sy,
+                x,
+                y,
+                dist,
+                steps,
+                bow,
+                overshoot
+            );
+        }
+        Ok(())
+    }
+
+    fn send_mouse_moved(&mut self, x: f64, y: f64, timeout: Duration) -> Result<(), String> {
+        let params = format!(
+            "{{\"type\":\"mouseMoved\",\"modifiers\":0,\"buttons\":0,\"button\":\"none\",\"x\":{:.1},\"y\":{:.1}}}",
+            x, y
+        );
+        self.call("Input.dispatchMouseEvent", &params, timeout)?;
+        Ok(())
+    }
+
+    /// 人类化点击：轨迹 + hover 停顿 + 抖动按压时长。
+    pub(crate) fn click_human(&mut self, x: f64, y: f64, timeout: Duration) -> Result<(), String> {
+        self.move_pointer_human(x, y, timeout)?;
+        let hover = self.rand_range(90.0, 280.0);
+        std::thread::sleep(Duration::from_millis(hover as u64));
+        self.click(x, y, timeout)
     }
 
     /// AX 快照：页面标题（RootWebArea 的 name）+ 所有 iframe 的视口盒子。
