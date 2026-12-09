@@ -43,7 +43,7 @@ fn main() {
     // 默认代理：DEFAULT_PROXY 非空时，无自带代理的请求走它（默认浏览器）
     let mut default_proxy = resolve_default_proxy();
 
-    // WARP 出口：用 sing-box 把 WireGuard 转成本地 HTTP 代理，只接管「无自带代理」的请求。
+    // WARP 出口：交给 usque（MASQUE over QUIC）转成本地 HTTP 代理，只接管「无自带代理」的请求。
     // 启用后 DEFAULT_PROXY 被忽略（WARP 优先）；自带代理的请求仍走代理浏览器，不受影响。
     let warp_exit = if warp::enabled() {
         if default_proxy.is_some() {
@@ -51,7 +51,7 @@ fn main() {
         }
         match warp::WarpExit::start(Duration::from_secs(15)) {
             Ok(exit) => {
-                println!("[WARP] 状态文件：{}", exit.state_path().display());
+                println!("[WARP] 配置文件：{}", exit.config_path().display());
                 default_proxy = Some(exit.proxy());
                 Some(exit)
             }

@@ -93,9 +93,9 @@ docker compose up -d
 ```
 
 - 无自带代理的请求统一走 WARP；**自带 `proxy` 的请求完全不受影响**；`DEFAULT_PROXY` 被忽略。
-- 用镜像内置的 sing-box 把 WireGuard 转成本地 HTTP 代理（用户态 gVisor 栈，
-  **不需要 TUN / NET_ADMIN**，容器普通权限即可）。不设 `WARP=1` 时它完全不会被启动。
-- 首次启动自动匿名注册（无需邮箱密码），写入 `WARP_STATE`，之后复用。
+- 用镜像内置的 usque 把 WARP 隧道（MASQUE / QUIC）转成本地 HTTP 代理，
+  **不需要 TUN / NET_ADMIN**，容器普通权限即可。不设 `WARP=1` 时它完全不会被启动。
+- 首次启动自动匿名注册（无需邮箱密码，也不需交互），写入 `WARP_CONFIG`，之后复用。
 - 启动自检是硬条件：必须真的取到出口 IP；失败重启并重试，第 4 次换新账号重注册，
   5 次都不通直接退出，不会带着死隧道运行。
 
@@ -131,8 +131,8 @@ gh workflow run docker            # 或 Actions 页面 → docker → Run workfl
 docker pull ghcr.io/kyuphoenix/cloudflare-solver:latest
 ```
 
-镜像体积主要就是浏览器：`/opt/chrome` 341 MB、依赖库 81 MB、`sing-box` 73 MB（仅 WARP 用），
-程序本体 2.3 MB，rootfs ≈ 553 MB（已按「从未被进程映射过的文件」做过精简）。
+镜像体积主要就是浏览器：`/opt/chrome` 341 MB、依赖库 81 MB、`usque` 12 MB（仅 WARP 用），
+程序本体 2.3 MB，rootfs ≈ 490 MB（已按「从未被进程映射过的文件」做过精简）。
 细节与「删了会坏的东西」清单见 [`docs/architecture.md`](docs/architecture.md)。
 
 ## 测试靶站

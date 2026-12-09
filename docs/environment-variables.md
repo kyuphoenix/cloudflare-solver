@@ -45,15 +45,15 @@
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `WARP` | 关 | `1` 开启（`WARP_EXIT` 同义）。无自带代理的请求统一走 Cloudflare WARP：用镜像内置的 sing-box 把 WireGuard 转成本地 HTTP 代理（用户态 gVisor 栈，**不需要 TUN/NET_ADMIN**）。启用时 `DEFAULT_PROXY` 被忽略；自带 `proxy` 的请求不受影响 |
-| `WARP_STATE` | `./warp-state.json` | 账号/密钥缓存。不存在时自动匿名注册（无需邮箱密码），写入私钥、peer 公钥、endpoint、`reserved`。想跨容器复用就挂数据卷 |
-| `SING_BOX_BIN` | 自动查找 | sing-box 可执行文件。顺序：本变量 → `PATH` → `/app/sing-box` → `/usr/local/bin/sing-box` |
-| `WARP_LOG_LEVEL` | `warn` | sing-box 日志等级：`warn` / `info` / `debug` |
-| `WARP_MTU` | `1280` | 隧道 MTU，clamp 576..1500 |
+| `WARP` | 关 | `1` 开启（`WARP_EXIT` 同义）。无自带代理的请求统一走 Cloudflare WARP：用镜像内置的 usque 把 WARP 隧道（MASQUE / RFC 9484 CONNECT-IP over QUIC）转成本地 HTTP 代理，**不需要 TUN/NET_ADMIN**。启用时 `DEFAULT_PROXY` 被忽略；自带 `proxy` 的请求不受影响 |
+| `WARP_CONFIG` | `./warp-config.json` | usque 自己的配置文件（`private_key` / `endpoint_v4` / `access_token` / `ipv4` / `ipv6`）。不存在时自动跑 `usque register` 匿名注册（无需邮箱密码）。想跨容器复用就挂数据卷 |
+| `USQUE_BIN` | 自动查找 | usque 可执行文件。顺序：本变量 → `PATH` → `/app/usque` → `/usr/local/bin/usque` |
+| `WARP_DEVICE_NAME` | `cloudflare-solver` | 注册出来的设备名（在 Cloudflare 后台可见，方便区分/清理） |
+| `WARP_IPV6` | 关 | `1` = 让 usque 只用 IPv6 去连 MASQUE 端点（`-6`）。双栈线路漂移时用来钉死线路 |
 | `WARP_PORT` | `0` | 本地代理监听端口，`0` = 自动挑空闲端口 |
-| `WARP_API` | Cloudflare 官方 | 匿名注册接口，一般不用改 |
+| `WARP_STATE` | — | 旧名字，仅作 `WARP_CONFIG` 的兼容别名。新部署请用 `WARP_CONFIG` |
 
-> 启动自检是硬条件：本地端口就绪**不算**成功，必须真的从隧道取到出口 IP。取不到就重启 sing-box
+> 启动自检是硬条件：本地端口就绪**不算**成功，必须真的从隧道取到出口 IP。取不到就重启 usque
 > 重试；第 4 次仍不通会换一个全新账号重注册；5 次都不通直接 `exit(1)`，不会带着死隧道运行。
 
 ## 浏览器

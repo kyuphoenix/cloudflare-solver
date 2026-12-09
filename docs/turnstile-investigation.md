@@ -1054,7 +1054,7 @@ body（约 4.9 KB）稳定含：`<title>Just a moment...</title>`、`challenge-p
   `libnss3`/`libgl1`/`libdrm`/`gbm`；
 - **WARP 出口启动自检**：端口就绪 ≠ 隧道能用（复用账号时偶发 CF 侧旧会话未释放，现象是代理秒回
   `CONNECT 200` 但所有连接 establishment 超时）。现在启动必须**探到真实流量**（取到出口 IP），
-  失败重启 sing-box，第 4 次换新账号重注册，5 次都不通 `exit(1)`；
+  失败重启 usque，第 4 次换新账号重注册，5 次都不通 `exit(1)`；
 - **compose 示例改名** `docker-compose.example.yml`（拉取后先 `cp` 再启动，本地副本已入 `.gitignore`）；
 - **并发压测**（甲骨文 4 OCPU，单 WARP 出口，Turnstile）：串行 1 并发 **15.8/min**（3.7s/任务）；
   单浏览器 4 并发 **28.5/min**（8.3s）；8 并发 25.3/min（18.2s）；16 并发 23.8/min（36.7s）。

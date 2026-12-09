@@ -152,27 +152,27 @@ COPY --from=build /src/src/devices.json /app/src/devices.json
 COPY docker/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
-# WARP 出口需要 sing-box：它把 WireGuard 协议转换成本地 HTTP/SOCKS5 代理（用户态 gVisor
-# 网络栈），所以容器**不需要 TUN 网卡、也不需要 NET_ADMIN**。
+# WARP 出口需要 usque（WARP 官方客户端的开源重实现，走 MASQUE / RFC 9484 CONNECT-IP
+# over QUIC，不涉及 WireGuard 包格式）：它把 WARP 隧道暴露成本地 HTTP 代理，所以容器
+# **不需要 TUN 网卡、也不需要 NET_ADMIN**。
 # 只有 WARP=1 时才会被拉起；不启用就只是一个静静躺在镜像里的二进制。
-# 升版本改 SING_BOX_VERSION 即可。体积：sing-box 二进制约 73 MB（arm64 实测），
-# 整镜像 sizeof 约 +100 MB —— 相比 Chrome（410 MB + 281 MB 依赖）完全不是大头。
-ARG SING_BOX_VERSION=1.14.8
+# 升版本改 USQUE_VERSION 即可。体积：usque 二进制约 12 MB（arm64 实测），
+# 相比 sing-box 的 73 MB 少了 60 MB。
+ARG USQUE_VERSION=4.2.1
 RUN set -eux; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in \
-      amd64) sbarch=amd64 ;; \
-      arm64) sbarch=arm64 ;; \
-      arm)   sbarch=armv7 ;; \
-      *)     sbarch=amd64 ;; \
+      amd64) usqarch=amd64 ;; \
+      arm64) usqarch=arm64 ;; \
+      arm)   usqarch=armv7 ;; \
+      *)     usqarch=amd64 ;; \
     esac; \
-    name="sing-box-${SING_BOX_VERSION}-linux-${sbarch}"; \
-    url="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${name}.tar.gz"; \
-    curl -fsSL --retry 3 --retry-all-errors -o /tmp/sb.tgz "$url"; \
-    tar -xzf /tmp/sb.tgz -C /tmp; \
-    install -m 0755 "/tmp/${name}/sing-box" /app/sing-box; \
-    rm -rf /tmp/sb.tgz "/tmp/${name}"; \
-    /app/sing-box version | head -1
+    url="https://github.com/Diniboy1123/usque/releases/download/v${USQUE_VERSION}/usque_${USQUE_VERSION}_linux_${usqarch}.zip"; \
+    curl -fsSL --retry 3 --retry-all-errors -o /tmp/usque.zip "$url"; \
+    unzip -q /tmp/usque.zip -d /tmp/usque; \
+    install -m 0755 /tmp/usque/usque /app/usque; \
+    rm -rf /tmp/usque.zip /tmp/usque; \
+    /app/usque --help >/dev/null
 
 # 可选运行时旋钮：-e API_KEY=<key> 给 solve 接口加鉴权，
 #                 -e BROWSERS/-e TABS 定池子大小，-e DEBUG=1 出调试日志

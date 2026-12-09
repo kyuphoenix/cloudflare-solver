@@ -26,7 +26,7 @@ services:
 
     # 想让 WARP 账号跨容器复用就加一个卷：
     # volumes:
-    #   - warp-state:/app/warp
-    # 并在 .env 里设 WARP_STATE=/app/warp/warp-state.json
+    #   - warp-config:/app/warp
+    # 并在 .env 里设 WARP_CONFIG=/app/warp/warp-config.json
 # volumes:
-#   warp-state:
+#   warp-config:
