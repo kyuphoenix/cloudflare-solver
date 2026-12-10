@@ -39,7 +39,8 @@ fn main() {
         max_browsers
     }
     .clamp(1, 16);
-    // TABS = **所有浏览器共用**的最大同时求解任务数（= /health 的 capacity），默认 4。
+    // TABS = **每个浏览器进程**的最大同时求解任务数，默认 4；
+    // 总并发上限 = MAX_BROWSERS * TABS（= /health 的 capacity）。
     let tabs = env_usize("TABS", 4).clamp(1, 50);
     let timeout = Duration::from_millis(env_usize("timeOut", default_timeout_ms()) as u64);
     let headless = should_run_headless();

@@ -16,16 +16,16 @@
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `MAX_BROWSERS` | `2` | 最大浏览器数（含默认浏览器），clamp 1..16。`>=2`：1 个「默认浏览器」（直连 / `DEFAULT_PROXY` / `WARP`，只接无自带代理的请求）+ `MAX_BROWSERS-1` 个「代理浏览器」；`1`：没有默认浏览器，所有请求走代理车道。旧名 `BROWSERS` 仍可用 |
-| `TABS` | `4` | **所有浏览器共用**的最大同时求解任务数，clamp 1..50。一个名额 = 一个任务 = 一个独立 `browserContext` + 一个标签页。也是 `/health` 的 `capacity` |
+| `TABS` | `4` | **每个浏览器进程**的最大同时求解任务数，clamp 1..50。总并发 = `MAX_BROWSERS × TABS`（也是 `/health` 的 `capacity`）。一个名额 = 一个独立 `browserContext` + 一个标签页 |
 | `PREWARM_BROWSER` | `1` | 启动时先拉起每台 Chrome。设 `0` 可跳过预热，让第一个请求承担启动开销 |
 | `QUEUE_TIMEOUT_MS` | `20000` | 没有空闲名额时排队等多久，超时返回 `ERROR_NO_SLOT_AVAILABLE`（HTTP 429） |
 
 > **代理车道按「代理信息」分组**：同一条 `proxy`（scheme/host/port/凭据完全相同）的多个任务会被
-> 派到**同一个浏览器**里并行求解，共用同一条出口；不同代理之间互不影响 —— 代理挂在每个任务的
-> `browserContext` 上（CDP `Target.createBrowserContext` 的 `proxyServer`），不是浏览器启动参数，
-> 所以同一台浏览器上可以同时跑多个不同代理的标签页。
+> 派到**同一个浏览器**里并行求解（最多 `TABS` 个，超了在这台浏览器上排队），共用同一条出口；
+> 不同代理之间互不影响 —— 代理挂在每个任务的 `browserContext` 上（CDP `Target.createBrowserContext`
+> 的 `proxyServer`），不是浏览器启动参数，所以同一台浏览器上可以同时跑多个不同代理的标签页。
 >
-> `MAX_BROWSERS=1` 不再是串行模式：单浏览器也按代理分组并行，上限同样由 `TABS` 决定。
+> `MAX_BROWSERS=1` 不再是串行模式：单浏览器也按代理分组并行，上限是 `TABS`（不是 1）。
 
 ## 超时
 

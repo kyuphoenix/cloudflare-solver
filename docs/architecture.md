@@ -85,12 +85,12 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
                                                             │ solve()
       ┌─────────────────────────────────────────────────────▼──────────────────────────────────────────────────┐
       │  SolverPool                                                                                              │
-      │    tab_gate: FairGate(TABS)               // **所有浏览器共用**的全局名额（= /health capacity）           │
+      │    default_gate: FairGate(TABS)          // 默认浏览器自己的 TABS 个名额                                  │
       │    default_worker: Option<Mutex<ChromeWorker>>  // 默认浏览器（MAX_BROWSERS>=2 时存在；直连/DEFAULT_PROXY/WARP）│
       │    proxy_lane: ProxyLane                  // MAX_BROWSERS-1 个代理浏览器（MAX_BROWSERS=1 时就是那唯一一个）│
-      │       └─ ProxyBrowser { manager, active, group }   // group = 当前承载的代理身份（同代理任务聚在一起）  │
+      │       └─ ProxyBrowser { manager, gate: FairGate(TABS), active, group }   // 每浏览器一份名额     │
       │                                                                                                          │
-      │   solve(): 按「有无自带代理」选车道 → acquire 全局名额 → create_context_page(ctx 级 proxy) → run             │
+      │   solve(): 按「有无自带代理」选车道 → acquire 该浏览器的名额 → create_context_page(ctx 级 proxy) → run      │
       │    代理请求：先 probe_proxy 探活（失败直接 ERROR_PROXY_UNREACHABLE、不占名额）→ 按代理身份进组              │
       │    → DevTools.connect(页面 ws) → run_solve_on_cdp() → dispose_context_page()                             │
       └──────────────────────────────────────┬───────────────────────────────────────────────────────────────────┘
@@ -107,8 +107,8 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
 - **浏览器常驻、上下文一次性**：Chrome 进程启动一次就复用；每次求解在它上面
   `Target.createBrowserContext` 建一个**全新隔离上下文**（独立 cookie jar），求解完
   `disposeContextPage` 丢弃。这样并发请求之间 cookie 不串味，又不用反复启停 Chrome。
-- **`TABS` 是全局名额，不是「某个浏览器的 tab 数」**：`FairGate(TABS)` 管的是**所有浏览器加起来**
-  同时求解的任务数，也是 `/health` 的 `capacity`。
+- **`TABS` 是「**每个浏览器进程的并发上限**」**：每个浏览器（默认浏览器 + 每个代理浏览器）
+  各自一个 `FairGate(TABS)`；总并发上限 = `MAX_BROWSERS × TABS`，就是 `/health` 的 `capacity`。
 - **代理是「上下文级」而不是「浏览器级」**：`create_context_page(Some(&proxy))` 把代理传给
   `Target.createBrowserContext` 的 `proxyServer` → 同一个浏览器里不同标签页可以走不同代理，
   互不串味。带凭据/socks 的代理在 context 内部再套一个 `LocalProxyBridge`（每个 context 一个）。
@@ -143,7 +143,7 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
 4. SolverPool::solve（solver.rs）
    ├─ 选车道：无自带代理且有默认浏览器 → 默认浏览器；否则 → 代理车道（MAX_BROWSERS=1 时全走车道）
    ├─ 确定本次 timeout（客户端 timeout 优先，否则池级默认）
-   ├─ acquire 全局名额 tab_gate(TABS)（FIFO；没等到 → 排队到 QUEUE_TIMEOUT 后 429）
+   ├─ acquire 该浏览器自己的名额 gate(TABS)（FIFO；没等到 → 排队到 QUEUE_TIMEOUT 后 429）
    ├─ （代理请求）probe_proxy 探活 → 失败即 ERROR_PROXY_UNREACHABLE、当场让出名额
    ├─ （代理车道）按代理 identity 分组选浏览器（同组 = 同一个浏览器，组内并行）
    ├─ create_context_page(ctx 级 proxy)：新隔离上下文 + 新 tab，拿到页面 ws_url
@@ -392,19 +392,20 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 
 ## 10. 并发、容量与队列
 
-两个旋钮：`TABS` 管**总并发**，`MAX_BROWSERS` 管**开几个 Chrome 进程**。
+两个旋钮：`TABS` 管**每个浏览器进程**能跑多少并发，`MAX_BROWSERS` 管**开几个 Chrome 进程**。
 
 | 车道 | 数量 | 处理什么 | 并发 |
 |---|---|---|---|
-| **默认浏览器** | `MAX_BROWSERS>=2` 时 1 个 | 无自带代理的请求（直连 / `DEFAULT_PROXY` / `WARP`） | 受全局 `TABS` 约束，FIFO |
-| **代理车道**（`ProxyLane`） | `MAX_BROWSERS-1` 个（`MAX_BROWSERS=1` 时为 1 个） | 自带代理的请求；同代理分组后组内并行 | 受全局 `TABS` 约束 |
+| **默认浏览器** | `MAX_BROWSERS>=2` 时 1 个 | 无自带代理的请求（直连 / `DEFAULT_PROXY` / `WARP`） | `TABS`（自己一个 `FairGate`） |
+| **代理车道**（`ProxyLane`） | `MAX_BROWSERS-1` 个（`MAX_BROWSERS=1` 时为 1 个） | 自带代理的请求；同代理分组后组内并行 | **每台** `TABS`（每浏览器一个 `FairGate`）|
 
-- 两个车道**共用同一个 `FairGate(TABS)`**：`TABS` 是「所有浏览器加起来最多几个任务同时在跑」，
-  也是 `/health` 的 `capacity`（不再出现 `TABS + MAX_BROWSERS-1` 这种加法）。
+- **每个浏览器进程各自一个 `FairGate(TABS)`**：`/health` 的 `capacity = MAX_BROWSERS × TABS`
+  （默认 `2 × 4 = 8`）。
 - `MAX_BROWSERS=1` → 没有默认浏览器，**直连/默认代理请求也走代理车道**（`identity` 记作
   `direct` 或默认代理的身份），所以单浏览器同样能跑到 `TABS` 并发。
 - 分组规则（`ProxyLane::pick`）：① 已绑定该代理身份的浏览器；② 空闲且未绑定的；③ 空闲（改绑）；
   ④ 全在跑别的组 → 负载最低者。`group` 只是亲和性提示，正确性靠 context 级代理。
+  同组的任务都进同一台浏览器后，超 `TABS` 的就在这台浏览器上排队（不会被撑到别的浏览器）。
 - 拿不到名额就排队等，超 `QUEUE_TIMEOUT_MS`（默认 20s）→ `429 TooManyRequests`。
 - 名额在 `GatePermit` 的 `Drop` 里归还 —— 提前返回/出错也会释放。
 - `MAX_BROWSERS` clamp `1..16`（默认 2），`TABS` clamp `1..50`（默认 4）。
@@ -420,7 +421,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 
 | 变量 | 作用 |
 |---|---|
-| `PORT` / `MAX_BROWSERS` / `TABS` | 监听端口 / 最大浏览器数（默认 2；=1 时没有默认浏览器，全部走代理车道）/ **所有浏览器共用**的最大同时求解任务数（默认 4，也是 capacity） |
+| `PORT` / `MAX_BROWSERS` / `TABS` | 监听端口 / 最大浏览器数（默认 2；=1 时没有默认浏览器，全部走代理车道）/ **每个浏览器进程**的最大同时求解任务数（默认 4；总容量 = MAX_BROWSERS×TABS） |
 | `API_KEY` / `DEFAULT_PROXY` | 鉴权 key（逗号分隔可轮换）/ 默认浏览器用的代理（仅无自带代理的请求；启用 WARP 时被忽略） |
 | `WARP` / `WARP_CONFIG` / `USQUE_BIN` | 是否启用 WARP 出口 / usque 配置缓存（默认 `./warp-config.json`）/ usque 可执行文件（默认找 `/app/usque`） |
 | `WARP_DEVICE_NAME` / `WARP_IPV6` / `WARP_PORT` | 注册出来的设备名 / 只用 IPv6 连 MASQUE 端点 / 本地代理端口（0=自动） |

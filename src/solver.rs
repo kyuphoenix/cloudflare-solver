@@ -177,8 +177,8 @@ fn extract_ip_from_text(text: &str) -> Option<String> {
 }
 
 pub struct SolverPool {
-    // 全局 tab 名额（TABS）：**所有浏览器共用**，同时求解的任务总数上限，也是 /health 的 capacity。
-    tab_gate: FairGate,
+    // 默认浏览器的 tab 名额（TABS）：**每个浏览器进程**最多同时跑 TABS 个任务
+    default_gate: FairGate,
     // 默认浏览器：直连或 DEFAULT_PROXY/WARP；只处理「无自带代理」的请求（FIFO 队列）。
     // MAX_BROWSERS=1 时不存在（那种情况下直连请求也走代理车道）。
     default_worker: Option<Mutex<ChromeWorker>>,
@@ -189,15 +189,15 @@ pub struct SolverPool {
     turnstile_script: Mutex<Arc<str>>,
     // 环境变量配置的默认代理；无自带代理的请求走它
     default_proxy: Option<ProxyConfig>,
-    // 显式容量（/health 用）= TABS
+    // 显式容量（/health 用）= MAX_BROWSERS * TABS
     capacity: usize,
     active: AtomicUsize,
 }
 
 // 代理浏览器车道。
 //
-// 每个浏览器最多同时跑 TABS 个任务（全局名额由 tab_gate 控制），每个任务用独立的
-// browserContext + context 级 proxy，所以：
+// 每台浏览器各自一个 `FairGate(TABS)`：**每浏览器最多同时跑 TABS 个任务**，
+// 每个任务用独立的 browserContext + context 级 proxy，所以：
 //   * 同一条代理（identity 相同）的多个任务被固定在同一个浏览器里并行求解；
 //   * 不同代理即使共用一个浏览器也不会串味（proxy 挂在 context 上，不是浏览器上）。
 struct ProxyLane {
@@ -208,6 +208,8 @@ struct ProxyLane {
 
 struct ProxyBrowser {
     manager: Mutex<ChromeWorker>,
+    // 该浏览器自己的 TABS 个并行名额
+    gate: FairGate,
     // 当前并行任务数（负载均衡 + 能否改绑的依据）
     active: AtomicUsize,
     // 当前承载的代理身份：只影响「同代理任务放一起」的亲和性，不影响正确性
@@ -231,12 +233,14 @@ impl ProxyBrowser {
 }
 
 impl ProxyLane {
-    fn new(count: usize, timeout: Duration) -> Self {
+    fn new(count: usize, tabs: usize, timeout: Duration) -> Self {
         let count = count.max(1);
+        let tabs = tabs.max(1);
         let mut browsers = Vec::with_capacity(count);
         for _ in 0..count {
             browsers.push(ProxyBrowser {
                 manager: Mutex::new(ChromeWorker::new(timeout)),
+                gate: FairGate::new(tabs),
                 active: AtomicUsize::new(0),
                 group: Mutex::new(None),
             });
@@ -258,21 +262,18 @@ impl ProxyLane {
 
         for (index, browser) in self.browsers.iter().enumerate() {
             if browser.group_name().as_deref() == Some(identity) {
-                browser.active.fetch_add(1, Ordering::SeqCst);
                 return index;
             }
         }
         for (index, browser) in self.browsers.iter().enumerate() {
             if browser.active.load(Ordering::SeqCst) == 0 && browser.group_name().is_none() {
                 browser.bind_group(identity);
-                browser.active.fetch_add(1, Ordering::SeqCst);
                 return index;
             }
         }
         for (index, browser) in self.browsers.iter().enumerate() {
             if browser.active.load(Ordering::SeqCst) == 0 {
                 browser.bind_group(identity);
-                browser.active.fetch_add(1, Ordering::SeqCst);
                 return index;
             }
         }
@@ -286,7 +287,6 @@ impl ProxyLane {
                 best = index;
             }
         }
-        self.browsers[best].active.fetch_add(1, Ordering::SeqCst);
         best
     }
 }
@@ -365,6 +365,10 @@ impl FairGate {
         }
     }
 
+    fn free_slots(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).free
+    }
+
     fn release(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_id, tx)) = state.waiters.pop_front() {
@@ -388,8 +392,14 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
-// 占用某个代理浏览器的一个并行名额；Drop 时归还
+// 记录「此刻真正在这台浏览器上跑」的任务数（用于负载均衡）；Drop 时归还
 struct ProxyLoadGuard<'a>(&'a AtomicUsize);
+impl<'a> ProxyLoadGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
 impl Drop for ProxyLoadGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
@@ -419,15 +429,16 @@ impl SolverPool {
         let proxy_browsers = if max_browsers >= 2 { max_browsers - 1 } else { 1 };
 
         Ok(Self {
-            tab_gate: FairGate::new(tabs),
+            // 每台浏览器各自一个 TABS 名额；没有默认浏览器时这个 gate 永不使用
+            default_gate: FairGate::new(if default_worker.is_some() { tabs } else { 0 }),
             default_worker,
-            proxy_lane: ProxyLane::new(proxy_browsers, timeout),
+            proxy_lane: ProxyLane::new(proxy_browsers, tabs, timeout),
             timeout,
             headless,
             turnstile_script: Mutex::new(turnstile_script),
             default_proxy,
-            // capacity = TABS（所有浏览器共用的总并发），不再累加代理浏览器数
-            capacity: tabs,
+            // capacity = 每进程 TABS × 浏览器进程数（默认浏览器 1 + 代理浏览器 MAX_BROWSERS-1）
+            capacity: max_browsers * tabs,
             active: AtomicUsize::new(0),
         })
     }
@@ -499,7 +510,7 @@ impl SolverPool {
     }
 
     // 默认浏览器：只跑「无自带代理」的请求；浏览器级代理 = DEFAULT_PROXY / WARP / 直连。
-    // 并发由全局 tab_gate（TABS）控制，任务按 FIFO 排队。
+    // 并发由 default_gate（TABS，每浏览器自己一份）控制，任务按 FIFO 排队。
     fn solve_on_default_browser(
         &self,
         request: SolveJob,
@@ -511,8 +522,8 @@ impl SolverPool {
             Some(worker) => worker,
             None => return Err(SolveError::Internal("没有默认浏览器".to_string())),
         };
-        // 所有浏览器共用同一个名额池：TABS = 总并发上限
-        let Some(_permit) = self.tab_gate.acquire(queue_timeout()) else {
+        // 这台浏览器自己的 TABS 个名额
+        let Some(_permit) = self.default_gate.acquire(queue_timeout()) else {
             return Err(SolveError::TooManyRequests);
         };
         let (context_page, product) = {
@@ -540,7 +551,7 @@ impl SolverPool {
     }
 
     // 代理车道：按「代理身份」分组。同一条代理的多个任务落在同一个浏览器上并行求解，
-    // 每个任务一个独立 browserContext + context 级 proxy；总并发仍受全局 tab_gate（TABS）约束。
+    // 每个任务一个独立 browserContext + context 级 proxy；**每台浏览器最多 TABS 个并发**。
     // MAX_BROWSERS=1 时直连/默认代理也走这里（一起分组排队）。
     fn solve_on_proxy_lane(
         &self,
@@ -551,11 +562,6 @@ impl SolverPool {
         turnstile_script: &Arc<str>,
         started_at: Instant,
     ) -> Result<SolveOutcome, SolveError> {
-        // 全局名额：所有浏览器共用
-        let Some(_permit) = self.tab_gate.acquire(queue_timeout()) else {
-            return Err(SolveError::TooManyRequests);
-        };
-
         // 有效代理：自带代理 → 它本身；否则 DEFAULT_PROXY / WARP；两者都没有 → 直连（context 不设代理）
         let effective = own_proxy.clone().or_else(|| self.default_proxy.clone());
 
@@ -587,12 +593,17 @@ impl SolverPool {
             .unwrap_or_else(|| "direct".to_string());
         let index = self.proxy_lane.pick(&identity);
         let worker = &self.proxy_lane.browsers[index];
-        let _load = ProxyLoadGuard(&worker.active);
+        // 这台浏览器自己的 TABS 个名额（满了就在这台浏览器上排队）
+        let Some(_permit) = worker.gate.acquire(queue_timeout()) else {
+            return Err(SolveError::TooManyRequests);
+        };
+        let _load = ProxyLoadGuard::new(&worker.active);
         if std::env::var("DEBUG").is_ok() {
             println!(
-                "[Solve] 代理组 → 浏览器#{}（该浏览器并行 {}）: {}",
+                "[Solve] 代理组 → 浏览器#{}（该浏览器在跑 {}，空名额 {}）: {}",
                 index,
                 worker.active.load(Ordering::SeqCst),
+                worker.gate.free_slots(),
                 identity
             );
         }
@@ -3281,24 +3292,33 @@ mod proxy_lane_tests {
 
     #[test]
     fn same_proxy_group_lands_on_the_same_browser() {
-        let lane = ProxyLane::new(3, Duration::from_secs(1));
+        let lane = ProxyLane::new(3, 4, Duration::from_secs(1));
         let first = lane.pick("http://1.2.3.4:8080|u|p");
         let second = lane.pick("http://1.2.3.4:8080|u|p");
         let third = lane.pick("http://1.2.3.4:8080|u|p");
         assert_eq!(first, second);
         assert_eq!(first, third);
-        // 组内并行：三个任务都在同一台浏览器上，并行计数=3
-        assert_eq!(
-            lane.browsers[first]
-                .active
-                .load(std::sync::atomic::Ordering::SeqCst),
-            3
-        );
+    }
+
+    #[test]
+    fn each_browser_has_its_own_tabs_permits() {
+        // TABS 是「每个浏览器进程」的上限：每台浏览器各自 2 个名额
+        let lane = ProxyLane::new(2, 2, Duration::from_secs(1));
+        let permits: Vec<_> = (0..2)
+            .map(|_| lane.browsers[0].gate.acquire(Duration::from_millis(50)).expect("permit"))
+            .collect();
+        // 第三、四个任务在这台浏览器上排队（短超时 → 拿不到）
+        assert!(lane.browsers[0].gate.acquire(Duration::from_millis(50)).is_none());
+        // 另一台浏览器不受影响，仍有自己的 2 个名额
+        assert_eq!(lane.browsers[1].gate.free_slots(), 2);
+        assert_eq!(lane.browsers[0].gate.free_slots(), 0);
+        drop(permits);
+        assert_eq!(lane.browsers[0].gate.free_slots(), 2);
     }
 
     #[test]
     fn idle_browsers_get_different_groups_bound() {
-        let lane = ProxyLane::new(2, Duration::from_secs(1));
+        let lane = ProxyLane::new(2, 4, Duration::from_secs(1));
         let a = lane.pick("A");
         let b = lane.pick("B");
         assert_ne!(a, b, "两个不同的空闲浏览器应各绑一个组");
@@ -3309,16 +3329,38 @@ mod proxy_lane_tests {
     }
 
     #[test]
+    fn capacity_is_browsers_times_tabs() {
+        // TABS 是「每个浏览器进程」的上限 → 总容量 = 浏览器数 × TABS
+        let pool = super::SolverPool::new(
+            std::time::Duration::from_secs(1),
+            2,
+            4,
+            true,
+            std::sync::Arc::<str>::from(""),
+            None,
+        )
+        .expect("pool");
+        assert_eq!(pool.capacity_snapshot(), (8, 8, 0));
+
+        // MAX_BROWSERS=1：只有一台浏览器，容量就是 TABS
+        let single = super::SolverPool::new(
+            std::time::Duration::from_secs(1),
+            1,
+            4,
+            true,
+            std::sync::Arc::<str>::from(""),
+            None,
+        )
+        .expect("pool");
+        assert_eq!(single.capacity_snapshot(), (4, 4, 0));
+    }
+
+    #[test]
     fn never_blocks_with_a_single_browser() {
         // MAX_BROWSERS=1 的情形：只有一台浏览器，不同代理也只能落在一起（靠 context 级代理隔离）
-        let lane = ProxyLane::new(1, Duration::from_secs(1));
+        let lane = ProxyLane::new(1, 4, Duration::from_secs(1));
         assert_eq!(lane.pick("A"), 0);
         assert_eq!(lane.pick("B"), 0);
-        assert_eq!(
-            lane.browsers[0]
-                .active
-                .load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
+        assert_eq!(lane.browsers[0].gate.free_slots(), 4);
     }
 }
