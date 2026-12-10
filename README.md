@@ -71,7 +71,7 @@ curl "http://localhost:3000/cf_clearance?url=https://nowsecure.nl" \
 | `TABS` | `10` | 默认浏览器的上下文数（决定无代理请求并发） |
 | `timeOut` | 29 s / 90 s | 默认失败时间（毫秒）：桩模式 29 s，真页面模式 90 s |
 | `DEFAULT_PROXY` | 空 | 默认出口代理（`http/https/socks4/socks5`，可带 `user:pass@`） |
-| `WARP` | 关 | `1` = 无自带代理的请求统一走内置 WARP 出口 |
+| `WARP` | **`1`（启用）** | `1` = 无自带代理的请求统一走内置 WARP 出口；`.env.example` 默认开启，不想要就改成 `0` |
 | `HEADLESS` | `0` | 有头；设 1 省内存但拿不到 token |
 
 **全部变量（60+ 项，含超时、指纹、桩/真页面、IUAM 微调、调试）见
@@ -85,10 +85,10 @@ curl "http://localhost:3000/cf_clearance?url=https://nowsecure.nl" \
 
 ## WARP 出口
 
-不想自备代理、又需要一条不容易被判成「机房 IP」的出口时用内置 WARP：
+不想自备代理、又需要一条不容易被判成「机房 IP」的出口时用内置 WARP（**`.env.example` 已默认开启**，不想要就把它改成 `WARP=0`）：
 
 ```bash
-# .env 里：WARP=1
+# .env 里：WARP=1（默认；改成 0 = 直连 / 走 DEFAULT_PROXY）
 docker compose up -d
 ```
 
@@ -96,6 +96,9 @@ docker compose up -d
 - 用镜像内置的 usque 把 WARP 隧道（MASQUE / QUIC）转成本地 HTTP 代理，
   **不需要 TUN / NET_ADMIN**，容器普通权限即可。不设 `WARP=1` 时它完全不会被启动。
 - 首次启动自动匿名注册（无需邮箱密码，也不需交互），写入 `WARP_CONFIG`，之后复用。
+  既然现在默认启用，建议把 compose 里那段 `warp-config` 卷的注释放开（并在 `.env` 设
+  `WARP_CONFIG=/app/warp/warp-config.json`）：否则每次 `docker compose up -d` 重建容器都会
+  重新注册一个新设备，Cloudflare 后台的设备列表会积少成多。
 - 启动自检是硬条件：必须真的取到出口 IP；失败重启并重试，第 4 次换新账号重注册，
   5 次都不通直接退出，不会带着死隧道运行。
 
