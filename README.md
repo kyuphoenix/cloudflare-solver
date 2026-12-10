@@ -130,17 +130,7 @@ docker compose up -d
 `MAX_BROWSERS=1` 不再是「串行模式」：单浏览器也按代理分组并行求解，上限同样是 `TABS`（不是 1）。
 适合 1–2 GB 内存的小板子 —— 内存不够时降 `TABS`，别降分组能力。
 
-> 参考压测（4 OCPU + 单 WARP 出口，Turnstile）：串行约 **16 次/分**（3.7 s/次）；单浏览器 4 并发
-> 约 **28 次/分**（8.3 s/次）；8 / 16 并发反而降到 24–25 次/分（CPU 打满，只增延迟）。
-> 4 并发出现在这台机器上最划算。
->
-> WARP 出口换成 usque（MASQUE）后在同型号机器上复测：串行 11–16 次/分、单浏览器 4 并发 8/8 成功
-> 约 **17 次/分**（当时同机还跑着一个生产容器，CPU 被分掉一半）—— 与 sing-box 时期同量级，
-> 换实现没有变慢；单次求解耗时 3–7 s，成功率和出口 IP 稳定性都没变。
-
-## 生产压测结果（2026-12-10）
-
-对生产入口 `https://solver.kyuhou.org/` 做的实测。
+## 压测结果（2026-12-10）
 
 ### 测试环境
 
@@ -149,7 +139,7 @@ docker compose up -d
 | 机器 | 甲骨文云 Ampere A1（ARM **Neoverse-N1 × 4 OCPU**，aarch64），**24 GB** 内存，Ubuntu 24.04.5 |
 | 服务 | 镜像 `ghcr.io/kyuphoenix/cloudflare-solver:latest`（revision `400ac9e`），`HEADLESS=0`（有头 + Xvfb），桩模式 |
 | 并发配置 | `MAX_BROWSERS=2`、`TABS=4` → **capacity 8**（1 默认浏览器 + 1 代理浏览器） |
-| 出口 | 内置 WARP（usque / MASQUE），全程同一个出口 IP `104.28.205.117` |
+| 出口 | 内置 WARP（usque / MASQUE），全程单出口 IP |
 
 ### 结果
 
@@ -161,7 +151,7 @@ docker compose up -d
 | **托管式 Turnstile**（managed，按风控等级可能下发非交互式或交互式挑战） | 6 | 20 | **20/20** | 23.1 次/分 | 12.77 s | 20.58 s |
 | **cf_clearance**（整页 Cloudflare 挑战） | 4 | 10 | **10/10** | 12.0 次/分 | 17.07 s | 18.28 s |
 
-本次压测累计 **85 个挑战，成功率 100%，0 失败**；所有 cf_clearance 的 `solution.ip` 都是同一个 WARP 出口 `104.28.205.117`。
+本次压测累计 **85 个挑战，成功率 100%，0 失败**；所有 cf_clearance 的 `solution.ip` 都是同一个 WARP 出口。
 
 ### 实际资源占用（压测期间每 2 s 采样 `docker stats`）
 
@@ -169,9 +159,6 @@ docker compose up -d
 |---|---|---|---|
 | 6 | **3.70 核 / 3.91 核** | 93% / 98% | **1.43 GiB / 1.54 GiB** |
 | 8 | 3.58 核 / 3.95 核 | 90% / 99% | 1.41 GiB / 1.54 GiB |
-
-> 说明：本服务部署在 Cloudflare 后面，脚本客户端如果用 `Python-urllib/3.12` 这类 UA 会被 CF 挡成 403，
-> 带上正常浏览器 User-Agent 才会放行。自建客户端对接时记得设 UA。
 
 ## 镜像
 
