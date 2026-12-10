@@ -73,7 +73,7 @@
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `TURNSTILE_DEVICE_PROFILE` | `desktop` | `desktop` / `mobile` / `random`。`random` 是旧的桩模式行为 |
+| `TURNSTILE_DEVICE_PROFILE` | `desktop` | `desktop` / `mobile`（无法识别的值一律按 `desktop`）。参数都是代码内置常量；早期那个「从 devices.json 随机挑手机」的 `random` 档已删除 |
 | `TURNSTILE_NO_EMU` | `all` | 关掉哪几路 CDP 覆盖（`ua,headers,fp,locale,tz,media,touch` 或 `all`）。**桩模式默认全关**（用浏览器真实指纹）；桩模式下**改 UA 单独就是致命的**，见排查文档 §14 |
 | `TURNSTILE_MINIMAL_FLAGS` | `0` | 极简旗标集（实测最优）。`real` 页面模式会自动开启，桩模式要手动设 `1` |
 | `TURNSTILE_FULL_FLAGS` | `0` | 打开「业界标配」旗标集。实测净负面：桩模式拿不到 token，真页面模式靶站 B 从 16.7s 降到 4.0s |

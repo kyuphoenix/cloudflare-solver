@@ -1,7 +1,5 @@
 use crate::server::json;
 use std::cell::Cell;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -60,63 +58,6 @@ impl ActiveProfile {
     }
 }
 
-pub fn load_profiles() -> Result<Vec<Profile>, String> {
-    // try a few spots since cwd differs between cargo run, the built binary, and docker
-    let mut source_path = PathBuf::from("src/devices.json");
-    if !source_path.exists() {
-        source_path = PathBuf::from("../src/devices.json");
-    }
-    if !source_path.exists() {
-        source_path = PathBuf::from("devices.json");
-    }
-
-    if source_path.exists() {
-        let source = fs::read_to_string(&source_path).map_err(|err| {
-            format!(
-                "failed to read devices.json at {}: {}",
-                source_path.display(),
-                err
-            )
-        })?;
-        let parsed = parse_profiles_from_json(&source);
-        if !parsed.is_empty() {
-            return Ok(parsed);
-        }
-    }
-
-    // fall back to a small baked-in list so we never run dry
-    Ok(fallback_profiles())
-}
-
-pub fn select_profile(requested: Option<&str>) -> Result<(Profile, usize), String> {
-    let profiles = load_profiles()?;
-    if profiles.is_empty() {
-        return Err("no device profiles available".to_string());
-    }
-
-    if let Some(name) = requested {
-        let wanted = name.trim().to_lowercase();
-        if let Some(profile) = profiles
-            .iter()
-            .find(|profile| profile.name.to_lowercase() == wanted)
-            .cloned()
-        {
-            return Ok((profile, profiles.len()));
-        }
-        if let Some(profile) = profiles
-            .iter()
-            .find(|profile| profile.name.to_lowercase().contains(&wanted))
-            .cloned()
-        {
-            return Ok((profile, profiles.len()));
-        }
-        return Err(format!("unknown profile '{}'", name));
-    }
-
-    let index = pseudo_random_usize(profiles.len());
-    Ok((profiles[index].clone(), profiles.len()))
-}
-
 /// 设备指纹档位。唯一来源是 TURNSTILE_DEVICE_PROFILE，默认 desktop。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceProfileMode {
@@ -124,16 +65,13 @@ pub enum DeviceProfileMode {
     Desktop,
     /// Android 竖屏指纹（固定 Pixel 9 Pro 兜底档案）
     Mobile,
-    /// 从 devices.json 随机挑一台手机 + 随机 Chrome 版本（旧的桩模式行为）
-    Random,
 }
 
 pub fn device_profile_mode() -> DeviceProfileMode {
     match std::env::var("TURNSTILE_DEVICE_PROFILE") {
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
             "mobile" => DeviceProfileMode::Mobile,
-            "random" | "random-mobile" => DeviceProfileMode::Random,
-            // 空值 / 无法识别的值一律按默认桌面处理，不静默退回随机
+            // 空值 / 无法识别的值一律按默认桌面处理，不静默切到别的档位
             _ => DeviceProfileMode::Desktop,
         },
         Err(_) => DeviceProfileMode::Desktop,
@@ -152,21 +90,6 @@ pub fn applied_for_mode(browser_product: Option<&str>) -> Result<ActiveProfile, 
         browser_chrome.unwrap_or_else(|| (148, "148.0.0.0".to_string()));
 
     match device_profile_mode() {
-        DeviceProfileMode::Random => {
-            let (profile, _) = select_profile(None)?;
-            let (chrome_major, chrome_full) = random_chrome_version();
-            let android_major = 11 + pseudo_random_usize(5) as u32;
-            let ua_model = profile.model.clone();
-            Ok(apply_profile(
-                profile,
-                ua_model,
-                true,
-                &chrome_full,
-                chrome_major,
-                android_major,
-                true,
-            ))
-        }
         DeviceProfileMode::Desktop => Ok(apply_profile(
             desktop_fingerprint_profile(),
             String::new(),
@@ -192,17 +115,6 @@ pub fn applied_for_mode(browser_product: Option<&str>) -> Result<ActiveProfile, 
             ))
         }
     }
-}
-
-fn random_chrome_version() -> (u32, String) {
-    let chrome_major = 138 + pseudo_random_usize(11) as u32;
-    let chrome_full = format!(
-        "{}.0.{}.{}",
-        chrome_major,
-        6000 + pseudo_random_usize(1000),
-        pseudo_random_usize(200)
-    );
-    (chrome_major, chrome_full)
 }
 
 fn parse_chrome_version(product: &str) -> Option<(u32, String)> {
@@ -444,122 +356,6 @@ pub fn fingerprint_script(applied: &ActiveProfile) -> String {
         .replace("__VIDEO_RENDERER__", &json::string(&applied.profile.video_renderer))
 }
 
-// hand-rolled parse (no serde dependency)
-fn parse_profiles_from_json(source: &str) -> Vec<Profile> {
-    let Some(array_start) = source.find('[') else {
-        return Vec::new();
-    };
-    let Some(array_end) = source.rfind(']') else {
-        return Vec::new();
-    };
-    let array_source = &source[array_start + 1..array_end];
-
-    object_slices(array_source)
-        .into_iter()
-        .filter_map(parse_profile_object)
-        .collect()
-}
-
-fn parse_profile_object(source: &str) -> Option<Profile> {
-    let video_card = extract_block(source, "videoCard")?;
-    let not_brand = extract_block(source, "notBrand")?;
-
-    Some(Profile {
-        name: json::find_string(source, "name")?,
-        model: json::find_string(source, "model")?,
-        width: json::find_number(source, "width")? as u32,
-        height: json::find_number(source, "height")? as u32,
-        device_pixel_ratio: json::find_number(source, "devicePixelRatio")?,
-        video_renderer: json::find_string(video_card, "renderer")?,
-        video_vendor: json::find_string(video_card, "vendor")?,
-        oscpu: json::find_string(source, "oscpu")?,
-        platform: json::find_string(source, "platform")?,
-        not_brand_name: json::find_string(not_brand, "name")?,
-        not_brand_version: json::find_string(not_brand, "version")?,
-    })
-}
-
-// tracks string state so braces inside quoted values don't throw off the depth
-fn object_slices(source: &str) -> Vec<&str> {
-    let bytes = source.as_bytes();
-    let mut slices = Vec::new();
-    let mut depth = 0usize;
-    let mut start = None;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for index in 0..bytes.len() {
-        let byte = bytes[index];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-
-        match byte {
-            b'"' => in_string = true,
-            b'{' => {
-                if depth == 0 {
-                    start = Some(index);
-                }
-                depth += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    if let Some(start_index) = start.take() {
-                        slices.push(&source[start_index..=index]);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    slices
-}
-
-fn extract_block<'a>(source: &'a str, field: &str) -> Option<&'a str> {
-    let field_start = source.find(field)?;
-    let block_start = source[field_start..].find('{')? + field_start;
-    let bytes = source.as_bytes();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (index, byte) in bytes.iter().enumerate().skip(block_start) {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if *byte == b'\\' {
-                escaped = true;
-            } else if *byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-
-        match *byte {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return source.get(block_start..=index);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    None
-}
-
 // per-thread PRNG (SplitMix64). seeded once per thread from the wall clock mixed
 // with a global atomic bump, so two threads picking a profile at the same
 // instant get different streams. advancing the state each call also
@@ -604,49 +400,6 @@ fn pseudo_random_usize(max: usize) -> usize {
     (next_rng_u64() % max as u64) as usize
 }
 
-fn fallback_profiles() -> Vec<Profile> {
-    vec![
-        Profile {
-            name: "Pixel 9 Pro".to_string(),
-            model: "Pixel 9 Pro".to_string(),
-            width: 412,
-            height: 892,
-            device_pixel_ratio: 3.5,
-            video_renderer: "Adreno (TM) 740".to_string(),
-            video_vendor: "Qualcomm".to_string(),
-            oscpu: "Linux armv81".to_string(),
-            platform: "Linux armv81".to_string(),
-            not_brand_name: "Not(A:Brand".to_string(),
-            not_brand_version: "99".to_string(),
-        },
-        Profile {
-            name: "Samsung Galaxy S24 Ultra".to_string(),
-            model: "SM-S928B".to_string(),
-            width: 384,
-            height: 854,
-            device_pixel_ratio: 3.0,
-            video_renderer: "Adreno (TM) 750".to_string(),
-            video_vendor: "Qualcomm".to_string(),
-            oscpu: "Linux aarch64".to_string(),
-            platform: "Linux aarch64".to_string(),
-            not_brand_name: "Not-A.Brand".to_string(),
-            not_brand_version: "99".to_string(),
-        },
-        Profile {
-            name: "OnePlus 12".to_string(),
-            model: "CPH2581".to_string(),
-            width: 360,
-            height: 800,
-            device_pixel_ratio: 3.0,
-            video_renderer: "Adreno (TM) 750".to_string(),
-            video_vendor: "Qualcomm".to_string(),
-            oscpu: "Linux aarch64".to_string(),
-            platform: "Linux aarch64".to_string(),
-            not_brand_name: "Not(A:Brand".to_string(),
-            not_brand_version: "24".to_string(),
-        },
-    ]
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,12 +427,6 @@ mod tests {
         // 曾经这里传的是占位符 "K"，UA 会变成 "Android 16; K)"
         assert!(mobile.user_agent.contains("Pixel 9 Pro"));
         assert!(!mobile.user_agent.contains("; K)"));
-
-        std::env::set_var("TURNSTILE_DEVICE_PROFILE", "random");
-        let random = applied_for_mode(Some(CHROME_UA)).unwrap();
-        assert!(random.mobile);
-        assert!(random.randomized, "random 档位必须标记为随机");
-        assert!(random.describe().contains("randomized"));
 
         // 无法识别的值必须落到默认桌面，不能静默退回随机
         std::env::set_var("TURNSTILE_DEVICE_PROFILE", "bogus");

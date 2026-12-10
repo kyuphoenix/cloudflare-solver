@@ -148,7 +148,7 @@ RUN set -eux; \
       echo "warning: '$arch' chrome did not report a version (ELF arch check passed)" >&2
 
 COPY --from=build /src/target/release/turnstile-solver /app/turnstile-solver
-COPY --from=build /src/src/devices.json /app/src/devices.json
+# desktop / mobile 两档指纹参数都是 fingerprint.rs 里的内置常量，不需要额外的设备档案文件。
 COPY docker/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
