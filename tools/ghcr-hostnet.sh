@@ -4,7 +4,7 @@ IMG="${IMG:-ghcr.io/kyuphoenix/cloudflare-solver:sha-11ec1b0}"
 PORT=490
 docker rm -f ghcr3 >/dev/null 2>&1
 docker run -d --name ghcr3 --network host -e PORT=$PORT -e API_KEY=t -e HEADLESS=0 \
-  -e BROWSERS=1 -e TABS=2 "$IMG" >/dev/null
+  -e MAX_BROWSERS=1 -e TABS=2 "$IMG" >/dev/null
 sleep 12
 echo "health: $(curl -s -m 5 http://127.0.0.1:$PORT/health)"
 run() { local S E R

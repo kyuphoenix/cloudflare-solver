@@ -9,7 +9,7 @@ stop() { pkill -9 -f 'release/turnstile-solve[r]' 2>/dev/null; pkill -9 -f 'chro
 
 echo "===== ① 重新 dump cuttly 的假页面 ====="
 stop; cd /opt/cloudflare-solver || exit 1
-setsid env DISPLAY=:0 PORT=$PORT BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t \
+setsid env DISPLAY=:0 PORT=$PORT MAX_BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t \
   TURNSTILE_DUMP_PAGE=1 TURNSTILE_DEVICE_PROFILE=desktop TURNSTILE_MINIMAL_FLAGS=1 \
   TURNSTILE_AUTO_CLICK=0 CHROME_BIN=/opt/chromium-bin/chrome-linux64/chrome \
   ./target/release/turnstile-solver > /root/sz-dump.log 2>&1 < /dev/null &
@@ -27,7 +27,7 @@ rm -rf "$PROFILE_DIR"
 
 echo "===== ③ 拉长超时到 120s：cuttly 打桩 × 代理 ====="
 stop
-setsid env DISPLAY=:0 PORT=$PORT BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t DEBUG=1 timeOut=120000 \
+setsid env DISPLAY=:0 PORT=$PORT MAX_BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t DEBUG=1 timeOut=120000 \
   TURNSTILE_DEVICE_PROFILE=desktop TURNSTILE_MINIMAL_FLAGS=1 TURNSTILE_AUTO_CLICK=0 \
   CHROME_BIN=/opt/chromium-bin/chrome-linux64/chrome \
   ./target/release/turnstile-solver > /root/sz-long.log 2>&1 < /dev/null &

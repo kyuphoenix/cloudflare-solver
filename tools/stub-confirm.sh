@@ -6,7 +6,7 @@ A_URL="https://ts-test-a.850183221.workers.dev/"; A_KEY="0x4AAAAAAGg8trPhRqBSgTL
 PORT=486
 stop() { pkill -9 -f 'release/turnstile-solve[r]' 2>/dev/null; pkill -9 -f 'chrome-linu[x]64' 2>/dev/null; sleep 3; }
 stop; cd /opt/cloudflare-solver || exit 1
-setsid env DISPLAY=:0 PORT=$PORT BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t \
+setsid env DISPLAY=:0 PORT=$PORT MAX_BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t \
   CHROME_BIN=/opt/chromium-bin/chrome-linux64/chrome \
   ./target/release/turnstile-solver > /root/confirm.log 2>&1 < /dev/null &
 for i in $(seq 1 30); do sleep 1; curl -s -m 2 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' && break; done

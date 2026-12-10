@@ -1,5 +1,6 @@
 #!/bin/bash
-# 启动唯一一个 solver 实例（BROWSERS=1，避免 1.9GB 内存被多个 Chromium 抢光）
+# 启动唯一一个 solver 实例：MAX_BROWSERS=1 = 只开 1 个 Chrome 进程（避免 1.9GB 内存被多个 Chromium 抢光），
+# 该进程内仍可并发 TABS 个任务（TABS=2 → 同时 2 个）。
 PORT="${PORT:-460}"
 LOG=/root/ts-${PORT}.log
 pkill -9 -f 'release/turnstile-solver' 2>/dev/null
@@ -10,7 +11,7 @@ cd /opt/cloudflare-solver || exit 1
 setsid env \
   DISPLAY=:0 \
   PORT="$PORT" \
-  BROWSERS=1 \
+  MAX_BROWSERS=1 \
   TABS=2 \
   HEADLESS=0 \
   TURNSTILE_PAGE_MODE=real \

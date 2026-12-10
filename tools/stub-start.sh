@@ -8,7 +8,7 @@ pkill -9 -f 'chrome-linu[x]64' 2>/dev/null
 sleep 3
 CHROME="/opt/chromium-bin/chrome-linux64/chrome"
 cd /opt/cloudflare-solver || exit 1
-setsid env DISPLAY=:0 PORT="$PORT" BROWSERS=1 TABS=2 HEADLESS=0 \
+setsid env DISPLAY=:0 PORT="$PORT" MAX_BROWSERS=1 TABS=2 HEADLESS=0 \
   DEBUG=1 API_KEY=t CHROME_BIN="$CHROME" \
   TURNSTILE_AUTO_CLICK="${TURNSTILE_AUTO_CLICK:-1}" \
   TURNSTILE_CLICK_INTERVAL_MS="${TURNSTILE_CLICK_INTERVAL_MS:-30}" \

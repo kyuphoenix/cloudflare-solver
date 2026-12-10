@@ -8,7 +8,7 @@ C_URL="https://cuttty.com/lFSRAlC";                C_KEY="0x4AAAAAAABnHbN4cNchLh
 PORT=483
 stop() { pkill -9 -f 'release/turnstile-solve[r]' 2>/dev/null; pkill -9 -f 'chrome-linu[x]64' 2>/dev/null; sleep 3; }
 stop; cd /opt/cloudflare-solver || exit 1
-setsid env DISPLAY=:0 PORT=$PORT BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t \
+setsid env DISPLAY=:0 PORT=$PORT MAX_BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t \
   TURNSTILE_DEVICE_PROFILE=desktop TURNSTILE_MINIMAL_FLAGS=1 TURNSTILE_AUTO_CLICK=0 \
   TURNSTILE_NO_EMU=all TURNSTILE_NO_EXTRA_FLAGS=1 TURNSTILE_FETCH_ALL=1 \
   CHROME_BIN=/opt/chromium-bin/chrome-linux64/chrome \

@@ -10,7 +10,7 @@ stop() { pkill -9 -f 'release/turnstile-solve[r]' 2>/dev/null; pkill -9 -f 'chro
 stop; cd /opt/cloudflare-solver || exit 1
 EXTRA=""
 if [ "$MODE" = "bare" ]; then EXTRA="TURNSTILE_NO_EMU=all TURNSTILE_NO_EXTRA_FLAGS=1 TURNSTILE_FETCH_ALL=1"; fi
-setsid env DISPLAY=:0 PORT=$PORT BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t DEBUG=1 \
+setsid env DISPLAY=:0 PORT=$PORT MAX_BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t DEBUG=1 \
   TURNSTILE_DEVICE_PROFILE=desktop TURNSTILE_MINIMAL_FLAGS=1 TURNSTILE_AUTO_CLICK=0 \
   CHROME_BIN=/opt/chromium-bin/chrome-linux64/chrome $EXTRA \
   ./target/release/turnstile-solver > /root/glados.log 2>&1 < /dev/null &

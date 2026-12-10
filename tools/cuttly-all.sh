@@ -10,7 +10,7 @@ stop() { pkill -9 -f 'release/turnstile-solve[r]' 2>/dev/null; pkill -9 -f 'chro
 cd /opt/cloudflare-solver || exit 1
 if [ "$MODE" = "real" ]; then EXTRA="TURNSTILE_PAGE_MODE=real"; else EXTRA=""; fi
 stop
-setsid env DISPLAY=:0 PORT=$PORT BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t DEBUG=1 \
+setsid env DISPLAY=:0 PORT=$PORT MAX_BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t DEBUG=1 \
   TURNSTILE_DEVICE_PROFILE=desktop TURNSTILE_MINIMAL_FLAGS=1 TURNSTILE_AUTO_CLICK=0 TURNSTILE_NO_EMU=all $EXTRA \
   CHROME_BIN=/opt/chromium-bin/chrome-linux64/chrome \
   ./target/release/turnstile-solver > "/root/cut-all-$MODE.log" 2>&1 < /dev/null &

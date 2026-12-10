@@ -4,7 +4,7 @@ PORT="${PORT:-462}"
 taskkill //F //IM turnstile-solver.exe >/dev/null 2>&1
 sleep 2
 cd /d/cloudflare-solver || exit 1
-PORT="$PORT" BROWSERS=1 TABS=2 HEADLESS=0 DEBUG=1 API_KEY=t \
+PORT="$PORT" MAX_BROWSERS=1 TABS=2 HEADLESS=0 DEBUG=1 API_KEY=t \
   TURNSTILE_PAGE_MODE=real TURNSTILE_REAL_MAX_CLICKS="${TURNSTILE_REAL_MAX_CLICKS:-8}" \
   ./target/release/turnstile-solver.exe > /tmp/ts-win-$PORT.log 2>&1 &
 for i in $(seq 1 30); do

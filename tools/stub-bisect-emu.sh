@@ -6,7 +6,7 @@ A_KEY="0x4AAAAAAGg8trPhRqBSgTLj"
 PORT=471
 stop() { pkill -9 -f 'release/turnstile-solve[r]' 2>/dev/null; pkill -9 -f 'chrome-linu[x]64' 2>/dev/null; sleep 3; }
 start() { local log="/root/emu-$1.log"; shift; stop; cd /opt/cloudflare-solver || exit 1
-  setsid env DISPLAY=:0 PORT=$PORT BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t \
+  setsid env DISPLAY=:0 PORT=$PORT MAX_BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t \
     TURNSTILE_DEVICE_PROFILE=desktop TURNSTILE_MINIMAL_FLAGS=1 TURNSTILE_AUTO_CLICK=0 \
     CHROME_BIN=/opt/chromium-bin/chrome-linux64/chrome "$@" \
     ./target/release/turnstile-solver > "$log" 2>&1 < /dev/null &

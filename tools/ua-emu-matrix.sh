@@ -14,7 +14,7 @@ run_cfg() { # $1=标签 $2=NO_EMU 值（"__unset__" = 不设）
   local label="$1" val="$2" extra=()
   [ "$val" != "__unset__" ] && extra=("TURNSTILE_NO_EMU=$val")
   st; cd /opt/cloudflare-solver || exit 1
-  setsid env DISPLAY=:0 PORT=$PORT BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t DEBUG=1 \
+  setsid env DISPLAY=:0 PORT=$PORT MAX_BROWSERS=1 TABS=1 HEADLESS=0 API_KEY=t DEBUG=1 \
     CHROME_BIN=/opt/chromium-bin/chrome-linux64/chrome "${extra[@]}" \
     ./target/release/turnstile-solver > "/root/ua-$label.log" 2>&1 < /dev/null &
   for i in $(seq 1 30); do sleep 1; curl -s -m 2 "http://127.0.0.1:$PORT/health" | grep -q ok && break; done

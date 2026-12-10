@@ -19,7 +19,7 @@ Xvfb :99 -screen 0 1920x1080x24 > /tmp/xvfb.log 2>&1 &
 sleep 2
 PORT=496
 cd /opt/ci-bin || exit 1
-setsid env DISPLAY=:99 PORT=$PORT BROWSERS=1 TABS=2 HEADLESS=0 API_KEY=t DEBUG=1 \
+setsid env DISPLAY=:99 PORT=$PORT MAX_BROWSERS=1 TABS=2 HEADLESS=0 API_KEY=t DEBUG=1 \
   CHROME_BIN=/opt/cft158/chrome ./turnstile-solver > /root/ci-bin.log 2>&1 < /dev/null &
 for i in $(seq 1 30); do sleep 1; curl -s -m 2 "http://127.0.0.1:$PORT/health" | grep -q ok && break; done
 echo "health: $(curl -s -m 5 http://127.0.0.1:$PORT/health)"
