@@ -56,7 +56,7 @@ curl "http://localhost:3000/cf_clearance?url=https://nowsecure.nl" \
 | `GET/POST /result?id=` | 轮询结果（`processing` / `ready` / 失败） |
 | `GET /health` | 公开端点，返回容量信息 |
 
-请求参数：`url`、`sitekey` 必填；可选 `action`、`cdata`、`proxy`、`timeout`（秒，10–180）。
+请求参数：`url` 必填（`/turnstile` 另需 `sitekey`）；可选 `action`、`cdata`、`proxy`、`timeout`（秒，10–180）。
 认证三选一：`Authorization: Bearer <key>`、`X-API-Key: <key>`、`?api_key=<key>`。
 
 > 完整参数、响应结构、错误码与多语言示例见 [`docs/api.md`](docs/api.md)。
@@ -172,8 +172,8 @@ gh workflow run docker            # 或 Actions 页面 → docker → Run workfl
 docker pull ghcr.io/kyuphoenix/cloudflare-solver:latest
 ```
 
-镜像体积主要就是浏览器：`/opt/chrome` 341 MB、依赖库 81 MB、`usque` 12 MB（仅 WARP 用），
-程序本体 2.3 MB，rootfs ≈ 490 MB（已按「从未被进程映射过的文件」做过精简）。
+镜像体积主要就是浏览器：`/opt/chrome` 341 MB、系统依赖 + 库 ~125 MB、`usque` 12 MB（仅 WARP 用），
+程序本体 ~2 MB；容器 rootfs 实测 ≈ 540 MB（镜像 ~760 MB，含各层残留）。已按「从未被进程映射过的文件」做过精简。
 细节与「删了会坏的东西」清单见 [`docs/architecture.md`](docs/architecture.md)。
 
 ## 测试靶站

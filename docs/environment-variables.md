@@ -18,7 +18,7 @@
 | `MAX_BROWSERS` | `2` | 最大浏览器数（含默认浏览器），clamp 1..16。`>=2`：1 个「默认浏览器」（直连 / `DEFAULT_PROXY` / `WARP`，只接无自带代理的请求）+ `MAX_BROWSERS-1` 个「代理浏览器」；`1`：没有默认浏览器，所有请求走代理车道。旧名 `BROWSERS` 仍可用 |
 | `TABS` | `4` | **每个浏览器进程**的最大同时求解任务数，clamp 1..50。总并发 = `MAX_BROWSERS × TABS`（也是 `/health` 的 `capacity`）。一个名额 = 一个独立 `browserContext` + 一个标签页 |
 | `PREWARM_BROWSER` | `1` | 启动时先拉起每台 Chrome。设 `0` 可跳过预热，让第一个请求承担启动开销 |
-| `QUEUE_TIMEOUT_MS` | `20000` | 没有空闲名额时排队等多久，超时返回 `ERROR_NO_SLOT_AVAILABLE`（HTTP 429） |
+| `QUEUE_TIMEOUT_MS` | `20000` | 没有空闲名额时排队等多久，超时该任务失败为 `ERROR_NO_SLOT_AVAILABLE`（HTTP 仍 200，错误在 `/result` 里） |
 
 > **代理车道按「代理信息」分组**：同一条 `proxy`（scheme/host/port/凭据完全相同）的多个任务会被
 > 派到**同一个浏览器**里并行求解（最多 `TABS` 个，超了在这台浏览器上排队），共用同一条出口；
@@ -32,7 +32,7 @@
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `timeOut` | 桩模式 `29000` / 真页面 `90000` | 默认失败时间（毫秒）。客户端可用 `?timeout=<秒>`（10–180）覆盖。是**每个阶段**的预算，不是整条链路硬上限 |
-| `PROXY_PROBE_TIMEOUT_MS` | `5000` | 代理探活超时，clamp 1000..30000。失败直接返回 `ERROR_PROXY_UNREACHABLE`，不占浏览器名额 |
+| `PROXY_PROBE_TIMEOUT_MS` | `5000` | 代理探活超时，clamp 1000..30000。失败直接返回 `ERROR_PROXY_UNREACHABLE`，不占并行名额 |
 | `IP_FETCH_TIMEOUT_MS` | `2500` | IUAM 顺带探测出口 IP 的预算，`0` = 跳过 |
 
 ## 代理
@@ -49,7 +49,7 @@
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `WARP` | **`1`（默认启用）** | `1` 开启、`0` 关闭（`WARP_EXIT` 同义）。`.env.example` 里默认就是 `WARP=1`；代码层默认是不启动，靠配置文件显式开启。无自带代理的请求统一走 Cloudflare WARP：用镜像内置的 usque 把 WARP 隧道（MASQUE / RFC 9484 CONNECT-IP over QUIC）转成本地 HTTP 代理，**不需要 TUN/NET_ADMIN**。启用时 `DEFAULT_PROXY` 被忽略；自带 `proxy` 的请求不受影响 |
+| `WARP` | **`1`（默认启用）** | `1` 开启、`0` 关闭（`WARP_EXIT` 同义）。部署模板（`.env.example` / compose）默认就是 `WARP=1`，所以**默认走 WARP**；直接跑二进制、没带配置时要显式 `WARP=1`（代码层不自动启动，fail-closed）。无自带代理的请求统一走 Cloudflare WARP：用镜像内置的 usque 把 WARP 隧道（MASQUE / RFC 9484 CONNECT-IP over QUIC）转成本地 HTTP 代理，**不需要 TUN/NET_ADMIN**。启用时 `DEFAULT_PROXY` 被忽略；自带 `proxy` 的请求不受影响 |
 | `WARP_CONFIG` | `./warp-config.json` | usque 自己的配置文件（`private_key` / `endpoint_v4` / `access_token` / `ipv4` / `ipv6`）。不存在时自动跑 `usque register` 匿名注册（无需邮箱密码）。想跨容器复用就挂数据卷 |
 | `USQUE_BIN` | 自动查找 | usque 可执行文件。顺序：本变量 → `PATH` → `/app/usque` → `/usr/local/bin/usque` |
 | `WARP_DEVICE_NAME` | `cloudflare-solver` | 注册出来的设备名（在 Cloudflare 后台可见，方便区分/清理） |
@@ -74,11 +74,11 @@
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `TURNSTILE_DEVICE_PROFILE` | `desktop` | `desktop` / `mobile` / `random`。`random` 是旧的桩模式行为 |
-| `TURNSTILE_NO_EMU` | 空 | 例 `all`：关掉全部覆盖（UA / headers / 指纹）。桩模式下**改 UA 单独就是致命的**，见排查文档 §14 |
-| `TURNSTILE_MINIMAL_FLAGS` | `1` | 极简旗标集（实测最优） |
+| `TURNSTILE_NO_EMU` | `all` | 关掉哪几路 CDP 覆盖（`ua,headers,fp,locale,tz,media,touch` 或 `all`）。**桩模式默认全关**（用浏览器真实指纹）；桩模式下**改 UA 单独就是致命的**，见排查文档 §14 |
+| `TURNSTILE_MINIMAL_FLAGS` | `0` | 极简旗标集（实测最优）。`real` 页面模式会自动开启，桩模式要手动设 `1` |
 | `TURNSTILE_FULL_FLAGS` | `0` | 打开「业界标配」旗标集。实测净负面：桩模式拿不到 token，真页面模式靶站 B 从 16.7s 降到 4.0s |
 | `TURNSTILE_EXTRA_FLAGS` | `0` | 追加额外旗标（调试用） |
-| `TURNSTILE_FETCH_ALL` | `1` | Fetch 拦截范围（调试用） |
+| `TURNSTILE_FETCH_ALL` | 桩模式 `1` / IUAM 模式 `0` | Fetch 拦截范围（调试用）：`1` = 拦所有请求 |
 
 ## Turnstile（桩模式）
 
@@ -114,12 +114,12 @@
 | --- | --- | --- |
 | `IUAM_AUTO_CLICK` | 跟随 `TURNSTILE_AUTO_CLICK` | IUAM 是否自动点击 |
 | `IUAM_CLICK_INTERVAL_MS` | `1500` | 点 checkbox 的间隔 |
-| `IUAM_CLICK_OFFSET` | 空 | 点击坐标偏移（调试） |
-| `IUAM_SYSTEM_CLICK` | 空 | 走系统级点击（xdotool）而不是 CDP 合成事件 |
+| `IUAM_CLICK_OFFSET` | `21,33` | 点击坐标偏移（调试） |
+| `IUAM_SYSTEM_CLICK` | `1`（Linux） | 走系统级点击（X server 合成事件）而不是 CDP 合成事件；`0` 关闭 |
 | `IUAM_QUIET_MS` | `12000` | 导航后一次 CDP 命令都不发的静默窗口。**挑战页里执行任何 JS 都会立即换发新挑战**，见排查文档 §17 |
 | `IUAM_EVENT_POLL_MS` | `5000` | 静默结束后的事件兜底轮询间隔 |
-| `IUAM_POST_CLICK_QUIET_MS` | — | 点击后的静默窗口 |
-| `IUAM_NO_FETCH` | — | 关掉 IUAM 期间的 Fetch 拦截 |
+| `IUAM_POST_CLICK_QUIET_MS` | `20000` | 点击后的静默窗口 |
+| `IUAM_NO_FETCH` | `0` | 置 `1` = 关掉 IUAM 期间的 Fetch 拦截 |
 | `IUAM_STUB_API_JS` | `0` | 用启动时缓存的 api.js 顶掉真请求。`1` 会让挂件停在「Just a moment...」，默认走网络 |
 | `IUAM_VERIFY` | `1` | 拿到 `cf_clearance` 后是否验证页面真的过了。关掉 = 旧行为（一出现 cookie 就返回，可能交出无效 cookie） |
 | `IUAM_DEBUG_DOM` | 关 | dump 挑战页 DOM（调试） |

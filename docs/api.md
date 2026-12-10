@@ -35,7 +35,7 @@ GET 用查询参数，POST 用 JSON body 里的同名字段。
 | sitekey | Turnstile 必填 | Turnstile sitekey（`0x4` 开头） |
 | action | 否 | 页面设置的 action |
 | cdata | 否 | 页面设置的 cData |
-| proxy | 否 | 代理串，如 `http://user:pass@host:port`、`https://host:port`（HTTPS/TLS 代理，桥内做 TLS 握手）、`socks5://host:port`。**不传时**：若服务端配置了默认代理 `DEFAULT_PROXY`，则用该默认代理；未配置则直连。**传了**则用客户端指定的，忽略默认代理 |
+| proxy | 否 | 代理串，如 `http://user:pass@host:port`、`https://host:port`（HTTPS/TLS 代理，桥内做 TLS 握手）、`socks5://host:port`。**不传时**：服务端配置了 `DEFAULT_PROXY` 就用它；启用了 `WARP`（部署模板默认开）则走 WARP 出口；都没有才直连。**传了**则用客户端指定的，忽略默认出口 |
 | timeout | 否 | 单次求解总预算，10–180 秒（越界自动 clamp）。**不传时**用服务端默认（`timeOut` 环境变量，桩模式 29s / 真页面 90s）；**传了**则覆盖本次预算 |
 
 ---
@@ -47,8 +47,9 @@ GET 用查询参数，POST 用 JSON body 里的同名字段。
 可带 `user:pass@`）。规则：
 
 - `DEFAULT_PROXY` 非空 → 所有**没显式传 `proxy`** 的请求都走这个默认代理；
+- 服务端启用 `WARP` 时 `DEFAULT_PROXY` 被忽略，改走内置 WARP 出口；
 - 请求里**传了 `proxy`** → 用客户端指定的代理，忽略默认代理（客户端优先）；
-- `DEFAULT_PROXY` 为空 → 直连。
+- `DEFAULT_PROXY` 为空 → 直连（若服务端启用了 `WARP`，无自带代理的请求改走 WARP 出口，见下）。
 
 ---
 
@@ -77,7 +78,7 @@ curl -X POST "http://localhost:3000/turnstile" -H "Authorization: Bearer $API_KE
 | 参数 | 必填 | 说明 |
 |------|------|------|
 | url | 是 | 需要获取 cf_clearance 的目标页面地址 |
-| proxy | 否 | 代理串。不传时用服务端 `DEFAULT_PROXY`（若已配置），否则直连；传了用客户端的 |
+| proxy | 否 | 代理串。不传时用服务端 `DEFAULT_PROXY`（若已配置）、或 `WARP` 出口（若启用），否则直连；传了用客户端的 |
 | timeout | 否 | 单次求解总预算，10–180 秒（越界 clamp）。不传用服务端默认（`timeOut`）；传了覆盖本次预算 |
 
 ```bash
@@ -94,8 +95,7 @@ curl "http://localhost:3000/cf_clearance?url=https://example.com&proxy=http://us
 > 直到页面真落到目标站才把**通过之后重新签发的那份 cookie** 返回。
 > 超时仍没过则返回 `ERROR_CAPTCHA_UNSOLVABLE`（`errorDescription` 会是
 > `IUAM clearance obtained but challenge never cleared`）。
-> 行为开关：`IUAM_VERIFY`（默认 1）、`IUAM_VERIFY_RELOAD_MS`（默认 6000）、
-> `IUAM_VERIFY_MAX_RELOADS`（默认 3）。
+> 行为开关：`IUAM_VERIFY`（默认 1，置 0 = 拿到 cookie 就返回，可能交出无效 clearance）。
 
 ## GET/POST /result?id=taskId
 
@@ -111,7 +111,7 @@ curl "http://localhost:3000/cf_clearance?url=https://example.com&proxy=http://us
 
 ```json
 {"errorId": 0, "status": "ready",
- "solution": {"token": "0.xxxx..."},
+ "solution": {"token": "1.xxxx..."},
  "elapsed_time": 4.23}
 ```
 
@@ -245,7 +245,8 @@ curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_K
 | ERROR_WRONG_PAGEURL | 200 | 缺少 url / sitekey 或格式错误；也用于未知路径（404 时 errorCode 同此） |
 | ERROR_WRONG_CAPTCHA_ID | 200 | taskId 不存在、不属于当前 key，或结果已过期 |
 | ERROR_CAPTCHA_UNSOLVABLE | 200 | 打码失败，可直接重试 |
-| ERROR_NO_SLOT_AVAILABLE | 200 | 暂无可用求解槽位，稍后重试 |
+| ERROR_NO_SLOT_AVAILABLE | 200 | 暂无可用求解槽位（排队超 `QUEUE_TIMEOUT_MS`），稍后重试 |
+| ERROR_PROXY_UNREACHABLE | 200 | 客户端自带代理探活失败，**不消耗求解槽位**；换代理重试 |
 
 > 所有错误都是 `{"errorId":1,"errorCode":"...","errorDescription":"..."}` 形状。
 

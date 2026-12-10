@@ -48,12 +48,12 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
 
 | 文件 | 行数级 | 职责 |
 |---|---|---|
-| `src/main.rs` | ~290 | 入口：读环境变量、建 `SolverPool`、预热浏览器、起 Turnstile 脚本定时更新器、起 HTTP server、装信号处理 |
-| `src/server.rs` | ~1015 | HTTP server（手写）、路由、API key 鉴权、参数解析、`solution` 响应拼装、**内置 JSON 解析器（`mod json`）** |
+| `src/main.rs` | ~335 | 入口：读环境变量、建 `SolverPool`、预热浏览器、起 Turnstile 脚本定时更新器、起 HTTP server、装信号处理 |
+| `src/server.rs` | ~1010 | HTTP server（手写）、路由、API key 鉴权、参数解析、`solution` 响应拼装、**内置 JSON 解析器（`mod json`）** |
 | `src/tasks.rs` | ~140 | 异步任务层：`taskId → Processing/Ready/Failed`，10 分钟 TTL，按 API key 隔离 |
-| `src/solver.rs` | ~2788 | **核心**：`SolverPool`（浏览器池/并发调度）、`run_solve_on_cdp`（一次求解的编排）、三种求解实现、桩页面生成、Fetch 拦截处理 |
-| `src/browser.rs` | ~1369 | `ChromeWorker`（启停 Chrome、建/销毁上下文页）、`DevTools`（CDP 收发：`call`/`click`/`ax_snapshot`/`click_with_path` 等）、找 Chrome 可执行文件 |
-| `src/proxy.rs` | ~935 | `ProxyConfig` 解析；**本地代理桥 `LocalProxyBridge`**（把 Chrome 说不懂的代理转成 `127.0.0.1` 上的无鉴权代理，手写 SOCKS4/5、HTTP CONNECT）；上游三态 `Upstream{Unset,Direct,Proxy}` |
+| `src/solver.rs` | ~3370 | **核心**：`SolverPool`（浏览器池/并发调度）、`run_solve_on_cdp`（一次求解的编排）、三种求解实现、桩页面生成、Fetch 拦截处理 |
+| `src/browser.rs` | ~1590 | `ChromeWorker`（启停 Chrome、建/销毁上下文页）、`DevTools`（CDP 收发：`call`/`click`/`ax_snapshot`/`click_with_path` 等）、找 Chrome 可执行文件 |
+| `src/proxy.rs` | ~1290 | `ProxyConfig` 解析；**本地代理桥 `LocalProxyBridge`**（把 Chrome 说不懂的代理转成 `127.0.0.1` 上的无鉴权代理，手写 SOCKS4/5、HTTP CONNECT）。一个桥固定服务一个上游代理，按需为某个 tab 的 `browserContext` 起一个 |
 | `src/warp.rs` | ~450 | **WARP 出口**：调 `usque register` 匿名注册账号、拉起并看门狗看守 `usque l4-http-proxy`，把 WARP 隧道（MASQUE / QUIC）转成本地 HTTP 代理（无 TUN / 无 NET_ADMIN） |
 | `src/fingerprint.rs` | ~692 | 设备 profile 库、UA / Client Hints / 指纹脚本生成（Turnstile 桩模式用；IUAM 不用） |
 | `src/ws.rs` | ~304 | 手写 WebSocket 客户端（CDP 走它） |
@@ -84,16 +84,16 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
                                        └────────────────────┬────────────────────┘
                                                             │ solve()
       ┌─────────────────────────────────────────────────────▼──────────────────────────────────────────────────┐
-      │  SolverPool                                                                                              │
-      │    default_gate: FairGate(TABS)          // 默认浏览器自己的 TABS 个名额                                  │
-      │    default_worker: Option<Mutex<ChromeWorker>>  // 默认浏览器（MAX_BROWSERS>=2 时存在；直连/DEFAULT_PROXY/WARP）│
-      │    proxy_lane: ProxyLane                  // MAX_BROWSERS-1 个代理浏览器（MAX_BROWSERS=1 时就是那唯一一个）│
-      │       └─ ProxyBrowser { manager, gate: FairGate(TABS), active, group }   // 每浏览器一份名额     │
-      │                                                                                                          │
-      │   solve(): 按「有无自带代理」选车道 → acquire 该浏览器的名额 → create_context_page(ctx 级 proxy) → run      │
-      │    代理请求：先 probe_proxy 探活（失败直接 ERROR_PROXY_UNREACHABLE、不占名额）→ 按代理身份进组              │
-      │    → DevTools.connect(页面 ws) → run_solve_on_cdp() → dispose_context_page()                             │
-      └──────────────────────────────────────┬───────────────────────────────────────────────────────────────────┘
+      │    SolverPool                                                                                          │
+      │      default_gate: FairGate(TABS)          // 默认浏览器自己的 TABS 个名额                             │
+      │      default_worker: Option<Mutex<ChromeWorker>>  // 默认浏览器（MAX_BROWSERS>=2；直连/默认代理/WARP） │
+      │      proxy_lane: ProxyLane                  // MAX_BROWSERS-1 个代理浏览器（=1 时就是那唯一一个）      │
+      │         └─ ProxyBrowser { manager, gate: FairGate(TABS), active, group }   // 每浏览器一份名额         │
+      │                                                                                                        │
+      │     solve(): 选车道 → acquire 该浏览器自己的名额 gate(TABS) → create_context_page(ctx 级 proxy)        │
+      │      代理请求：先 probe_proxy 探活（失败直接 ERROR_PROXY_UNREACHABLE、当场让位）→ 按代理身份进组       │
+      │      → DevTools.connect(页面 ws) → run_solve_on_cdp() → dispose_context_page()                         │
+      └──────────────────────────────────────┬─────────────────────────────────────────────────────────────────┘
                                              │ 每个浏览器背后
                               ┌──────────────▼──────────────┐      ┌─────────────────────────────┐
                               │  Chrome 进程（--remote-debugging-port）│ ─── │  CDP over WebSocket（ws.rs） │
@@ -143,7 +143,7 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
 4. SolverPool::solve（solver.rs）
    ├─ 选车道：无自带代理且有默认浏览器 → 默认浏览器；否则 → 代理车道（MAX_BROWSERS=1 时全走车道）
    ├─ 确定本次 timeout（客户端 timeout 优先，否则池级默认）
-   ├─ acquire 该浏览器自己的名额 gate(TABS)（FIFO；没等到 → 排队到 QUEUE_TIMEOUT 后 429）
+   ├─ acquire 该浏览器自己的名额 gate(TABS)（FIFO；没等到 → 排队到 QUEUE_TIMEOUT，任务失败为 ERROR_NO_SLOT_AVAILABLE）
    ├─ （代理请求）probe_proxy 探活 → 失败即 ERROR_PROXY_UNREACHABLE、当场让出名额
    ├─ （代理车道）按代理 identity 分组选浏览器（同组 = 同一个浏览器，组内并行）
    ├─ create_context_page(ctx 级 proxy)：新隔离上下文 + 新 tab，拿到页面 ws_url
@@ -281,21 +281,21 @@ setup
 
 ## 8. 代理体系
 
-代理按「请求有没有自带代理」分成两条路，对应两类浏览器（见 §10）：
+代理按「请求有没有自带代理」分成两条车道（见 §10）：
 
 ```
-请求带 proxy=...   → 代理浏览器（MAX_BROWSERS-1 个，常驻，桥内热替换上游）
+请求带 proxy=...   → 代理车道（MAX_BROWSERS-1 个浏览器，按代理身份分组；代理挂在每个任务的 context 上）
 请求不带 proxy    → 默认浏览器（直连 / DEFAULT_PROXY / WARP 出口）
 ```
 
 - **`DEFAULT_PROXY` 只作用于「没有自带代理」的请求**（默认浏览器）。设置了 `DEFAULT_PROXY`
   就没有「真直连」——默认浏览器统一走它。
-- 单次请求参数 `proxy=...`（POST body / GET query）优先于一切：带了就走代理浏览器、用这个代理。
-- **`WARP=1` 时 `DEFAULT_PROXY` 被忽略**：默认浏览器改走 WARP 出口（见下），代理浏览器完全不受影响。
+- 单次请求参数 `proxy=...`（POST body / GET query）优先于一切：带了就走代理车道、用这个代理。
+- **启用 WARP 时（部署模板默认开）`DEFAULT_PROXY` 被忽略**：默认浏览器改走 WARP 出口（见下），代理车道完全不受影响。
 
 ### WARP 出口（`src/warp.rs`）
 
-不想外挂代理时，可以把「无代理请求」的出口交给 Cloudflare WARP。注意**不是自己实现 WireGuard**：
+**默认启用**（`.env.example` / compose 里 `WARP=1`）：把「无代理请求」的出口交给 Cloudflare WARP，`WARP=0` 才关闭。注意**不是自己实现 WireGuard**：
 协议和账号都交给镜像里内置的 **usque**（WARP 官方客户端的开源重实现，走 MASQUE /
 RFC 9484 CONNECT-IP over QUIC），我们只负责起进程、等端口、探活：
 
@@ -406,7 +406,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 - 分组规则（`ProxyLane::pick`）：① 已绑定该代理身份的浏览器；② 空闲且未绑定的；③ 空闲（改绑）；
   ④ 全在跑别的组 → 负载最低者。`group` 只是亲和性提示，正确性靠 context 级代理。
   同组的任务都进同一台浏览器后，超 `TABS` 的就在这台浏览器上排队（不会被撑到别的浏览器）。
-- 拿不到名额就排队等，超 `QUEUE_TIMEOUT_MS`（默认 20s）→ `429 TooManyRequests`。
+- 拿不到名额就排队等，超 `QUEUE_TIMEOUT_MS`（默认 20s）→ 该任务失败为 `ERROR_NO_SLOT_AVAILABLE`（HTTP 仍 200，错误在 `/result` 里）。
 - 名额在 `GatePermit` 的 `Drop` 里归还 —— 提前返回/出错也会释放。
 - `MAX_BROWSERS` clamp `1..16`（默认 2），`TABS` clamp `1..50`（默认 4）。
 - **代理请求的用前探活**：轮到它时先用一条独立短连接探上游（不经过浏览器），失败 → 立即返回
@@ -423,7 +423,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 |---|---|
 | `PORT` / `MAX_BROWSERS` / `TABS` | 监听端口 / 最大浏览器数（默认 2；=1 时没有默认浏览器，全部走代理车道）/ **每个浏览器进程**的最大同时求解任务数（默认 4；总容量 = MAX_BROWSERS×TABS） |
 | `API_KEY` / `DEFAULT_PROXY` | 鉴权 key（逗号分隔可轮换）/ 默认浏览器用的代理（仅无自带代理的请求；启用 WARP 时被忽略） |
-| `WARP` / `WARP_CONFIG` / `USQUE_BIN` | 是否启用 WARP 出口 / usque 配置缓存（默认 `./warp-config.json`）/ usque 可执行文件（默认找 `/app/usque`） |
+| `WARP` / `WARP_CONFIG` / `USQUE_BIN` | 是否启用 WARP 出口（模板默认 `1`）/ usque 配置缓存（默认 `./warp-config.json`）/ usque 可执行文件（默认找 `/app/usque`） |
 | `WARP_DEVICE_NAME` / `WARP_IPV6` / `WARP_PORT` | 注册出来的设备名 / 只用 IPv6 连 MASQUE 端点 / 本地代理端口（0=自动） |
 | `QUEUE_TIMEOUT_MS` / `PROXY_PROBE_TIMEOUT_MS` | 排队超时 / 代理探活超时 |
 | `HEADLESS` | 默认有头；headless 会让 Turnstile 拿不到 token（镜像里由 Xvfb 兜底有头） |
@@ -445,7 +445,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 | 加/改 HTTP 接口或参数 | `server.rs::route` / `build_job` / `param` |
 | 改鉴权方式 | `server.rs::authorize` / `presented_key` |
 | 改任务生命周期/TTL | `tasks.rs`（`TASK_TTL`、`submit`、`view`） |
-| 改并发/分组/容量 | `solver.rs::SolverPool`（`FairGate` 全局名额 / `ProxyLane::pick` 代理分组 / `solve_on_default_browser` / `solve_on_proxy_lane`）、`queue_timeout`、`main.rs` 的 `MAX_BROWSERS/TABS` |
+| 改并发/分组/容量 | `solver.rs::SolverPool`（`FairGate` 每浏览器名额 / `ProxyLane::pick` 代理分组 / `solve_on_default_browser` / `solve_on_proxy_lane`）、`queue_timeout`、`main.rs` 的 `MAX_BROWSERS/TABS` |
 | 改 WARP 出口 | `warp.rs::WarpExit::start`（注册 → 起 usque → 等就绪 → 探出口 IP）、`spawn_proxy`、`main.rs` 里覆盖 `default_proxy` 的那几行 |
 | 改一次求解的编排 | `solver.rs::run_solve_on_cdp` |
 | 改 Turnstile 桩页面 | `solver.rs::build_challenge_html`、`handle_paused_request` |
@@ -483,13 +483,13 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
   桥改成「启动即固定上游」后 http/凭据/socks 全部实测通过，见 §8。）
 - ✅ 代理浏览器**常驻**，浏览器级出口统一为 `DEFAULT_PROXY`/`WARP`；单个任务的代理只改它自己的 context。
 - ✅ Chrome 说不懂的代理（带凭据 / socks）走 `LocalProxyBridge`。
-- ✅ 代理请求轮到前先 `probe_proxy` 独立探活；失败返回 `ERROR_PROXY_UNREACHABLE`，**不换上游、不占名额**。
+- ✅ 代理请求轮到前先 `probe_proxy` 独立探活；失败返回 `ERROR_PROXY_UNREACHABLE`，**当场让位、不占并行名额**。
 
 **WARP 出口**
 
 - ❌ **不要自己实现 WireGuard / 自研密码学**：用镜像内置的 usque 做协议转换。
-- ❌ **不要用 `system: true` 的 wireguard endpoint**，也不要建 TUN：那需要 `NET_ADMIN` + `/dev/net/tun`。
-  用 `system: false`（用户态 gVisor 栈），容器普通权限即可。
+- ❌ **不要建 TUN、不要用需要 `NET_ADMIN` + `/dev/net/tun` 的方案**：usque 的 `l4-http-proxy` 是
+  纯用户态 TCP-only HTTP CONNECT 代理，容器普通权限即可。
 - ❌ **不要引入 TLS/crypto crate 来做注册**：注册走 `curl`（与 Turnstile 脚本拉取同一套做法）。
 - ✅ 启用 WARP 时 `DEFAULT_PROXY` 必须被忽略，且只影响「无自带代理」的请求；
   代理浏览器的行为一行都不能变。
