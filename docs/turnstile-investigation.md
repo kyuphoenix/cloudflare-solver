@@ -1330,3 +1330,48 @@ headed（Xvfb :99）下把页面可观测面全量采一遍做差分。取证通
 - **延迟：干净任务 +0.6 s，但拖尾减半**（p=0.03），整体成功均值更快。
 - 收益不大但方向一致（更少的重试、更少的长尾），且没有成功率代价 → **保留拟人轨迹为默认**，
   `TURNSTILE_POINTER=simple` 留作回退/对照。
+
+---
+
+## 25. 调度重构：TABS 变成全局名额 + 同代理分组并行（2026-12-10）
+
+### 25.1 改了什么
+
+| 项 | 旧 | 新 |
+|---|---|---|
+| `TABS` | 「默认浏览器的上下文数」，和代理浏览器名额无关 | **所有浏览器共用**的最大同时求解任务数 = `/health` 的 `capacity` |
+| 名额 | 两个 `FairGate`：`default_gate(TABS)` + `proxy_gate(MAX_BROWSERS-1)` | 一个 `FairGate(TABS)` |
+| 代理并发 | 每个代理浏览器串行 1 个任务（`busy` 标志独占） | 同一条代理的多个任务进**同一个浏览器**并行（组内并行，上限仍是 TABS） |
+| 代理落地 | 浏览器级 `--proxy-server` + 桥内热替换上游（`set_upstream`） | **context 级** `proxyServer`（每个任务一套上下文/代理，桥按 tab 起） |
+| `MAX_BROWSERS=1` | 单浏览器 + 单桥 + 单队列，总并发固定 1 | 没有默认浏览器，所有请求走代理车道，同样能跑满 TABS |
+| 默认值 | `MAX_BROWSERS=3`、`TABS=10` → capacity 12 | `MAX_BROWSERS=2`、`TABS=4` → capacity 4 |
+
+### 25.2 为什么要重开「context 级代理」这个旧案
+
+§8/§13 早期结论是「给 `Target.createBrowserContext` 传 `proxyServer` 会让 `createTarget` 挂死」。
+复核后确认那是**当时桥的上游是 `Unset`（空闲态拒接）**造成的等待，不是 context 级代理本身的问题。
+把桥改成「启动即固定上游」后重测（headed + Xvfb，靶站 `ts-test-b.workers.dev`，全部 DEBUG 日志在
+`/tmp/solver-t*.log`，代理侧隧道日志在 `/tmp/proxy-*.log`）：
+
+| # | 场景 | 配置 | 结果 |
+|---|---|---|---|
+| t1 | 2 个直连任务并行 | `MAX_BROWSERS=2 TABS=4` | 2/2，wall 8.3 s（并行） |
+| t2 | 3 个任务同一条 http 代理 | 同上 | 3/3，wall 16 s，代理侧同时 13 条隧道 |
+| t3 | 2 直连 + 1 带代理（**单浏览器**） | `MAX_BROWSERS=1 TABS=3` | 3/3，wall 9.5 s（真并行） |
+| t4 | 2 个**不同**代理（单浏览器） | `MAX_BROWSERS=1 TABS=2` | 2/2，各自隧道计数分开，互不串味 |
+| t5 | 2 直连 + 2 代理，`TABS=2` | `MAX_BROWSERS=2 TABS=2` | 4/4，wall 14.1 s（两波 → 全局名额生效） |
+| t6 | 浏览器级出口 A + 任务代理 B | `DEFAULT_PROXY=18081`，任务 `proxy=18080` | 2/2，A 收到 11 条隧道、B 收到 6 条（**override 生效**）|
+| t7 | 分组亲和性 | `MAX_BROWSERS=3 TABS=4`，5 个任务（3×18080 / 2×18081） | 5/5；日志 `浏览器#0` 全给 18080、`浏览器#1` 全给 18081 |
+| t8 | 带凭据 http 代理（走本地桥） | `http://u:p@127.0.0.1:18082`（服务端 407 校验） | 2/2，无 AUTH-FAIL |
+| t9 | socks5 / socks5+认证（走本地桥） | `socks5://[su:sp@]127.0.0.1:1108x` + 1 直连 | 3/3 |
+
+### 25.3 4 OCPU 上的推荐配法
+
+CPU 才是瓶颈（详见 §20：4 并发峰值 28.5 次/分 ≈ 8.4 核·秒/任务）：
+
+```bash
+MAX_BROWSERS=2 TABS=4     # 默认值：2 个 Chrome、全局 4 并发
+# 内存吃紧的小机器：MAX_BROWSERS=1 TABS=3（单浏览器，代理照样并行）
+```
+
+`TABS` 超过 `核数/8.4 ≈ 4` 不会涨吞吐，只会让延迟线性上升（§20 的 8/16 并发实测）。

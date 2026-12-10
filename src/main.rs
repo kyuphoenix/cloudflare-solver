@@ -29,16 +29,18 @@ fn default_timeout_ms() -> usize {
 
 fn main() {
     let port = env_usize("PORT", 3000) as u16;
-    // 最大浏览器数：默认浏览器 1 个 + (MAX_BROWSERS-1) 个代理浏览器。
-    // 默认 3 → 代理并发 = 2。兼容旧变量 BROWSERS 作为别名。
+    // 最大浏览器数：默认浏览器 1 个 + (MAX_BROWSERS-1) 个代理浏览器；
+    // MAX_BROWSERS=1 = 没有默认浏览器，所有请求都走代理车道（按代理分组并行）。
+    // 默认 2。兼容旧变量 BROWSERS 作为别名。
     let max_browsers = env_usize("MAX_BROWSERS", 0);
     let max_browsers = if max_browsers == 0 {
-        env_usize("BROWSERS", 3)
+        env_usize("BROWSERS", 2)
     } else {
         max_browsers
     }
     .clamp(1, 16);
-    let tabs = env_usize("TABS", 10).clamp(1, 50);
+    // TABS = **所有浏览器共用**的最大同时求解任务数（= /health 的 capacity），默认 4。
+    let tabs = env_usize("TABS", 4).clamp(1, 50);
     let timeout = Duration::from_millis(env_usize("timeOut", default_timeout_ms()) as u64);
     let headless = should_run_headless();
     // 默认代理：DEFAULT_PROXY 非空时，无自带代理的请求走它（默认浏览器）

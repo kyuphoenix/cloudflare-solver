@@ -153,13 +153,11 @@ curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_K
 公开端点（无需凭据），供容器 healthcheck 与负载均衡探活：
 
 ```json
-{"status": "ok", "dyno": "local", "capacity": 12, "available": 12, "active": 0}
+{"status": "ok", "dyno": "local", "capacity": 4, "available": 4, "active": 0}
 ```
 
-`capacity` = 并行求解上限，按浏览器角色计：
-
-- 默认（`MAX_BROWSERS>=2`）：`capacity = TABS + (MAX_BROWSERS-1)`（默认 `10 + 2 = 12`，无代理请求并发 `TABS`，自带代理请求并发 `MAX_BROWSERS-1`）。
-- 单浏览器串行（`MAX_BROWSERS=1`）：`capacity = 1`（不分角色、单队列、总并发固定 1）。
+`capacity` = 并行求解上限 = **`TABS`**（所有浏览器共用）。默认 `TABS=4` → `capacity=4`：
+同一时刻最多 4 个任务在跑（不分是否带代理）；`MAX_BROWSERS` 只决定这些名额分布在几个 Chrome 进程上。
 
 ---
 

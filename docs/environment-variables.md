@@ -15,13 +15,17 @@
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `MAX_BROWSERS` | `3` | 最大浏览器数（含默认浏览器），clamp 1..16。`1` 个是「默认浏览器」（直连或 `DEFAULT_PROXY`），其余 `MAX_BROWSERS-1` 个是「代理浏览器」（常驻、桥内热替换上游）。**代理请求并发 = MAX_BROWSERS-1**。旧名 `BROWSERS` 仍可用 |
-| `TABS` | `10` | 默认浏览器的上下文数，clamp 1..50 —— 决定「无自带代理请求」的并发 |
+| `MAX_BROWSERS` | `2` | 最大浏览器数（含默认浏览器），clamp 1..16。`>=2`：1 个「默认浏览器」（直连 / `DEFAULT_PROXY` / `WARP`，只接无自带代理的请求）+ `MAX_BROWSERS-1` 个「代理浏览器」；`1`：没有默认浏览器，所有请求走代理车道。旧名 `BROWSERS` 仍可用 |
+| `TABS` | `4` | **所有浏览器共用**的最大同时求解任务数，clamp 1..50。一个名额 = 一个任务 = 一个独立 `browserContext` + 一个标签页。也是 `/health` 的 `capacity` |
 | `PREWARM_BROWSER` | `1` | 启动时先拉起每台 Chrome。设 `0` 可跳过预热，让第一个请求承担启动开销 |
 | `QUEUE_TIMEOUT_MS` | `20000` | 没有空闲名额时排队等多久，超时返回 `ERROR_NO_SLOT_AVAILABLE`（HTTP 429） |
 
-> `MAX_BROWSERS=1` 是**串行模式**：单浏览器 + 单桥 + 单队列，直连/自带代理/默认代理共用一个队列，
-> 总并发固定 1，`/health` 报 `capacity=1`。
+> **代理车道按「代理信息」分组**：同一条 `proxy`（scheme/host/port/凭据完全相同）的多个任务会被
+> 派到**同一个浏览器**里并行求解，共用同一条出口；不同代理之间互不影响 —— 代理挂在每个任务的
+> `browserContext` 上（CDP `Target.createBrowserContext` 的 `proxyServer`），不是浏览器启动参数，
+> 所以同一台浏览器上可以同时跑多个不同代理的标签页。
+>
+> `MAX_BROWSERS=1` 不再是串行模式：单浏览器也按代理分组并行，上限同样由 `TABS` 决定。
 
 ## 超时
 
@@ -38,8 +42,8 @@
 | `DEFAULT_PROXY` | 空（直连） | 默认出口代理：`http://`、`https://`、`socks4://`、`socks5://`，可带 `user:pass@`。所有**没显式传 `proxy`** 的请求走它；客户端传了则用客户端的。**启用 WARP 时被忽略** |
 | `PROXY_TLS_INSECURE` | 关 | 仅影响 `https://`（TLS）代理：置 `1` 时**不校验代理证书**（自签/错位证书的脏代理）。默认严格校验 |
 
-> `https://` 代理是**真的 TLS 握手**（不是把 https 当 http 用）：本程序在本地桥上做 TLS，
-> 所以串行模式、代理浏览器模式都支持，带鉴权的也支持。
+> `https://` 代理是**真的 TLS 握手**（不是把 https 当 http 用）：带凭据时本程序在 context 的
+> 本地桥上做 TLS，带鉴权的也支持。
 
 ## WARP 出口
 

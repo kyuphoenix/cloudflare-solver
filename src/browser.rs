@@ -8,7 +8,6 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct ChromeWorker {
@@ -22,10 +21,7 @@ pub struct ChromeWorker {
     pub(crate) timeout: Duration,
     pub(crate) headless: bool,
     pub current_proxy: Option<ProxyConfig>,
-    // 非 None = 「常驻代理浏览器」：Chrome 固定指向该外置桥地址，换上游在桥内完成，
-    // 不触发重启（启动旗标里的 --proxy-server 永不变）。
-    pub(crate) proxy_server_override: Option<String>,
-    // 当前启动身份（fixed proxy / bridge 地址），用于变更检测。
+    // 当前启动身份（浏览器级代理 identity），用于变更检测。
     pub(crate) current_ident: Option<String>,
     // local listener that fronts proxies chrome can't speak to directly (auth/socks)
     proxy_bridge: Option<LocalProxyBridge>,
@@ -54,7 +50,6 @@ impl ChromeWorker {
             timeout,
             headless: false,
             current_proxy: None,
-            proxy_server_override: None,
             current_ident: None,
             proxy_bridge: None,
         }
@@ -66,17 +61,10 @@ impl ChromeWorker {
         proxy: Option<ProxyConfig>,
     ) -> Result<(), String> {
         // proxy/headless 烧进启动旗标，变了就整体重启。
-        // proxy_server_override（常驻代理浏览器）= Chrome 永远指向外置桥地址，
-        // 换上游在桥内完成，绝不触发重启。
-        let ident: Option<String> = match &self.proxy_server_override {
-            Some(server) => Some(format!("bridge|{}", server)),
-            None => proxy.as_ref().map(|config| config.identity()),
-        };
+        let ident: Option<String> = proxy.as_ref().map(|config| config.identity());
         let headless_changed = self.process.is_some() && self.headless != headless;
         let ident_changed = self.process.is_some() && self.current_ident != ident;
-        if self.proxy_server_override.is_none() {
-            self.current_proxy = proxy;
-        }
+        self.current_proxy = proxy;
         self.headless = headless;
 
         if let Some(process) = self.process.as_mut() {
@@ -286,14 +274,10 @@ impl ChromeWorker {
             args.push("--no-zygote".to_string());
         }
 
-        // 代理来源二选一：
-        //   * proxy_server_override = Some(桥地址)：常驻代理浏览器，Chrome 固定指向外置桥，
-        //     桥的上游可热替换，永不因换代理重启；桥的生命周期由池持有，这里不 own。
-        //   * 否则按 self.current_proxy 现算 proxy-server（带凭据/socks 走自建桥，自 own）。
+        // 代理：带凭据 / socks 代理一律走自建木桥（Chrome 不支持内联凭据），
+        // 否则直接把代理地址交给 --proxy-server。
         let mut proxy_bridge = None;
-        if let Some(server) = self.proxy_server_override.clone() {
-            args.push(format!("--proxy-server={}", server));
-        } else if let Some(ref proxy) = self.current_proxy {
+        if let Some(ref proxy) = self.current_proxy {
             let proxy_server = if proxy.requires_bridge() {
                 let bridge = LocalProxyBridge::start(proxy.clone(), self.timeout)?;
                 let server = bridge.chrome_proxy_server();
@@ -345,17 +329,6 @@ impl ChromeWorker {
         Ok(())
     }
 
-    /// 让本浏览器指向一个外置的、上游可热替换的本地桥，并启动/复用它。
-    /// 换上游只需调用桥的 set_upstream()，不会重启 Chrome。
-    pub(crate) fn ensure_started_via_bridge(
-        &mut self,
-        headless: bool,
-        bridge: &Arc<LocalProxyBridge>,
-    ) -> Result<(), String> {
-        self.proxy_server_override = Some(bridge.chrome_proxy_server());
-        self.ensure_started(headless, None)
-    }
-
     pub(crate) fn shutdown(&mut self) {
         if let Some(process) = self.process.as_mut() {
             let _ = process.kill();
@@ -369,7 +342,6 @@ impl ChromeWorker {
         self.proxy_bridge = None;
         self.current_proxy = None;
         self.current_ident = None;
-        self.proxy_server_override = None;
 
         if let Some(dir) = self.user_data_dir.take() {
             let _ = fs::remove_dir_all(dir);

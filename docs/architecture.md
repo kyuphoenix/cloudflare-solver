@@ -85,13 +85,13 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
                                                             │ solve()
       ┌─────────────────────────────────────────────────────▼──────────────────────────────────────────────────┐
       │  SolverPool                                                                                              │
-      │    default_worker: Mutex<ChromeWorker>   // 默认浏览器（直连/DEFAULT_PROXY）                               │
-      │    default_gate: FairGate(tabs)           // 无代理请求的 FIFO 名额                                       │
-      │    proxies: Vec<ProxyWorker>              // MAX_BROWSERS-1 个代理浏览器（常驻 + 可热替换桥）              │
-      │    proxy_gate: FairGate(MAX_BROWSERS-1)   // 代理请求的 FIFO 名额                                         │
+      │    tab_gate: FairGate(TABS)               // **所有浏览器共用**的全局名额（= /health capacity）           │
+      │    default_worker: Option<Mutex<ChromeWorker>>  // 默认浏览器（MAX_BROWSERS>=2 时存在；直连/DEFAULT_PROXY/WARP）│
+      │    proxy_lane: ProxyLane                  // MAX_BROWSERS-1 个代理浏览器（MAX_BROWSERS=1 时就是那唯一一个）│
+      │       └─ ProxyBrowser { manager, active, group }   // group = 当前承载的代理身份（同代理任务聚在一起）  │
       │                                                                                                          │
-      │   solve(): 按「有无自带代理」分流 → 对应队列 acquire 名额 → create_context_page()                          │
-      │    代理请求：先 probe_proxy 探活（失败直接 ERROR_PROXY_UNREACHABLE、不换上游）→ set_upstream → run          │
+      │   solve(): 按「有无自带代理」选车道 → acquire 全局名额 → create_context_page(ctx 级 proxy) → run             │
+      │    代理请求：先 probe_proxy 探活（失败直接 ERROR_PROXY_UNREACHABLE、不占名额）→ 按代理身份进组              │
       │    → DevTools.connect(页面 ws) → run_solve_on_cdp() → dispose_context_page()                             │
       └──────────────────────────────────────┬───────────────────────────────────────────────────────────────────┘
                                              │ 每个浏览器背后
@@ -107,9 +107,15 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
 - **浏览器常驻、上下文一次性**：Chrome 进程启动一次就复用；每次求解在它上面
   `Target.createBrowserContext` 建一个**全新隔离上下文**（独立 cookie jar），求解完
   `disposeContextPage` 丢弃。这样并发请求之间 cookie 不串味，又不用反复启停 Chrome。
-- **代理是「浏览器级」而不是「上下文级」**：`ensure_started(headless, proxy)` 时把代理烧进
-  启动旗标；代理变了就整进程重启。**不要**给 `Target.createBrowserContext` 传 `proxyServer`
-  —— 实测会卡死（见 [§13](#13-设计约束与坑do--dont)）。
+- **`TABS` 是全局名额，不是「某个浏览器的 tab 数」**：`FairGate(TABS)` 管的是**所有浏览器加起来**
+  同时求解的任务数，也是 `/health` 的 `capacity`。
+- **代理是「上下文级」而不是「浏览器级」**：`create_context_page(Some(&proxy))` 把代理传给
+  `Target.createBrowserContext` 的 `proxyServer` → 同一个浏览器里不同标签页可以走不同代理，
+  互不串味。带凭据/socks 的代理在 context 内部再套一个 `LocalProxyBridge`（每个 context 一个）。
+  （§13 里「不要给 createBrowserContext 传 proxyServer」的旧结论已被复审推翻，见 §8。）
+- **同代理分组**：`ProxyLane::pick()` 按 `ProxyConfig::identity()` 把任务固定到某个代理浏览器上，
+  同一条代理的多个任务因此**在同一个浏览器里并行求解**；分组只是打包策略，
+  目标浏览器都在忙别的组时退化为「负载最低者」，**绝不阻塞**。
 - **两条 CDP 连接**：`browser_cdp`（连 `browser` target，用于 `Target.*`）；每个 tab 一条
   `page_cdp`（连页面的 `devtools/page/<id>`，用于 `Page/Network/Input/...`）。
 
@@ -135,13 +141,12 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
    └─ 立即返回 {"errorId":0,"taskId":"..."}
 
 4. SolverPool::solve（solver.rs）
-   └─ MAX_BROWSERS=1：走 solve_single（单浏览器 + 单桥 + 单队列，总并发 1）见 §10；否则：
-   ├─ 按「有无自带代理」分流：无 → 默认浏览器；有 → 代理浏览器
+   ├─ 选车道：无自带代理且有默认浏览器 → 默认浏览器；否则 → 代理车道（MAX_BROWSERS=1 时全走车道）
    ├─ 确定本次 timeout（客户端 timeout 优先，否则池级默认）
-   ├─ acquire 对应队列名额（FIFO；没等到 → 排队到 QUEUE_TIMEOUT 后 429）
-   ├─ （代理请求）probe_proxy 探活 → 失败即 ERROR_PROXY_UNREACHABLE、不换上游
-   ├─ （代理请求）set_upstream 热替换桥上游；ensure_started_via_bridge 复用常驻浏览器（不重启）
-   ├─ create_context_page()：新隔离上下文 + 新 tab，拿到页面 ws_url
+   ├─ acquire 全局名额 tab_gate(TABS)（FIFO；没等到 → 排队到 QUEUE_TIMEOUT 后 429）
+   ├─ （代理请求）probe_proxy 探活 → 失败即 ERROR_PROXY_UNREACHABLE、当场让出名额
+   ├─ （代理车道）按代理 identity 分组选浏览器（同组 = 同一个浏览器，组内并行）
+   ├─ create_context_page(ctx 级 proxy)：新隔离上下文 + 新 tab，拿到页面 ws_url
    └─ DevTools::connect(page ws) → run_solve_on_cdp(...)
 
 5. run_solve_on_cdp（solver.rs，见 §5/§7）
@@ -308,11 +313,8 @@ RFC 9484 CONNECT-IP over QUIC），我们只负责起进程、等端口、探活
   **启用 WARP 但建不起来会直接退出**，避免静默用错出口。运行期有看门狗，`usque` 挂了自动重启。
 - usque 的隧道是「按需连接」的：空闲时不断开，断了下一次出站流量会重新握手（`exit_ip` 可能变），
   所以单次求解过程内的出口 IP 是稳定的，跨任务的出口 IP 不保证一致。
-- 实现上 WARP 就是「默认代理 = 本地 usque」，所以 `MAX_BROWSERS=1` 串行模式自动兼容：
-  无代理请求的上游是 `Upstream::Proxy(warp)`。
-
-> **`MAX_BROWSERS=1` 例外（串行模式）**：此时不再分两类浏览器，退化为「单浏览器 + 单桥 + 单队列、总并发 1」。
-> 直连 / 自带代理 / `DEFAULT_PROXY` / WARP 都通过同一个 `LocalProxyBridge` 热替换上游来路由，见 §10。
+- 实现上 WARP 就是「默认代理 = 本地 usque」，所以所有车道自动兼容：浏览器级出口是 WARP，
+  自带代理的任务在 context 级覆盖它；`MAX_BROWSERS=1` 时连直连请求也走车道，同样没问题。
 
 ### ProxyConfig 与三种落地方式
 
@@ -337,20 +339,31 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 - 桥接受 Chrome 的 `CONNECT`（HTTPS 隧道）和明文 HTTP 代理请求，自己跟上游做
   **SOCKS5（含用户名/密码认证）/ SOCKS4 / HTTP CONNECT** 握手。SOCKS 握手是**手写**的
   （`connect_via_socks5` / `authenticate_socks5` / `append_socks_address`）。
-- 上游是 **`Arc<Mutex<Option<ProxyConfig>>>`，可热替换**（`set_upstream`）：每条新连接在
-  accept 时读一次当前上游，所以换上游对已建立的隧道无影响。
+- 上游是**启动时固定的一个 `Arc<ProxyConfig>`**：每个 context 一个桥，生命周期跟 tab 绑定
+  （`TabHandle.proxy_bridge` 持有到 tab 销毁）。
 - 桥的 `Drop` 会关监听线程。
 
-### 为什么代理浏览器常驻 + 桥内热替换，而不是重启 Chrome
+### 为什么代理挂在 context 上（而不是浏览器启动参数）
 
-给 `Target.createBrowserContext` 传 `proxyServer` 后，紧跟的 `Target.createTarget` 会**一直
-不返回**（带凭据的真代理、本地桥都实测过），整条请求以 `websocket read timed out` 失败。
-所以代理只能在**浏览器启动级别**设置（`--proxy-server`）。
+早期实测「给 `Target.createBrowserContext` 传 `proxyServer` 后，紧跟的 `Target.createTarget` 一直
+不返回」——那是本节“硬绑定集”的翻车结论。后来重新核对下来，当时卡死的根因不是 context 级代理
+本身，而是那一轮用的桥上游是 `Unset`（空闲桥拒接），Chrome 在 context 创建阶段等代理应答就挂住了。
 
-但「每个请求换一个代理就重启一次 Chrome」代价太高（启动秒级）且会杀掉同浏览器上在跑的请求。
-于是**代理浏览器常驻**：Chrome 启动时 `--proxy-server` 固定指向一个**外置、上游可热替换的本地桥**
-（`ChromeWorker::ensure_started_via_bridge`），之后的请求只改桥的上游（`set_upstream`），
-**零重启**。默认浏览器则用固定代理（`DEFAULT_PROXY` 或直连），它的上游不变，不涉及热替换。
+改成「桥启动即固定上游、绝不存在未设置态」之后重测（`docs/turnstile-investigation.md` §25）：
+
+| 代理形式 | 结果 |
+|---|---|
+| `http://host:port`（无凭据） | 3/3 通过，全部流量经桥（隧道数 6–24） |
+| `http://user:pass@host:port`（凭据 → 本地桥） | 2/2 通过 |
+| `socks5://…` / `socks5://user:pass@…`（本地桥） | 2/2 + 2/2 通过 |
+| 浏览器级 `--proxy-server` = A，context 级 = B | A/B 各走各的，互不串味 |
+| 单浏览器混合：2 个直连 + 1 个带代理 | 3/3 并行通过（1 个浏览器）|
+
+**因此现在的设计是：代理挂在 context 上。** 好处：
+
+- 同一个浏览器可以同时跑**不同代理**的标签页 → `MAX_BROWSERS=1` 也能拿到 `TABS` 并发；
+- 换代理只需要新 context，**永不重启 Chrome**，也不用维护浏览器的“当前上游”状态；
+- 同一条代理的多个任务可以共享同一个浏览器并行求解（见 §10 的分组），连接/指纹环境一致。
 
 ### 出口一致性（最重要的运维约束）
 
@@ -379,36 +392,27 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 
 ## 10. 并发、容量与队列
 
-浏览器分成**两类角色**，各自一条 FIFO 队列（`FairGate`，基于 rendezvous channel 的公平信号量）：
+两个旋钮：`TABS` 管**总并发**，`MAX_BROWSERS` 管**开几个 Chrome 进程**。
 
-| 角色 | 数量 | 处理什么 | 并发 |
+| 车道 | 数量 | 处理什么 | 并发 |
 |---|---|---|---|
-| **默认浏览器** | 1 | 无自带代理的请求（直连 或 `DEFAULT_PROXY`） | `TABS`（默认 10） |
-| **代理浏览器** | `MAX_BROWSERS-1` | 自带代理的请求；常驻，桥内热替换上游 | `MAX_BROWSERS-1`（默认 2） |
+| **默认浏览器** | `MAX_BROWSERS>=2` 时 1 个 | 无自带代理的请求（直连 / `DEFAULT_PROXY` / `WARP`） | 受全局 `TABS` 约束，FIFO |
+| **代理车道**（`ProxyLane`） | `MAX_BROWSERS-1` 个（`MAX_BROWSERS=1` 时为 1 个） | 自带代理的请求；同代理分组后组内并行 | 受全局 `TABS` 约束 |
 
-- 两类是**不同资源**，分开排队 → 无代理请求不会被一堆代理请求堵住（无 head-of-line）。
-- `/health` 只报存活 + `capacity`、`available`、`active`（不区分类别）。默认 `capacity = TABS + (MAX_BROWSERS-1)`；`MAX_BROWSERS=1` 时为 `1`。
+- 两个车道**共用同一个 `FairGate(TABS)`**：`TABS` 是「所有浏览器加起来最多几个任务同时在跑」，
+  也是 `/health` 的 `capacity`（不再出现 `TABS + MAX_BROWSERS-1` 这种加法）。
+- `MAX_BROWSERS=1` → 没有默认浏览器，**直连/默认代理请求也走代理车道**（`identity` 记作
+  `direct` 或默认代理的身份），所以单浏览器同样能跑到 `TABS` 并发。
+- 分组规则（`ProxyLane::pick`）：① 已绑定该代理身份的浏览器；② 空闲且未绑定的；③ 空闲（改绑）；
+  ④ 全在跑别的组 → 负载最低者。`group` 只是亲和性提示，正确性靠 context 级代理。
 - 拿不到名额就排队等，超 `QUEUE_TIMEOUT_MS`（默认 20s）→ `429 TooManyRequests`。
 - 名额在 `GatePermit` 的 `Drop` 里归还 —— 提前返回/出错也会释放。
-- `MAX_BROWSERS` clamp `1..16`（默认 3），`TABS` clamp `1..50`。
+- `MAX_BROWSERS` clamp `1..16`（默认 2），`TABS` clamp `1..50`（默认 4）。
 - **代理请求的用前探活**：轮到它时先用一条独立短连接探上游（不经过浏览器），失败 → 立即返回
-  `ERROR_PROXY_UNREACHABLE`、**不换桥上游、不占浏览器**，腾出名额给下一个；
+  `ERROR_PROXY_UNREACHABLE`、**不占并行名额**，腾出名额给下一个；
   超时 `PROXY_PROBE_TIMEOUT_MS`（默认 5s）。探活只能排除「连不上」，保证不了「能过 CF」。
-- `prewarm()`：启动时把默认浏览器 + 所有代理浏览器（带空上游的桥）都拉起来，避免首个请求吃启动开销。
-
-### 单浏览器串行模式（`MAX_BROWSERS=1`）
-
-`MAX_BROWSERS=1` 时不分「默认 / 代理浏览器」，改为：
-
-- 只启动 **1 个浏览器**（`default_worker`），它**始终**指向一个本地代理桥（`single_bridge`）；
-- `default_gate` 与 `proxy_gate` 合并为 **单个 `FairGate(1)`**：带不带 `proxy` 的请求都进同一 FIFO，**总并发固定 1**；
-- `solve_single()` 按到达顺序轮流改桥上游：**自带代理** → 先 `probe_proxy` 探活、通过后 `set_upstream(Proxy)`；**无代理** → `set_upstream(Direct)`，若配了 `DEFAULT_PROXY` 则 `Proxy(DEFAULT_PROXY)`；
-- 换上游只 `set_upstream`、**不重启 Chrome**；探活失败直接 `ERROR_PROXY_UNREACHABLE` 并让位下一个；
-- `/health` 报 `capacity=1`。
-
-适用：小内存（1–2GB）或需严格串行隔离出口的场合。代价：所有请求（含无代理）被串成一条线。
-
----
+- `prewarm()`：启动时把默认浏览器 + 所有代理浏览器都拉起来（浏览器级出口都是
+  `DEFAULT_PROXY`/`WARP`；单个 tab 的代理挂在 context 上），避免首个请求吃启动开销。
 
 ## 11. 关键环境变量速查
 
@@ -416,7 +420,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 
 | 变量 | 作用 |
 |---|---|
-| `PORT` / `MAX_BROWSERS` / `TABS` | 监听端口 / 最大浏览器数（默认 3，代理并发=MAX_BROWSERS-1；=1 时进入单浏览器串行模式，总并发 1）/ 默认浏览器 tab 数 |
+| `PORT` / `MAX_BROWSERS` / `TABS` | 监听端口 / 最大浏览器数（默认 2；=1 时没有默认浏览器，全部走代理车道）/ **所有浏览器共用**的最大同时求解任务数（默认 4，也是 capacity） |
 | `API_KEY` / `DEFAULT_PROXY` | 鉴权 key（逗号分隔可轮换）/ 默认浏览器用的代理（仅无自带代理的请求；启用 WARP 时被忽略） |
 | `WARP` / `WARP_CONFIG` / `USQUE_BIN` | 是否启用 WARP 出口 / usque 配置缓存（默认 `./warp-config.json`）/ usque 可执行文件（默认找 `/app/usque`） |
 | `WARP_DEVICE_NAME` / `WARP_IPV6` / `WARP_PORT` | 注册出来的设备名 / 只用 IPv6 连 MASQUE 端点 / 本地代理端口（0=自动） |
@@ -440,14 +444,14 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 | 加/改 HTTP 接口或参数 | `server.rs::route` / `build_job` / `param` |
 | 改鉴权方式 | `server.rs::authorize` / `presented_key` |
 | 改任务生命周期/TTL | `tasks.rs`（`TASK_TTL`、`submit`、`view`） |
-| 改并发/队列/容量 | `solver.rs::SolverPool`（`FairGate`/`solve_on_default_browser`/`solve_on_proxy_browser`/单浏览器串行模式的 `solve_single`）、`queue_timeout`、`main.rs` 的 `MAX_BROWSERS/TABS` |
+| 改并发/分组/容量 | `solver.rs::SolverPool`（`FairGate` 全局名额 / `ProxyLane::pick` 代理分组 / `solve_on_default_browser` / `solve_on_proxy_lane`）、`queue_timeout`、`main.rs` 的 `MAX_BROWSERS/TABS` |
 | 改 WARP 出口 | `warp.rs::WarpExit::start`（注册 → 起 usque → 等就绪 → 探出口 IP）、`spawn_proxy`、`main.rs` 里覆盖 `default_proxy` 的那几行 |
 | 改一次求解的编排 | `solver.rs::run_solve_on_cdp` |
 | 改 Turnstile 桩页面 | `solver.rs::build_challenge_html`、`handle_paused_request` |
 | 改 Turnstile 取 token / 点击 | `solver.rs::solve_turnstile` / `wait_turnstile_with_clicker` / `browser.rs::find_turnstile_click_target(s)` |
 | 改 IUAM 逻辑 | `solver.rs::solve_iuam` / `wait_for_iuam_cookies` / `iuam_widget_click_offset` / `pick_iuam_widget_box` |
 | 改 AX 快照 / 轨迹点击 | `browser.rs::ax_snapshot` / `click_with_path` / `click` |
-| 改代理解析/桥/探活 | `proxy.rs`（`parse_proxy_string` / `requires_bridge` / `LocalProxyBridge::set_upstream` / `probe_proxy` / `connect_via_socks5`） |
+| 改代理解析/桥/探活 | `proxy.rs`（`parse_proxy_string` / `requires_bridge` / `LocalProxyBridge` / `probe_proxy` / `connect_via_socks5`） |
 | 改 Chrome 启动旗标 | `browser.rs::ensure_started`（`disabled_features` / `enabled_features` / flags 段） |
 | 改指纹 profile | `fingerprint.rs`（`applied_for_mode` / `user_agent_override_json` / `fingerprint_script`） |
 | 改 CDP 收发/事件循环 | `browser.rs::DevTools::call` / `read_message`；`ws.rs`（底层 WebSocket） |
@@ -472,9 +476,11 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 
 **代理**
 
-- ❌ **不要给 `Target.createBrowserContext` 传 `proxyServer`** —— 会让 `Target.createTarget` 挂死。
-- ✅ 代理在浏览器启动级别设置：默认浏览器用固定代理；**代理浏览器常驻 + 桥内热替换上游**（`set_upstream`），换代理不重启 Chrome。
-- ✅ **`MAX_BROWSERS=1` 例外**：唯一浏览器始终指向一个桥，直连时桥上游切 `Upstream::Direct`、代理时切 `Upstream::Proxy`，单队列串行（见 §10）。
+- ✅ **代理挂在 context 上**：`create_context_page(Some(&proxy))` → `Target.createBrowserContext{proxyServer}`。
+  同一个浏览器可同时跑不同代理的标签页；带凭据/socks 在 context 内套 `LocalProxyBridge`。
+  （旧结论「传 proxyServer 会让 createTarget 挂死」已被复审推翻：那是桥上游 `Unset` 拒接造成的，
+  桥改成「启动即固定上游」后 http/凭据/socks 全部实测通过，见 §8。）
+- ✅ 代理浏览器**常驻**，浏览器级出口统一为 `DEFAULT_PROXY`/`WARP`；单个任务的代理只改它自己的 context。
 - ✅ Chrome 说不懂的代理（带凭据 / socks）走 `LocalProxyBridge`。
 - ✅ 代理请求轮到前先 `probe_proxy` 独立探活；失败返回 `ERROR_PROXY_UNREACHABLE`，**不换上游、不占名额**。
 

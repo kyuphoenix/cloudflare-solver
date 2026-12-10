@@ -52,7 +52,10 @@ pub fn banner(port: u16, browsers: usize, tabs: usize) {
 
     out.push('\n');
     if debug {
-        let cfg = format!("Browsers: {}   |   Tabs: {}   |   Port: {}", browsers, tabs, port);
+        let cfg = format!(
+            "Browsers: {}   |   Tabs: {} (global)   |   Port: {}",
+            browsers, tabs, port
+        );
         out.push_str(&centered(&cfg, CYAN, w));
         out.push_str("\n\n");
     }

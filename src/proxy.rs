@@ -7,7 +7,7 @@ use rustls::{
     StreamOwned,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -195,37 +195,23 @@ fn display_host(host: &str) -> String {
     }
 }
 
-// 桥的上游三态：Unset=还没设置（预热/空闲，拒接）；Direct=直连出去（不经代理）；
-// Proxy=经指定上游代理。
-#[derive(Clone)]
-pub enum Upstream {
-    Unset,
-    Direct,
-    Proxy(ProxyConfig),
-}
-
 // loopback proxy chrome connects to: speaks http-proxy to chrome and does the
-// upstream hop (socks auth, proxy https, basic auth) chrome won't do itself
+// upstream hop (socks auth, proxy https, basic auth) chrome won't do itself.
+//
+// 一个桥固定服务一个上游代理：现在的唯一用途是给某个 browserContext 挂 context 级代理
+// （见 ChromeWorker::create_context_page），每个需要桥的 context 各起一个。
 pub struct LocalProxyBridge {
     addr: SocketAddr,
-    // 上游是**可热替换**的：浏览器常驻、--proxy-server 永远指向本桥地址，
-    // 换上游（直连 / 某个代理）时只改这里，不用重启 Chrome。
-    upstream: Arc<Mutex<Upstream>>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl LocalProxyBridge {
     pub fn start(upstream: ProxyConfig, timeout: Duration) -> Result<Self, String> {
-        Self::launch(Upstream::Proxy(upstream), timeout)
+        Self::launch(upstream, timeout)
     }
 
-    /// 启动一个上游暂未设置（Unset）的桥：预热/空闲态拒接，等 set_upstream。
-    pub fn start_unset(timeout: Duration) -> Result<Self, String> {
-        Self::launch(Upstream::Unset, timeout)
-    }
-
-    fn launch(upstream: Upstream, timeout: Duration) -> Result<Self, String> {
+    fn launch(upstream: ProxyConfig, timeout: Duration) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|err| format!("failed to bind local proxy bridge: {}", err))?;
         listener
@@ -236,8 +222,7 @@ impl LocalProxyBridge {
             .map_err(|err| format!("failed to read local proxy bridge address: {}", err))?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
-        let upstream = Arc::new(Mutex::new(upstream));
-        let thread_upstream = Arc::clone(&upstream);
+        let thread_upstream = Arc::new(upstream);
 
         let thread = thread::spawn(move || {
             while !thread_shutdown.load(Ordering::SeqCst) {
@@ -248,18 +233,9 @@ impl LocalProxyBridge {
                         // 错误把连接掐掉，浏览器侧表现为 ERR_CONNECTION_RESET。
                         // 这里显式把每个客户端连接设回阻塞（读超时由 set_timeouts 负责）。
                         let _ = stream.set_nonblocking(false);
-                        let shared = Arc::clone(&thread_upstream);
+                        let upstream = Arc::clone(&thread_upstream);
                         thread::spawn(move || {
-                            // 每条连接在建立时读一次当前上游：所以换上游对已建立的隧道无影响。
-                            let current = match shared.lock() {
-                                Ok(guard) => guard.clone(),
-                                Err(poisoned) => poisoned.into_inner().clone(),
-                            };
-                            if matches!(current, Upstream::Unset) {
-                                // 上游还没设置（浏览器预热 / 空闲），直接拒绝，不阻塞
-                                return;
-                            }
-                            if let Err(err) = handle_client(stream, current, timeout) {
+                            if let Err(err) = handle_client(stream, &upstream, timeout) {
                                 eprintln!("[Proxy] {}", err);
                             }
                         });
@@ -277,7 +253,6 @@ impl LocalProxyBridge {
 
         Ok(Self {
             addr,
-            upstream,
             shutdown,
             thread: Some(thread),
         })
@@ -285,14 +260,6 @@ impl LocalProxyBridge {
 
     pub fn chrome_proxy_server(&self) -> String {
         format!("http://{}", self.addr)
-    }
-
-    /// 热替换上游（直连 / 代理）。对已建立的隧道无影响，只影响之后新建的连接。
-    pub fn set_upstream(&self, upstream: Upstream) {
-        match self.upstream.lock() {
-            Ok(mut guard) => *guard = upstream,
-            Err(poisoned) => *poisoned.into_inner() = upstream,
-        }
     }
 }
 
@@ -479,7 +446,7 @@ struct HttpHead {
 
 fn handle_client(
     mut client: TcpStream,
-    upstream: Upstream,
+    upstream: &ProxyConfig,
     timeout: Duration,
 ) -> Result<(), String> {
     set_timeouts(&mut client, timeout)?;
@@ -498,16 +465,16 @@ fn handle_client(
         .ok_or_else(|| "proxy request missing target".to_string())?;
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect(client, &upstream, target, &head.pending, timeout)
+        handle_connect(client, upstream, target, &head.pending, timeout)
     } else {
-        handle_http_request(client, &upstream, &header_text, &head.pending, timeout)
+        handle_http_request(client, upstream, &header_text, &head.pending, timeout)
     }
 }
 
 // CONNECT: chrome does its own tls inside the tunnel, we never see it
 fn handle_connect(
     mut client: TcpStream,
-    upstream: &Upstream,
+    upstream: &ProxyConfig,
     target: &str,
     pending: &[u8],
     timeout: Duration,
@@ -516,16 +483,7 @@ fn handle_connect(
     if std::env::var("DEBUG").is_ok() && host.contains("cloudflare") {
         println!("[Proxy] CONNECT {}:{}", host, port);
     }
-    let mut remote = match upstream {
-        Upstream::Unset => return Err("upstream not set".to_string()),
-        Upstream::Direct => {
-            let mut stream = TcpStream::connect((host.as_str(), port))
-                .map_err(|err| format!("failed to connect origin: {}", err))?;
-            set_timeouts(&mut stream, timeout)?;
-            Conn::Plain(stream)
-        }
-        Upstream::Proxy(cfg) => connect_to_target(cfg, &host, port, timeout)?,
-    };
+    let mut remote = connect_to_target(upstream, &host, port, timeout)?;
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .map_err(|err| format!("failed to confirm CONNECT: {}", err))?;
@@ -539,39 +497,26 @@ fn handle_connect(
 
 fn handle_http_request(
     client: TcpStream,
-    upstream: &Upstream,
+    upstream: &ProxyConfig,
     header_text: &str,
     pending: &[u8],
     timeout: Duration,
 ) -> Result<(), String> {
     let (host, port, path) = target_from_request(header_text)?;
-    let mut remote = match upstream {
-        Upstream::Proxy(cfg) if cfg.scheme == "http" || cfg.scheme == "https" => {
-            let mut conn = connect_plain_upstream(cfg, timeout)?;
-            let header = rewrite_header_for_upstream_proxy(header_text, cfg)?;
-            conn.write_all(header.as_bytes())
-                .map_err(|err| format!("failed to write upstream proxy request: {}", err))?;
-            conn
-        }
-        Upstream::Proxy(cfg) => {
-            // socks: 连到 origin，改写成 origin-form
-            let mut conn = connect_to_target(cfg, &host, port, timeout)?;
-            let header = rewrite_header_for_origin(header_text, &path)?;
-            conn.write_all(header.as_bytes())
-                .map_err(|err| format!("failed to write proxied request: {}", err))?;
-            conn
-        }
-        Upstream::Direct => {
-            let mut stream = TcpStream::connect((host.as_str(), port))
-                .map_err(|err| format!("failed to connect origin: {}", err))?;
-            set_timeouts(&mut stream, timeout)?;
-            let header = rewrite_header_for_origin(header_text, &path)?;
-            stream
-                .write_all(header.as_bytes())
-                .map_err(|err| format!("failed to write proxied request: {}", err))?;
-            Conn::Plain(stream)
-        }
-        Upstream::Unset => return Err("upstream not set".to_string()),
+    // http/https 上游：把 absolute-form 请求行原样转给上游代理；
+    // socks：自己连到 origin，请求行改写成 origin-form。
+    let mut remote = if upstream.scheme == "http" || upstream.scheme == "https" {
+        let mut conn = connect_plain_upstream(upstream, timeout)?;
+        let header = rewrite_header_for_upstream_proxy(header_text, upstream)?;
+        conn.write_all(header.as_bytes())
+            .map_err(|err| format!("failed to write upstream proxy request: {}", err))?;
+        conn
+    } else {
+        let mut conn = connect_to_target(upstream, &host, port, timeout)?;
+        let header = rewrite_header_for_origin(header_text, &path)?;
+        conn.write_all(header.as_bytes())
+            .map_err(|err| format!("failed to write proxied request: {}", err))?;
+        conn
     };
 
     if !pending.is_empty() {

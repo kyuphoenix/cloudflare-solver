@@ -1,11 +1,11 @@
 use crate::browser::{ChromeWorker, DevTools};
 use crate::server::json;
-use crate::proxy::{LocalProxyBridge, ProxyConfig, Upstream};
+use crate::proxy::ProxyConfig;
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -177,28 +177,118 @@ fn extract_ip_from_text(text: &str) -> Option<String> {
 }
 
 pub struct SolverPool {
-    // 默认浏览器：直连或 DEFAULT_PROXY；处理「无自带代理」的请求；并发靠 tab 数
-    default_worker: Mutex<ChromeWorker>,
-    default_gate: FairGate,
-    // 代理浏览器：常驻，每个挂一个上游可热替换的本地桥；处理「自带代理」的请求
-    proxies: Vec<ProxyWorker>,
-    proxy_gate: FairGate,
+    // 全局 tab 名额（TABS）：**所有浏览器共用**，同时求解的任务总数上限，也是 /health 的 capacity。
+    tab_gate: FairGate,
+    // 默认浏览器：直连或 DEFAULT_PROXY/WARP；只处理「无自带代理」的请求（FIFO 队列）。
+    // MAX_BROWSERS=1 时不存在（那种情况下直连请求也走代理车道）。
+    default_worker: Option<Mutex<ChromeWorker>>,
+    // 代理浏览器车道：按「代理身份」分组，同一条代理的任务进同一个浏览器并行求解
+    proxy_lane: ProxyLane,
     timeout: Duration,
     headless: bool,
     turnstile_script: Mutex<Arc<str>>,
-    // 环境变量配置的默认代理；无自带代理的请求走它（默认浏览器）
+    // 环境变量配置的默认代理；无自带代理的请求走它
     default_proxy: Option<ProxyConfig>,
-    // MAX_BROWSERS=1 的串行模式：单浏览器 + 单桥（上游热替换），单队列，并发=1
-    single_bridge: Option<Arc<LocalProxyBridge>>,
-    // 显式容量（/health 用）
+    // 显式容量（/health 用）= TABS
     capacity: usize,
     active: AtomicUsize,
 }
 
-struct ProxyWorker {
+// 代理浏览器车道。
+//
+// 每个浏览器最多同时跑 TABS 个任务（全局名额由 tab_gate 控制），每个任务用独立的
+// browserContext + context 级 proxy，所以：
+//   * 同一条代理（identity 相同）的多个任务被固定在同一个浏览器里并行求解；
+//   * 不同代理即使共用一个浏览器也不会串味（proxy 挂在 context 上，不是浏览器上）。
+struct ProxyLane {
+    browsers: Vec<ProxyBrowser>,
+    // 串行化「挑浏览器 + 占名额」，保证同一代理组不会被同时派到两个浏览器
+    pick_lock: Mutex<()>,
+}
+
+struct ProxyBrowser {
     manager: Mutex<ChromeWorker>,
-    bridge: Arc<LocalProxyBridge>,
-    busy: AtomicBool,
+    // 当前并行任务数（负载均衡 + 能否改绑的依据）
+    active: AtomicUsize,
+    // 当前承载的代理身份：只影响「同代理任务放一起」的亲和性，不影响正确性
+    group: Mutex<Option<String>>,
+}
+
+impl ProxyBrowser {
+    fn group_name(&self) -> Option<String> {
+        self.group
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn bind_group(&self, identity: &str) {
+        let mut group = self.group.lock().unwrap_or_else(|err| err.into_inner());
+        if group.as_deref() != Some(identity) {
+            *group = Some(identity.to_string());
+        }
+    }
+}
+
+impl ProxyLane {
+    fn new(count: usize, timeout: Duration) -> Self {
+        let count = count.max(1);
+        let mut browsers = Vec::with_capacity(count);
+        for _ in 0..count {
+            browsers.push(ProxyBrowser {
+                manager: Mutex::new(ChromeWorker::new(timeout)),
+                active: AtomicUsize::new(0),
+                group: Mutex::new(None),
+            });
+        }
+        Self {
+            browsers,
+            pick_lock: Mutex::new(()),
+        }
+    }
+
+    // 选一个浏览器并占掉它的一个并行名额（返回索引；名额由 ProxyLoadGuard 归还）。
+    //
+    // 优先级：① 已绑定该代理组的 → 同组任务聚在一起；
+    //         ② 空闲且未绑定的 → 新组占空位；
+    //         ③ 空闲（已绑到别的组）→ 改绑；
+    //         ④ 全在跑别的组 → 取负载最低的一个（context 级代理，混用是安全的，绝不阻塞）。
+    fn pick(&self, identity: &str) -> usize {
+        let _guard = self.pick_lock.lock().unwrap_or_else(|err| err.into_inner());
+
+        for (index, browser) in self.browsers.iter().enumerate() {
+            if browser.group_name().as_deref() == Some(identity) {
+                browser.active.fetch_add(1, Ordering::SeqCst);
+                return index;
+            }
+        }
+        for (index, browser) in self.browsers.iter().enumerate() {
+            if browser.active.load(Ordering::SeqCst) == 0 && browser.group_name().is_none() {
+                browser.bind_group(identity);
+                browser.active.fetch_add(1, Ordering::SeqCst);
+                return index;
+            }
+        }
+        for (index, browser) in self.browsers.iter().enumerate() {
+            if browser.active.load(Ordering::SeqCst) == 0 {
+                browser.bind_group(identity);
+                browser.active.fetch_add(1, Ordering::SeqCst);
+                return index;
+            }
+        }
+
+        let mut best = 0usize;
+        let mut best_load = usize::MAX;
+        for (index, browser) in self.browsers.iter().enumerate() {
+            let load = browser.active.load(Ordering::SeqCst);
+            if load < best_load {
+                best_load = load;
+                best = index;
+            }
+        }
+        self.browsers[best].active.fetch_add(1, Ordering::SeqCst);
+        best
+    }
 }
 
 // TooManyRequests = 没等到空闲名额；ProxyUnavailable = 客户端自带代理探活失败
@@ -298,11 +388,11 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
-// 标记某个代理浏览器忙碌；Drop 时释放
-struct ProxyBusyGuard<'a>(&'a AtomicBool);
-impl Drop for ProxyBusyGuard<'_> {
+// 占用某个代理浏览器的一个并行名额；Drop 时归还
+struct ProxyLoadGuard<'a>(&'a AtomicUsize);
+impl Drop for ProxyLoadGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -310,55 +400,34 @@ impl SolverPool {
     pub fn new(
         timeout: Duration,
         max_browsers: usize,
-        tabs_each: usize,
+        tabs: usize,
         headless: bool,
         turnstile_script: Arc<str>,
         default_proxy: Option<ProxyConfig>,
     ) -> Result<Self, String> {
         let max_browsers = max_browsers.clamp(1, 16);
+        let tabs = tabs.max(1);
 
-        // MAX_BROWSERS=1：单浏览器 + 单桥串行模式。
-        // 唯一浏览器始终指向桥；直连/代理/默认代理都靠桥内 set_upstream 路由；单队列，并发=1。
-        if max_browsers == 1 {
-            let single_bridge = Arc::new(LocalProxyBridge::start_unset(timeout)?);
-            return Ok(Self {
-                default_worker: Mutex::new(ChromeWorker::new(timeout)),
-                default_gate: FairGate::new(1),
-                proxies: Vec::new(),
-                proxy_gate: FairGate::new(0),
-                timeout,
-                headless,
-                turnstile_script: Mutex::new(turnstile_script),
-                default_proxy,
-                single_bridge: Some(single_bridge),
-                capacity: 1,
-                active: AtomicUsize::new(0),
-            });
-        }
+        // 默认浏览器：MAX_BROWSERS>=2 才存在（占 1 个浏览器位）；
+        // MAX_BROWSERS=1 → 没有独立默认浏览器，直连请求也走代理车道（按代理分组排队）。
+        let default_worker = if max_browsers >= 2 {
+            Some(Mutex::new(ChromeWorker::new(timeout)))
+        } else {
+            None
+        };
+        // 剩下的浏览器位全部给「代理车道」；MAX_BROWSERS=1 时那唯一一个浏览器就在车道里。
+        let proxy_browsers = if max_browsers >= 2 { max_browsers - 1 } else { 1 };
 
-        let proxy_count = max_browsers - 1;
-        let mut proxies = Vec::with_capacity(proxy_count);
-        for _ in 0..proxy_count {
-            // 桥先建好、上游暂空（预热/空闲态会拒接）；换上游只 set_upstream，不重启 Chrome。
-            let bridge = Arc::new(LocalProxyBridge::start_unset(timeout)?);
-            proxies.push(ProxyWorker {
-                manager: Mutex::new(ChromeWorker::new(timeout)),
-                bridge,
-                busy: AtomicBool::new(false),
-            });
-        }
-        let capacity = tabs_each.max(1) + proxies.len();
         Ok(Self {
-            default_worker: Mutex::new(ChromeWorker::new(timeout)),
-            default_gate: FairGate::new(tabs_each.max(1)),
-            proxies,
-            proxy_gate: FairGate::new(proxy_count),
+            tab_gate: FairGate::new(tabs),
+            default_worker,
+            proxy_lane: ProxyLane::new(proxy_browsers, timeout),
             timeout,
             headless,
             turnstile_script: Mutex::new(turnstile_script),
             default_proxy,
-            single_bridge: None,
-            capacity,
+            // capacity = TABS（所有浏览器共用的总并发），不再累加代理浏览器数
+            capacity: tabs,
             active: AtomicUsize::new(0),
         })
     }
@@ -376,8 +445,8 @@ impl SolverPool {
     pub fn solve(&self, mut request: SolveJob) -> Result<SolveOutcome, SolveError> {
         let own_proxy = request.proxy.clone();
         let is_proxy_task = own_proxy.is_some();
-        // 无自带代理 → 默认浏览器（其代理 = DEFAULT_PROXY 或直连）。
-        // 自带代理 → 代理浏览器（桥内换成该代理）。
+        // 无自带代理 → 默认浏览器（其代理 = DEFAULT_PROXY / WARP / 直连）。
+        // 自带代理 → 代理车道（按代理身份分组、同组并行）。
         // run_solve_on_cdp 需要「有效代理」：默认浏览器直接给它 DEFAULT_PROXY 即可。
         if !is_proxy_task {
             request.proxy = self.default_proxy.clone();
@@ -386,17 +455,16 @@ impl SolverPool {
             .timeout_ms
             .map(Duration::from_millis)
             .unwrap_or(self.timeout);
+        // 路由：有默认浏览器、且请求不带自带代理 → 默认浏览器；其余全走代理车道。
+        // MAX_BROWSERS=1 没有默认浏览器 → 直连请求也走代理车道（按代理分组排队，TABS 并行）。
+        let use_default_browser = !is_proxy_task && self.default_worker.is_some();
         if std::env::var("DEBUG").is_ok() {
-            let route = if self.single_bridge.is_some() {
-                if is_proxy_task {
-                    "自带代理→单桥(热替换上游)"
-                } else {
-                    "无代理→单桥(直连/默认代理)"
-                }
-            } else if is_proxy_task {
-                "自带代理→代理浏览器"
-            } else {
+            let route = if is_proxy_task {
+                "自带代理→代理车道(同代理分组并行)"
+            } else if use_default_browser {
                 "无代理→默认浏览器"
+            } else {
+                "无代理→代理车道(MAX_BROWSERS=1)"
             };
             println!(
                 "[Solve] {} timeout={}ms ({})",
@@ -416,88 +484,22 @@ impl SolverPool {
             Err(err) => return Err(SolveError::Internal(err.to_string())),
         };
 
-        // MAX_BROWSERS=1 串行模式：单浏览器 + 单桥 + 单队列，总并发=1。
-        if self.single_bridge.is_some() {
-            return self.solve_single(request, is_proxy_task, timeout, &turnstile_script, started_at);
-        }
-
-        if is_proxy_task {
-            self.solve_on_proxy_browser(
+        if use_default_browser {
+            self.solve_on_default_browser(request, timeout, &turnstile_script, started_at)
+        } else {
+            self.solve_on_proxy_lane(
                 request,
-                own_proxy.unwrap(),
+                own_proxy,
+                is_proxy_task,
                 timeout,
                 &turnstile_script,
                 started_at,
             )
-        } else {
-            self.solve_on_default_browser(request, timeout, &turnstile_script, started_at)
         }
     }
 
-    // 单浏览器串行模式：拿唯一名额 → 按有效代理设桥上游（代理请求先探活）→ 跑。
-    fn solve_single(
-        &self,
-        request: SolveJob,
-        is_proxy_task: bool,
-        timeout: Duration,
-        turnstile_script: &Arc<str>,
-        started_at: Instant,
-    ) -> Result<SolveOutcome, SolveError> {
-        let bridge = match self.single_bridge.as_ref() {
-            Some(bridge) => bridge,
-            None => return Err(SolveError::Internal("single mode without bridge".to_string())),
-        };
-        // 单队列、串行：拿唯一名额
-        let Some(_permit) = self.default_gate.acquire(queue_timeout()) else {
-            return Err(SolveError::TooManyRequests);
-        };
-        // 有效代理（已含 DEFAULT_PROXY 回落）：有则代理（自带代理先探活），无则直连。
-        let upstream = match &request.proxy {
-            Some(cfg) => {
-                if is_proxy_task {
-                    let probe = crate::proxy::probe_proxy(cfg, probe_timeout());
-                    if !probe.ok {
-                        return Err(SolveError::ProxyUnavailable(format!(
-                            "代理不可用: {}",
-                            probe.detail
-                        )));
-                    }
-                    if std::env::var("DEBUG").is_ok() {
-                        if let Some(ip) = probe.exit_ip.as_deref() {
-                            println!("[Solve] 代理探活通过 exit_ip={}", ip);
-                        }
-                    }
-                }
-                Upstream::Proxy(cfg.clone())
-            }
-            None => Upstream::Direct,
-        };
-        bridge.set_upstream(upstream);
-        let (context_page, product) = {
-            let mut manager = self
-                .default_worker
-                .lock()
-                .map_err(|err| SolveError::Internal(err.to_string()))?;
-            manager
-                .ensure_started_via_bridge(self.headless, bridge)
-                .map_err(SolveError::Internal)?;
-            let product = manager.browser_product_cached();
-            let page = manager
-                .create_context_page(None)
-                .map_err(SolveError::Internal)?;
-            (page, product)
-        };
-        self.run_and_dispose(
-            &self.default_worker,
-            context_page,
-            &request,
-            turnstile_script,
-            product,
-            timeout,
-            started_at,
-        )
-    }
-
+    // 默认浏览器：只跑「无自带代理」的请求；浏览器级代理 = DEFAULT_PROXY / WARP / 直连。
+    // 并发由全局 tab_gate（TABS）控制，任务按 FIFO 排队。
     fn solve_on_default_browser(
         &self,
         request: SolveJob,
@@ -505,12 +507,16 @@ impl SolverPool {
         turnstile_script: &Arc<str>,
         started_at: Instant,
     ) -> Result<SolveOutcome, SolveError> {
-        let Some(_permit) = self.default_gate.acquire(queue_timeout()) else {
+        let worker = match self.default_worker.as_ref() {
+            Some(worker) => worker,
+            None => return Err(SolveError::Internal("没有默认浏览器".to_string())),
+        };
+        // 所有浏览器共用同一个名额池：TABS = 总并发上限
+        let Some(_permit) = self.tab_gate.acquire(queue_timeout()) else {
             return Err(SolveError::TooManyRequests);
         };
         let (context_page, product) = {
-            let mut manager = self
-                .default_worker
+            let mut manager = worker
                 .lock()
                 .map_err(|err| SolveError::Internal(err.to_string()))?;
             manager
@@ -523,7 +529,7 @@ impl SolverPool {
             (page, product)
         };
         self.run_and_dispose(
-            &self.default_worker,
+            worker,
             context_page,
             &request,
             turnstile_script,
@@ -533,64 +539,76 @@ impl SolverPool {
         )
     }
 
-    fn solve_on_proxy_browser(
+    // 代理车道：按「代理身份」分组。同一条代理的多个任务落在同一个浏览器上并行求解，
+    // 每个任务一个独立 browserContext + context 级 proxy；总并发仍受全局 tab_gate（TABS）约束。
+    // MAX_BROWSERS=1 时直连/默认代理也走这里（一起分组排队）。
+    fn solve_on_proxy_lane(
         &self,
         request: SolveJob,
-        proxy: ProxyConfig,
+        own_proxy: Option<ProxyConfig>,
+        is_proxy_task: bool,
         timeout: Duration,
         turnstile_script: &Arc<str>,
         started_at: Instant,
     ) -> Result<SolveOutcome, SolveError> {
-        if self.proxies.is_empty() {
-            return Err(SolveError::ProxyUnavailable(
-                "MAX_BROWSERS=1，未配置代理浏览器".to_string(),
-            ));
-        }
-        // 先排队拿名额（FIFO），再选一个空闲代理浏览器
-        let Some(_permit) = self.proxy_gate.acquire(queue_timeout()) else {
+        // 全局名额：所有浏览器共用
+        let Some(_permit) = self.tab_gate.acquire(queue_timeout()) else {
             return Err(SolveError::TooManyRequests);
         };
-        let worker = match self.pick_free_proxy_worker() {
-            Some(worker) => worker,
-            None => return Err(SolveError::TooManyRequests),
-        };
-        let _busy = ProxyBusyGuard(&worker.busy);
 
-        // 探活（独立短连接，不经过浏览器）：失败就不换上游、立即让位给下一个
-        let probe = crate::proxy::probe_proxy(&proxy, probe_timeout());
-        if !probe.ok {
-            if std::env::var("DEBUG").is_ok() {
-                println!(
-                    "[Solve] 代理探活失败({})，跳过: {}",
-                    probe.detail,
-                    proxy.identity()
-                );
+        // 有效代理：自带代理 → 它本身；否则 DEFAULT_PROXY / WARP；两者都没有 → 直连（context 不设代理）
+        let effective = own_proxy.clone().or_else(|| self.default_proxy.clone());
+
+        // 探活（独立短连接，不经过浏览器）：失败就不占名额、立即让位给下一个
+        if is_proxy_task {
+            if let Some(cfg) = effective.as_ref() {
+                let probe = crate::proxy::probe_proxy(cfg, probe_timeout());
+                if !probe.ok {
+                    if std::env::var("DEBUG").is_ok() {
+                        println!("[Solve] 代理探活失败({})，跳过: {}", probe.detail, cfg.identity());
+                    }
+                    return Err(SolveError::ProxyUnavailable(format!(
+                        "代理不可用: {}",
+                        probe.detail
+                    )));
+                }
+                if std::env::var("DEBUG").is_ok() {
+                    if let Some(ip) = probe.exit_ip.as_deref() {
+                        println!("[Solve] 代理探活通过 exit_ip={}", ip);
+                    }
+                }
             }
-            return Err(SolveError::ProxyUnavailable(format!(
-                "代理不可用: {}",
-                probe.detail
-            )));
         }
+
+        // 同一条代理 = 同一个分组 = 同一个浏览器（组内并行）
+        let identity = effective
+            .as_ref()
+            .map(|cfg| cfg.identity())
+            .unwrap_or_else(|| "direct".to_string());
+        let index = self.proxy_lane.pick(&identity);
+        let worker = &self.proxy_lane.browsers[index];
+        let _load = ProxyLoadGuard(&worker.active);
         if std::env::var("DEBUG").is_ok() {
-            if let Some(ip) = probe.exit_ip.as_deref() {
-                println!("[Solve] 代理探活通过 exit_ip={}", ip);
-            }
+            println!(
+                "[Solve] 代理组 → 浏览器#{}（该浏览器并行 {}）: {}",
+                index,
+                worker.active.load(Ordering::SeqCst),
+                identity
+            );
         }
-
-        // 热替换上游（不重启浏览器）
-        worker.bridge.set_upstream(Upstream::Proxy(proxy.clone()));
 
         let (context_page, product) = {
             let mut manager = worker
                 .manager
                 .lock()
                 .map_err(|err| SolveError::Internal(err.to_string()))?;
+            // 浏览器级出口统一给默认代理（直连时为空）；自带代理会挂在 context 上覆盖它
             manager
-                .ensure_started_via_bridge(self.headless, &worker.bridge)
+                .ensure_started(self.headless, self.default_proxy.clone())
                 .map_err(SolveError::Internal)?;
             let product = manager.browser_product_cached();
             let page = manager
-                .create_context_page(None)
+                .create_context_page(effective.as_ref())
                 .map_err(SolveError::Internal)?;
             (page, product)
         };
@@ -603,19 +621,6 @@ impl SolverPool {
             timeout,
             started_at,
         )
-    }
-
-    fn pick_free_proxy_worker(&self) -> Option<&ProxyWorker> {
-        for worker in &self.proxies {
-            if worker
-                .busy
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                return Some(worker);
-            }
-        }
-        None
     }
 
     fn run_and_dispose(
@@ -654,26 +659,21 @@ impl SolverPool {
 
     // open every browser + its CDP up front so the first real solve isn't paying startup cost
     pub fn prewarm(&self, headless: bool) -> Result<(), String> {
-        {
-            let mut manager = self
-                .default_worker
+        if let Some(worker) = self.default_worker.as_ref() {
+            let mut manager = worker
                 .lock()
                 .map_err(|err| format!("failed to lock prewarm default browser: {}", err))?;
-            // 单浏览器模式：唯一浏览器必须指向桥（上游热替换）。
-            if let Some(bridge) = self.single_bridge.as_ref() {
-                manager.ensure_started_via_bridge(headless, bridge)?;
-            } else {
-                manager.ensure_started(headless, self.default_proxy.clone())?;
-            }
+            manager.ensure_started(headless, self.default_proxy.clone())?;
             manager.ensure_browser_cdp()?;
             let _ = manager.browser_product_cached();
         }
-        for worker in &self.proxies {
+        for worker in &self.proxy_lane.browsers {
             let mut manager = worker
                 .manager
                 .lock()
                 .map_err(|err| format!("failed to lock prewarm proxy browser: {}", err))?;
-            manager.ensure_started_via_bridge(headless, &worker.bridge)?;
+            // 代理浏览器同样起在默认出口上；自带代理挂在每个 tab 的 context 上覆盖它。
+            manager.ensure_started(headless, self.default_proxy.clone())?;
             manager.ensure_browser_cdp()?;
             let _ = manager.browser_product_cached();
         }
@@ -681,8 +681,10 @@ impl SolverPool {
     }
 
     pub fn shutdown(&self) {
-        self.shutdown_one(&self.default_worker);
-        for worker in &self.proxies {
+        if let Some(worker) = self.default_worker.as_ref() {
+            self.shutdown_one(worker);
+        }
+        for worker in &self.proxy_lane.browsers {
             self.shutdown_one(&worker.manager);
         }
     }
@@ -3263,5 +3265,60 @@ mod iuam_verify_tests {
             IuamPageState::Unknown
         ));
         assert!(matches!(iuam_probe_page_of(""), IuamPageState::Unknown));
+    }
+}
+
+#[cfg(test)]
+mod proxy_lane_tests {
+    use super::ProxyLane;
+    use std::time::Duration;
+
+    fn release(lane: &ProxyLane, index: usize) {
+        lane.browsers[index]
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn same_proxy_group_lands_on_the_same_browser() {
+        let lane = ProxyLane::new(3, Duration::from_secs(1));
+        let first = lane.pick("http://1.2.3.4:8080|u|p");
+        let second = lane.pick("http://1.2.3.4:8080|u|p");
+        let third = lane.pick("http://1.2.3.4:8080|u|p");
+        assert_eq!(first, second);
+        assert_eq!(first, third);
+        // 组内并行：三个任务都在同一台浏览器上，并行计数=3
+        assert_eq!(
+            lane.browsers[first]
+                .active
+                .load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+    }
+
+    #[test]
+    fn idle_browsers_get_different_groups_bound() {
+        let lane = ProxyLane::new(2, Duration::from_secs(1));
+        let a = lane.pick("A");
+        let b = lane.pick("B");
+        assert_ne!(a, b, "两个不同的空闲浏览器应各绑一个组");
+        release(&lane, a);
+        release(&lane, b);
+        // 两个都空闲后，A 仍然回到绑定过 A 的那台
+        assert_eq!(lane.pick("A"), a);
+    }
+
+    #[test]
+    fn never_blocks_with_a_single_browser() {
+        // MAX_BROWSERS=1 的情形：只有一台浏览器，不同代理也只能落在一起（靠 context 级代理隔离）
+        let lane = ProxyLane::new(1, Duration::from_secs(1));
+        assert_eq!(lane.pick("A"), 0);
+        assert_eq!(lane.pick("B"), 0);
+        assert_eq!(
+            lane.browsers[0]
+                .active
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
     }
 }
