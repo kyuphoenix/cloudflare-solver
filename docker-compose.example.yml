@@ -1,5 +1,10 @@
 services:
   solver:
+    # 容器名固定为 cloudflare-solver。
+    # 不写这行时容器名由 Compose 推导：<目录名>-<service>-<序号>，例如把仓库克隆到
+    # /opt/cloudflare-solver 就会得到 cloudflare-solver-solver-1（目录 = 项目名）。
+    # 想要不同的名字只改这里；注意固定容器名后不能 `--scale`（本服务本来就只跑一个）。
+    container_name: cloudflare-solver
     # 直接使用 CI 构建好的多架构镜像（amd64 / arm64），不在本地编译。
     # 想改成本地构建：把 image 换成 turnstile-solver，并取消下面 build 的注释。
     image: ghcr.io/kyuphoenix/cloudflare-solver:latest
