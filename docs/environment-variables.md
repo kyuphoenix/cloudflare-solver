@@ -49,7 +49,7 @@
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `WARP` | **`1`（启用）** | `1` 开启、`0` 关闭（`WARP_EXIT` 同义）。`.env.example` 里默认就是 `WARP=1`；代码层默认是不启动，靠配置文件显式开启。无自带代理的请求统一走 Cloudflare WARP：用镜像内置的 usque 把 WARP 隧道（MASQUE / RFC 9484 CONNECT-IP over QUIC）转成本地 HTTP 代理，**不需要 TUN/NET_ADMIN**。启用时 `DEFAULT_PROXY` 被忽略；自带 `proxy` 的请求不受影响 |
+| `WARP` | **`1`（默认启用）** | `1` 开启、`0` 关闭（`WARP_EXIT` 同义）。`.env.example` 里默认就是 `WARP=1`；代码层默认是不启动，靠配置文件显式开启。无自带代理的请求统一走 Cloudflare WARP：用镜像内置的 usque 把 WARP 隧道（MASQUE / RFC 9484 CONNECT-IP over QUIC）转成本地 HTTP 代理，**不需要 TUN/NET_ADMIN**。启用时 `DEFAULT_PROXY` 被忽略；自带 `proxy` 的请求不受影响 |
 | `WARP_CONFIG` | `./warp-config.json` | usque 自己的配置文件（`private_key` / `endpoint_v4` / `access_token` / `ipv4` / `ipv6`）。不存在时自动跑 `usque register` 匿名注册（无需邮箱密码）。想跨容器复用就挂数据卷 |
 | `USQUE_BIN` | 自动查找 | usque 可执行文件。顺序：本变量 → `PATH` → `/app/usque` → `/usr/local/bin/usque` |
 | `WARP_DEVICE_NAME` | `cloudflare-solver` | 注册出来的设备名（在 Cloudflare 后台可见，方便区分/清理） |

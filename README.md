@@ -71,7 +71,7 @@ curl "http://localhost:3000/cf_clearance?url=https://nowsecure.nl" \
 | `TABS` | `4` | **每个浏览器进程**的最大同时求解任务数；总并发上限 = `MAX_BROWSERS × TABS`（= `/health` 的 `capacity`）。同一条代理的任务会进同一个浏览器并行求解（最多 `TABS` 个） |
 | `timeOut` | 29 s / 90 s | 默认失败时间（毫秒）：桩模式 29 s，真页面模式 90 s |
 | `DEFAULT_PROXY` | 空 | 默认出口代理（`http/https/socks4/socks5`，可带 `user:pass@`） |
-| `WARP` | **`1`（启用）** | `1` = 无自带代理的请求统一走内置 WARP 出口；`.env.example` 默认开启，不想要就改成 `0` |
+| `WARP` | **`1`（默认启用）** | 无自带代理的请求统一走内置 WARP 出口；设 `0` 关闭，回到直连 / `DEFAULT_PROXY` |
 | `HEADLESS` | `0` | 有头；设 1 省内存但拿不到 token |
 
 **全部变量（60+ 项，含超时、指纹、桩/真页面、IUAM 微调、调试）见
@@ -85,22 +85,25 @@ curl "http://localhost:3000/cf_clearance?url=https://nowsecure.nl" \
 
 ## WARP 出口
 
-不想自备代理、又需要一条不容易被判成「机房 IP」的出口时用内置 WARP（**`.env.example` 已默认开启**，不想要就把它改成 `WARP=0`）：
+**默认启用**：没有配置 `DEFAULT_PROXY` 时，无自带代理的请求统一走内置 Cloudflare WARP 出口
+（一条不容易被判成「机房 IP」的出口）。确实不需要就设 `WARP=0`，回到直连 / `DEFAULT_PROXY`。
 
 ```bash
-# .env 里：WARP=1（默认；改成 0 = 直连 / 走 DEFAULT_PROXY）
+# .env 里默认 WARP=1；改成 0 即可关闭
 docker compose up -d
 ```
 
-- 无自带代理的请求统一走 WARP；**自带 `proxy` 的请求完全不受影响**；`DEFAULT_PROXY` 被忽略。
+- 无自带代理的请求统一走 WARP；**自带 `proxy` 的请求完全不受影响**；启用 WARP 时 `DEFAULT_PROXY` 被忽略。
 - 用镜像内置的 usque 把 WARP 隧道（MASQUE / QUIC）转成本地 HTTP 代理，
-  **不需要 TUN / NET_ADMIN**，容器普通权限即可。不设 `WARP=1` 时它完全不会被启动。
+  **不需要 TUN / NET_ADMIN**，容器普通权限即可。
 - 首次启动自动匿名注册（无需邮箱密码，也不需交互），写入 `WARP_CONFIG`，之后复用。
-  既然现在默认启用，建议把 compose 里那段 `warp-config` 卷的注释放开（并在 `.env` 设
+  默认启用下建议把 compose 里那段 `warp-config` 卷的注释放开（并在 `.env` 设
   `WARP_CONFIG=/app/warp/warp-config.json`）：否则每次 `docker compose up -d` 重建容器都会
   重新注册一个新设备，Cloudflare 后台的设备列表会积少成多。
 - 启动自检是硬条件：必须真的取到出口 IP；失败重启并重试，第 4 次换新账号重注册，
   5 次都不通直接退出，不会带着死隧道运行。
+- 默认启用落在部署模板（`.env.example` / compose）这一层；直接跑二进制、没带 `.env` 时需要显式
+  `WARP=1` —— 因为 WARP 是 fail-closed 的，起不来会直接退出，不该悄悄拉裸机进 WARP。
 
 ```
 [WARP] 出口已就绪 127.0.0.1:41234  exit_ip=104.28.225.103
