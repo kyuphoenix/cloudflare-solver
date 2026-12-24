@@ -2370,6 +2370,88 @@ fn proxy_needs_cdp_auth(proxy: Option<&ProxyConfig>) -> bool {
         .is_some()
 }
 
+// scheme://host/path only: query strings and fragments (e.g. /login?next=/dashboard#keys)
+// must not prevent the stub document from matching the navigated request.
+fn normalize_route_url(raw: &str) -> &str {
+    let no_fragment = raw.split('#').next().unwrap_or(raw);
+    no_fragment
+        .split('?')
+        .next()
+        .unwrap_or(no_fragment)
+        .trim_end_matches('/')
+}
+
+// Main-document match for the stub page: document requests only, comparing
+// scheme://host/path and accepting either side being a suffix of the other to
+// absorb http/https + with/without-www mismatches. Both sides must be stripped:
+// the caller usually passes the full browser URL (e.g. /login?next=/dashboard#keys)
+// while the navigated document request has no fragment, so an unstripped target
+// would never match it.
+fn is_stub_main_document(target_url: &str, request_url: &str, resource_type: &str) -> bool {
+    if !resource_type.eq_ignore_ascii_case("document") {
+        return false;
+    }
+    let target = normalize_route_url(target_url);
+    let request = normalize_route_url(request_url);
+    request == target || target.ends_with(request) || request.ends_with(target)
+}
+
+#[cfg(test)]
+mod stub_route_tests {
+    use super::{is_stub_main_document, normalize_route_url};
+
+    #[test]
+    fn normalize_strips_fragment_query_and_trailing_slash() {
+        assert_eq!(
+            normalize_route_url("https://megaseek.dev/login?next=%2Fdashboard#keys"),
+            "https://megaseek.dev/login"
+        );
+        assert_eq!(
+            normalize_route_url("https://megaseek.dev/login/?x=1#frag/"),
+            "https://megaseek.dev/login"
+        );
+        assert_eq!(
+            normalize_route_url("https://example.com/"),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn stub_document_matches_url_with_query_and_fragment() {
+        // 浏览器地址栏式 URL 带 ?query 与 #fragment，导航请求没有 fragment：
+        // 两侧都要规范化后才能命中桩页（修复前这种 URL 永远超时）
+        assert!(is_stub_main_document(
+            "https://megaseek.dev/login?next=%2Fdashboard#keys",
+            "https://megaseek.dev/login?next=%2Fdashboard",
+            "Document"
+        ));
+        assert!(is_stub_main_document(
+            "https://megaseek.dev/login?next=%2Fdashboard#keys",
+            "https://megaseek.dev/login",
+            "document"
+        ));
+        assert!(is_stub_main_document(
+            "https://example.com",
+            "https://example.com/",
+            "Document"
+        ));
+    }
+
+    #[test]
+    fn stub_document_rejects_other_paths_and_resources() {
+        assert!(!is_stub_main_document(
+            "https://megaseek.dev/login",
+            "https://megaseek.dev/other",
+            "Document"
+        ));
+        assert!(!is_stub_main_document(
+            "https://megaseek.dev/login",
+            "https://megaseek.dev/login",
+            "Script"
+        ));
+    }
+}
+
 pub fn handle_paused_request(
     cdp: &mut DevTools,
     msg: &str,
@@ -2417,18 +2499,7 @@ pub fn handle_paused_request(
     let resource_type = event.resource_type;
 
     if state.mode == "turnstile" {
-        // compare urls with query + trailing slash stripped, and accept either being a
-        // suffix of the other to absorb http/https + with/without-www mismatches
-        let target_normalized = state.url.trim_end_matches('/');
-        let req_normalized = req_url
-            .split('?')
-            .next()
-            .unwrap_or(&req_url)
-            .trim_end_matches('/');
-        let is_main_doc = resource_type.eq_ignore_ascii_case("document")
-            && (req_normalized == target_normalized
-                || target_normalized.ends_with(req_normalized)
-                || req_normalized.ends_with(target_normalized));
+        let is_main_doc = is_stub_main_document(&state.url, &req_url, &resource_type);
 
         if is_main_doc {
             let params =
