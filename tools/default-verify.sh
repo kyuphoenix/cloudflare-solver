@@ -1,7 +1,7 @@
 #!/bin/bash
 # 靶站地址、sitekey、测试代理是自己的部署信息，不写在仓库里：从环境变量读；有 tools/targets.env 就先加载（见 tools/README.md）
 if [ -f "$(dirname "$0")/targets.env" ]; then . "$(dirname "$0")/targets.env"; fi
-# 新默认值下的全量验证：只开有头，其它都给默认（桩模式）
+# 全量验证：只开有头，其它都给默认（桩模式）
 set -u
 A_URL="${TS_URL_A:?未设置 TS_URL_A，见 tools/README.md}/"; A_KEY="${TS_KEY_A:?未设置 TS_KEY_A，见 tools/README.md}"
 G_URL="https://glados.one/console/checkin";        G_KEY="0x4AAAAAAFF5pkT0bg7fX7nw"

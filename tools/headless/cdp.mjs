@@ -3,9 +3,6 @@
 // Chrome 用 --remote-debugging-pipe 启动，JSON 以 \0 分隔在 fd 3（我们→Chrome）和
 // fd 4（Chrome→我们）之间流动。不走 WebSocket，是因为 WSL 自带的系统 node 没有全局
 // WebSocket；也不占调试端口。只在 POSIX 上可用（需要额外的 fd），本工具面向 WSL/Linux。
-//
-// 启动参数**逐条照搬** src/browser.rs::ensure_started 的默认路径（极简旗标集），
-// 这样探针测到的就是 solver 真实跑着的那个浏览器环境。改那边时记得同步这里。
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -30,7 +27,6 @@ const ENABLED_FEATURES =
 export const DEFAULT_CHROME =
   process.env.CHROME_BIN || '/opt/chromium-bin/chrome-linux64/chrome';
 
-// browser.rs:166-200 + 218-219 + 255-266（clean_profile 分支）
 export function solverBaseArgs() {
   return [
     '--allow-pre-commit-input',
@@ -63,14 +59,12 @@ export function solverBaseArgs() {
     `--disable-features=${DISABLED_FEATURES}`,
     `--enable-features=${ENABLED_FEATURES}`,
     '--disable-extensions',
-    // browser.rs:272-275（仅 Linux）
     '--no-sandbox',
     '--no-zygote',
     '--window-size=1380,1000',
   ];
 }
 
-// browser.rs:202-216：headless 分支无条件追加的三个
 export const HEADLESS_DEFAULT_ARGS = ['--headless=new', '--hide-scrollbars', '--mute-audio'];
 export const HEADLESS_TELLS_BLINK =
   '--blink-settings=primaryPointerType=4,primaryHoverType=2,availablePointerTypes=4,availableHoverTypes=2';
@@ -213,7 +207,7 @@ export class Chrome {
     return { browserContextId, targetId, sessionId };
   }
 
-  // solver 在导航前发的 setup 调用（solver.rs:955-957, 1035-1040）
+  // solver 在导航前发的 setup 调用
   async solverSetup(sessionId) {
     await this.send('Page.enable', {}, sessionId);
     await this.send('Network.enable', {}, sessionId);

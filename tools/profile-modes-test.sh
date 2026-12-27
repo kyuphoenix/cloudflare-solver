@@ -1,7 +1,7 @@
 #!/bin/bash
 # 靶站地址、sitekey、测试代理是自己的部署信息，不写在仓库里：从环境变量读；有 tools/targets.env 就先加载（见 tools/README.md）
 if [ -f "$(dirname "$0")/targets.env" ]; then . "$(dirname "$0")/targets.env"; fi
-# 验证 TURNSTILE_DEVICE_PROFILE 三个档位：日志描述 vs 实际 UA / sec-ch-ua
+# 验证 TURNSTILE_DEVICE_PROFILE 档位：日志描述 vs 实际 UA / sec-ch-ua
 set -u
 PORT=498
 pkill -9 -f 'release/turnstile-solve[r]' 2>/dev/null; pkill -9 -f 'chrome-linu[x]64' 2>/dev/null; sleep 3

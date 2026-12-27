@@ -32,8 +32,7 @@ impl ProxyConfig {
 
     // 什么时候需要本地桥？
     //   * socks：Chrome 的 --proxy-server 支持 socks，但不支持内联凭据；
-    //   * 任何带 username 的代理：Chrome 不支持内联凭据（旧做法是 CDP Fetch 注入，
-    //     但 Fetch 拦截会把整页 CF 挑战的 cross-origin iframe 一起拦死，见下）；
+    //   * 任何带 username 的代理：Chrome 不支持内联凭据；
     //   * https:// 代理本身**不需要**桥：Chrome 原生支持 HTTPS 代理
     //     （--proxy-server=https://host:port），没有凭据就直接交给它。
     pub fn requires_bridge(&self) -> bool {
@@ -197,9 +196,6 @@ fn display_host(host: &str) -> String {
 
 // loopback proxy chrome connects to: speaks http-proxy to chrome and does the
 // upstream hop (socks auth, proxy https, basic auth) chrome won't do itself.
-//
-// 一个桥固定服务一个上游代理：现在的唯一用途是给某个 browserContext 挂 context 级代理
-// （见 ChromeWorker::create_context_page），每个需要桥的 context 各起一个。
 pub struct LocalProxyBridge {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
@@ -620,7 +616,7 @@ pub fn probe_proxy(proxy: &ProxyConfig, timeout: Duration) -> ProbeOutcome {
 /// 严格探活：必须真的从隧道里**取到出口 IP** 才算通。
 ///
 /// 为什么不能用 `probe_proxy`：它的兜底分支只验证「CONNECT 隧道建立」，
-/// 而**死隧道**（WireGuard 握手没人应答）同样能秒回 `200 Connection established`，
+/// 而**死隧道**同样能秒回 `200 Connection established`，
 /// 于是把坏出口判成好的。WARP 复用账号时实测踩过这个坑：判活通过，之后整个
 /// 容器生命周期内所有请求都超时。
 pub fn probe_proxy_strict(proxy: &ProxyConfig, timeout: Duration) -> ProbeOutcome {
@@ -1124,7 +1120,7 @@ fn tunnel(client: TcpStream, remote: Conn) -> Result<(), String> {
     }
 }
 
-// 明文上游：两线程对拷（原有实现）
+// 明文上游：两线程对拷
 fn tunnel_plain(client: TcpStream, remote: TcpStream) -> Result<(), String> {
     let mut client_read = client
         .try_clone()

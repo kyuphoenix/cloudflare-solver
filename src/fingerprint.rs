@@ -37,9 +37,7 @@ pub struct ActiveProfile {
 }
 
 impl ActiveProfile {
-    /// 日志用的一句话描述。必须和**实际生效**的指纹一致 ——
-    /// 以前日志硬写 "Android {n}"，桌面档位下会打出 "Android 10"（其实是 Windows NT 10.0），
-    /// 排查时严重误导。
+    /// 日志用的一句话描述。必须和**实际生效**的指纹一致。
     pub fn describe(&self) -> String {
         let kind = if self.mobile {
             format!("mobile, Android {}", self.android_major)
@@ -79,11 +77,6 @@ pub fn device_profile_mode() -> DeviceProfileMode {
 }
 
 /// browser_product 是 Chrome 自己报的 UA，用来让指纹里的版本号和真实二进制一致。
-///
-/// 以前这里有个 randomize 入参，桩模式恒传 true，于是无论
-/// TURNSTILE_DEVICE_PROFILE 设成什么都没用 —— 每次都随机挑一台 Android 手机，
-/// 日志打出 "Honor 90 (Chrome 140, Android 12)"，把「默认桌面」的配置彻底盖掉。
-/// 现在档位只由 TURNSTILE_DEVICE_PROFILE 决定，日志也就不会说谎了。
 pub fn applied_for_mode(browser_product: Option<&str>) -> Result<ActiveProfile, String> {
     let browser_chrome = browser_product.and_then(parse_chrome_version);
     let (chrome_major, chrome_full) =
@@ -169,7 +162,7 @@ fn apply_profile(
         "\"Chromium\";v=\"{}\", \"Google Chrome\";v=\"{}\", \"{}\";v=\"{}\"",
         chrome_major, chrome_major, profile.not_brand_name, profile.not_brand_version
     );
-    // full-version-list carries the complete a.b.c.d, gated on random mode
+    // full-version-list carries the complete a.b.c.d
     let sec_ch_ua_full_version_list = format!(
         "\"Chromium\";v=\"{}\", \"Google Chrome\";v=\"{}\", \"{}\";v=\"{}.0.0.0\"",
         chrome_full, chrome_full, profile.not_brand_name, profile.not_brand_version

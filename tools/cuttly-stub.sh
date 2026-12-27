@@ -1,5 +1,5 @@
 #!/bin/bash
-# cuttly 打桩测试（新配置）：desktop profile + 极简旗标 + 桩模式默认 no=fp,ua,headers
+# cuttly 打桩测试：desktop profile + 极简旗标
 set -u
 URL="https://cuttty.com/lFSRAlC"
 KEY="0x4AAAAAAABnHbN4cNchLhd_"

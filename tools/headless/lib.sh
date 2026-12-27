@@ -4,7 +4,7 @@
 #
 # 约定：
 #   * 浏览器默认用 Chrome for Testing（可用 CHROME_BIN 覆盖），与 docs §20 的实验同一个二进制；
-#   * headed 对照组用 Xvfb :99（与生产镜像一致，也不往桌面上弹窗）；
+#   * headed 对照组用 Xvfb :99（也不往桌面上弹窗）；
 #   * 每个 solver 一个独立端口、一份日志、一个 pid 文件，都在 .tmp/headless/ 下（已 gitignore）。
 #   * Chrome 的 profile 目录名带 solver 的 pid（tsolver-<pid>-<port>），按它就能把
 #     各格的浏览器进程树分开 —— 回收、统计内存都不会误伤别的 Chrome。

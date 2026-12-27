@@ -421,8 +421,6 @@ fn authorize(head: &HttpHead, keys: &ApiKeys) -> Option<HttpResponse> {
     )
 }
 
-// /cloudflare reads the mode from the body; /turnstile and /iuam set it from the
-// path so callers can skip the "mode" field entirely
 fn health(service: &SolverPool) -> HttpResponse {
     let (capacity, available, active) = service.capacity_snapshot();
     HttpResponse::json(

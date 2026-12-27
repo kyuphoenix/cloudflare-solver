@@ -61,8 +61,8 @@ impl SolveJob {
     }
 }
 
-// 部分字段（success/cookies/elapsed/timings）当前响应层没全用，但保留完整语义，
-// 便于调试与未来扩展（比如返回完整 cookie 集或分阶段耗时）。
+// 部分字段（success/elapsed/timings）当前响应层没全用，但保留完整语义，
+// 便于调试与未来扩展。
 #[allow(dead_code)]
 pub struct SolveOutcome {
     pub success: bool,
@@ -187,7 +187,7 @@ pub struct SolverPool {
     timeout: Duration,
     headless: bool,
     turnstile_script: Mutex<Arc<str>>,
-    // 环境变量配置的默认代理；无自带代理的请求走它
+    // 默认代理；无自带代理的请求走它
     default_proxy: Option<ProxyConfig>,
     // 显式容量（/health 用）= MAX_BROWSERS * TABS
     capacity: usize,
@@ -458,7 +458,6 @@ impl SolverPool {
         let is_proxy_task = own_proxy.is_some();
         // 无自带代理 → 默认浏览器（其代理 = DEFAULT_PROXY / WARP / 直连）。
         // 自带代理 → 代理车道（按代理身份分组、同组并行）。
-        // run_solve_on_cdp 需要「有效代理」：默认浏览器直接给它 DEFAULT_PROXY 即可。
         if !is_proxy_task {
             request.proxy = self.default_proxy.clone();
         }
@@ -920,13 +919,7 @@ pub fn run_solve_on_cdp(
     let enable_dom = should_enable_dom(request, timeout);
     // 诊断开关：TURNSTILE_NO_EMU=metrics,ua,headers,fp,locale,tz,media,touch（或 all）
     // 用来把「假页面 + 某一路 CDP 覆盖」的组合逐个排除
-    // 桩模式的默认值（实测结论）：关掉「UA 覆盖 + 额外请求头 + 指纹脚本」。
-    //   关掉 UA/headers 是必要的，但单独关不够；再关 fp 或 metrics 之一才能过 ——
-    //   这是叠加效应：假页面 + 一层层 CDP 身份覆盖会累积成可检测的不一致。
-    //   实测 ts-test-a：默认(full)=FAIL 30s，no=fp,ua,headers → PASS 5.3s。
     // 实测：桩模式把**所有** CDP 覆盖都关掉才稳（"all"）。
-    //   NO_EMU=fp,ua,headers 时 cuttly 仍 0/3（30s 超时）；
-    //   改成 all 之后 靶站A 3/3、glados 3/3、cuttly 3/3，全部 3-5 秒。
     // IUAM 默认也不做任何 CDP 身份覆盖，理由同桩模式，且更硬：
     // 同一台机器、同一个 CfT 浏览器、同一个代理出口，只差「UA/平台伪装」这一项
     // ——不伪装：11.2s 通过、拿到真 clearance；伪装成 Windows Chrome：
@@ -989,8 +982,7 @@ pub fn run_solve_on_cdp(
 
     // 如实汇报：profile 算出来 ≠ profile 生效。
     // NO_EMU=all（桩模式默认）时上面那些 Emulation/Network 覆盖一条都不会发，
-    // 浏览器用的是它自己的真实 UA 和真实指纹。以前这里无条件打
-    // "Applied device profile: Windows Desktop"，排查时会让人以为桌面指纹已生效。
+    // 浏览器用的是它自己的真实 UA 和真实指纹。
     if std::env::var("DEBUG").is_ok() {
         const EMU_GROUPS: [&str; 8] = [
             "ua", "headers", "fp", "metrics", "locale", "tz", "media", "touch",
@@ -1412,12 +1404,7 @@ fn click_turnstile_like_puppeteer(cdp: &mut DevTools, timeout: Duration) -> bool
     clicked
 }
 
-// IUAM 挑战页里的挂件是 Turnstile v0 的 **inline + 闭合 shadow DOM** 形态：
-// DOM 里既没有 <iframe> 也没有 .cf-turnstile，document.querySelectorAll 根本看不到
-// 勾选框（实测 iframes=0 但 widget 明明渲染在屏幕上）。此时按 iframe 找目标永远
-// 失败，只能退回到「拿挂件容器的 bounding rect，按坐标点」。
 #[allow(dead_code)]
-// 勾选框在挂件盒子左侧约 20~25px 处，竖直居中。
 fn click_iuam_widget_by_rect(cdp: &mut DevTools, timeout: Duration) -> bool {
     // 勾选框在挂件盒子里的水平偏移各站点/版本略有差异（实测 left+40 才命中，
     // left+22 落在图标区）。按调用次数轮换几个偏移，多试几次总能踩中。
@@ -1457,12 +1444,7 @@ fn click_iuam_widget_by_rect(cdp: &mut DevTools, timeout: Duration) -> bool {
     cdp.click(x, y, timeout).is_ok()
 }
 
-// 用 OS 级鼠标事件点挂件（Linux：X11 XTest，通过 xdotool）。
-//
-// 为什么不走 CDP Input.dispatchMouseEvent：Turnstile 能检测到 DevTools 驱动的输入
-// （以及 CDP 会话本身的存在），典型症状就是「点完 CF 也发了 cf_clearance，但页面立刻
 #[allow(dead_code)]
-// 再次挑战」的死循环。OS 级事件由 X server 合成，浏览器侧与真人点击完全一致。
 fn system_click_enabled() -> bool {
     match env::var("IUAM_SYSTEM_CLICK") {
         Ok(value) => !matches!(
@@ -1583,7 +1565,6 @@ fn turnstile_auto_click_enabled() -> bool {
 }
 
 fn iuam_auto_click_enabled() -> bool {
-    // IUAM 保持原有默认（true），不受 turnstile 默认改动影响
     env_bool("IUAM_AUTO_CLICK", true)
 }
 
@@ -1607,8 +1588,6 @@ fn iuam_post_click_quiet_ms() -> u64 {
 #[allow(dead_code)]
 
 fn iuam_event_poll_ms() -> u64 {
-    // 没有导航事件时的兜底轮询间隔（毫秒）。默认 5s，别调太小：
-    // 挑战期间的高频 CDP 调用正是过不了的主因。
     env::var("IUAM_EVENT_POLL_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -1617,9 +1596,8 @@ fn iuam_event_poll_ms() -> u64 {
 }
 
 fn iuam_click_interval_ms() -> u64 {
-    // 默认 1500ms。这个值现在只管打桩的循环点击（原来的 TURNSTILE_CLICK_INTERVAL_MS
-    // 已并入这里）；IUAM 自己的点击节奏是写死的，不走这里。点太勤会把刚起来的挑战
-    // 重新打断，实测容器里 800ms 连点 6 次反而更差。
+    // 默认 1500ms。这个值现在只管打桩的循环点击；IUAM 自己的点击节奏是写死的，
+    // 不走这里。点太勤会把刚起来的挑战重新打断，实测容器里 800ms 连点 6 次反而更差。
     env::var("IUAM_CLICK_INTERVAL_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -1763,10 +1741,6 @@ fn solve_iuam(
 //
 // 为什么要这一步：CF 在交互式挑战**未通过**时也会先下发一个 cf_clearance
 // （紧接着往往会弹第二、第三个 checkbox，cookie 里带 cf_chl_rc_ni 重试标记）。
-// 旧实现只要 Network.getCookies 里出现 cf_clearance 就 success=true，于是把
-// 这个「中间态」的 clearance 交给了调用方 —— 拿去重放必定 403
-// （实测：真浏览器通过后的 clearance 用 curl_cffi 重放 200/494KB，本程序
-//  同一 IP 同一 UA 返回的 clearance 重放 403 cf-mitigated: challenge）。
 const IUAM_STATE_PROBE: &str = r#"
 (function(){
   try{
@@ -1947,7 +1921,6 @@ fn find_all_cookie_values(response: &str) -> Vec<(String, String)> {
 #[allow(dead_code)]
 
 fn iuam_verify_enabled() -> bool {
-    // 默认开。关掉等于回到旧行为（拿到 cookie 立刻返回，可能交出无效 clearance）。
     env_bool("IUAM_VERIFY", true)
 }
 
@@ -2172,9 +2145,6 @@ fn pick_iuam_widget_box(iframes: &[(f64, f64, f64, f64)]) -> Option<(f64, f64, f
 }
 
 /// 页面标题像不像还在 CF 挑战页。
-///
-/// 旧实现是 evaluate 一段 JS 去读 document.title + 表单特征；现在改成读
-/// AX 树里 RootWebArea 的 name（同一个值，不执行页面 JS）。
 fn iuam_title_looks_like_challenge(title: &str) -> bool {
     let lowered = title.to_lowercase();
     const MARKERS: [&str; 8] = [
@@ -2323,14 +2293,11 @@ fn host_pattern_from_url(url: &str) -> String {
     }
 }
 
-// normally just the target host + cloudflare/turnstile urls, but iuam-with-auth-proxy
-// needs "*" so the auth challenge on every request reaches our handler
 fn fetch_enable_params(request: &SolveJob, host_pattern: &str) -> String {
     // TURNSTILE_FETCH_ALL=1：拦截所有请求（而不是只拦 host + CF + turnstile）。
     // 动机：只拦这三类时，从假页面 origin 发出去的**其他**请求会真的走网络；
     // 若其中有一条挂住，渲染进程就会一直等它，症状正好是 CDP evaluate 长时间无响应
     // （实测 cuttly 打桩 120s 都没回一个字节）。
-    // 独立探针用的是 "*"：非 CF 请求直接失败，不会有悬挂请求 —— 这是它与 solver 最大的差异。
     // 桩模式默认拦所有请求（与独立探针一致），非 CF 请求直接失败，
     // 避免有请求挂住把渲染进程拖死。TURNSTILE_FETCH_ALL=0 可关掉。
     let fetch_all = std::env::var("TURNSTILE_FETCH_ALL")
@@ -2359,7 +2326,6 @@ fn fetch_enable_params(request: &SolveJob, host_pattern: &str) -> String {
     )
 }
 
-// only http proxies with a username need CDP-level auth; socks/no-auth handle it themselves
 fn proxy_needs_cdp_auth(proxy: Option<&ProxyConfig>) -> bool {
     // 有凭据的 http 代理现在统一交给本地桥（见 ProxyConfig::requires_bridge），
     // Chrome 看到的是 127.0.0.1 上的无鉴权代理，所以这里再也不需要 CDP 注入凭据。

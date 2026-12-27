@@ -31,7 +31,7 @@ fn main() {
     // 总并发上限 = MAX_BROWSERS * TABS（= /health 的 capacity）。
     let tabs = env_usize("TABS", 4).clamp(1, 50);
     // 默认预算 29s（毫秒）：打桩很快（命中即返回），整页挑战通常也在这个预算内
-    // （README 压测里 cf_clearance 的 p95 是 18.3s）。显式设置 timeOut 可以覆盖。
+    // 显式设置 timeOut 可以覆盖。
     let timeout = Duration::from_millis(env_usize("timeOut", 29_000) as u64);
     let headless = should_run_headless();
     // 默认代理：DEFAULT_PROXY 非空时，无自带代理的请求走它（默认浏览器）
