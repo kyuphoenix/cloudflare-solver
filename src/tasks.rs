@@ -2,6 +2,7 @@
 //
 // 文档要求的行为：
 //   GET/POST /turnstile  -> 立即 {"errorId":0,"taskId":"..."}
+//   GET/POST /cf_clearance、/recaptcha_v3、/recaptcha_enterprise_v3 同上
 //   GET /result?id=...   -> {"status":"processing"} 或 {"errorId":0,"status":"ready","solution":{...}}
 //   结果保留 10 分钟，按 API key 隔离（不同 key 看不到彼此的任务）。
 

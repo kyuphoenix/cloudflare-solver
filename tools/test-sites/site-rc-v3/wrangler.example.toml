@@ -1,0 +1,66 @@
+# reCAPTCHA 测试站 v3 —— 「评分」形态：页面加载后执行一次 execute，Google 给出 0.0–1.0 的 score，
+# 服务端按分数下限放行，并可校验 action。
+#
+# 用途：回答「score 和 action 到底影响哪一步」——
+#   * 拿到了 token 但 /verify 判 ok:false（scoreOk / actionMatch 为 false）
+#     → token 是有效的，只是分数不够或 action 没对上；
+#   * 连 token 都拿不到 → 卡点在脚本加载 / 风控阶段，与分数无关。
+#
+# 两种 edition，共用同一份 recaptcha-worker.js，由 RECAPTCHA_EDITION 选择：
+#   enterprise  reCAPTCHA Enterprise（在 Google Cloud 控制台里建的 key）：页面用 enterprise.js，
+#               校验调 recaptchaenterprise.googleapis.com 的 assessments 接口，凭据是 API key
+#   classic     经典版 v3：页面用 api.js，校验调 siteverify，凭据是 secret
+# 自己的 key 属于哪种，以控制台给的接入代码为准（Enterprise 的示例是 grecaptcha.enterprise.execute）。
+#
+# 用法（不要把 wrangler.toml 提交到仓库）：
+#   cp wrangler.example.toml wrangler.toml
+#   # 把 RECAPTCHA_SITEKEY、RECAPTCHA_PROJECT_ID 换成你自己的；自定义域换成你自己的 zone
+#   npx wrangler deploy
+#   npx wrangler secret put RECAPTCHA_API_KEY     # Enterprise：项目的 API key（要有 reCAPTCHA Enterprise API 权限）
+#   npx wrangler secret put RECAPTCHA_SECRET      # classic：该 sitekey 的 secret
+#   npx wrangler secret put COOKIE_SECRET         # 可选：给 target_pass 签名
+#
+# Domains 里要加上部署后的地址（<name>.<子域>.workers.dev 和下面的自定义域），否则执行时会报
+# 「Invalid domain for site key」。
+
+name = "rc-test-v3"
+main = "../recaptcha-worker.js"
+compatibility_date = "2024-09-23"
+# 自定义域和 workers.dev 同时保留：前者用来测 WAF 前置挑战，后者用来测纯挂件
+workers_dev = true
+
+# 自定义域：custom_domain = true 会自动建 DNS 记录与证书。
+# *.workers.dev 是共享域，加不了 WAF 规则，所以要测前置挑战必须挂自己的 zone。
+[[routes]]
+pattern = "rc-v3.example.com"
+zone_name = "example.com"
+custom_domain = true
+
+[vars]
+SITE_NAME = "reCAPTCHA Test v3 (score + action)"
+SITE_TAG = "site-rc-v3"
+
+RECAPTCHA_EDITION = "enterprise"
+RECAPTCHA_VERSION = "v3"
+
+# ↓↓↓ 必填：sitekey
+RECAPTCHA_SITEKEY = "REPLACE_WITH_RECAPTCHA_V3_SITEKEY"
+
+# ↓↓↓ Enterprise 必填：key 所在的 Google Cloud 项目 ID
+# （assessments 接口地址里 projects/ 后面那一段，例如 .../v1/projects/<项目 ID>/assessments）
+RECAPTCHA_PROJECT_ID = "your-project-id"
+
+# 页面每次执行 execute 时带的 action；Google 会原样回传。
+# 只能用字母、数字、下划线和斜杠 —— 不能有连字符（写成 test-login 会被 Google 拒绝，
+# 页面上要等十几秒才报「操作名称无效」）。
+RECAPTCHA_ACTION = "test_login"
+
+# 放行分数下限（0.0–1.0）：score 不低于它才算通过
+MIN_SCORE = "0.5"
+
+# 服务端强校验：execute 带的 action 必须等于 RECAPTCHA_ACTION
+# Enterprise 下会把 expectedAction 一起发给 Google，由 Google 比对
+ENFORCE_ACTION = "1"
+
+# 可选：只读观测端点用来反查「WAF 有没有放行」时的外部 target（不能是本站，Worker 自请求会 1042）
+# CHECK_TARGET = "https://example.com/"

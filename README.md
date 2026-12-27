@@ -3,7 +3,8 @@
 用真实的 Chrome（默认**无头**，headless 特征在启动参数层自动修补；也可设 `HEADLESS=0` 切有头，
 容器内由 Xvfb 提供虚拟屏幕）通过 Cloudflare 的 Turnstile 与
 IUAM 挑战：直接走 CDP 协议，不带 driver、不带 Node。依赖极少（TLS 用 rustls，其余手写），
-单文件约 2.3 MB，返回 `1.` 开头的 token 或 `cf_clearance` cookie。
+单文件约 2.3 MB，返回 `1.` 开头的 token 或 `cf_clearance` cookie。同一套机制也能出 reCAPTCHA v3
+token（`/recaptcha_v3`、`/recaptcha_enterprise_v3`）。
 
 求解是**异步**的：提交拿 `taskId`，再轮询 `/result`。下面的示例都假设服务端设了 `API_KEY`
 （未设置时接口开放，去掉 `Authorization` 头即可）。
@@ -51,16 +52,24 @@ curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_K
 curl "http://localhost:3000/cf_clearance?url=https://nowsecure.nl" \
   -H "Authorization: Bearer $API_KEY"
 # → {"solution":{"cf_clearance":{"name":"cf_clearance","value":"<cf_clearance>"},"userAgent":"...","ip":"203.0.113.20"}}
+
+# reCAPTCHA v3：拿 token（只用到 url 的主机名，目标页面本身不加载）
+curl "http://localhost:3000/recaptcha_enterprise_v3?url=https://example.com/login&sitekey=6Le...&action=login" \
+  -H "Authorization: Bearer $API_KEY"
+# → {"solution":{"token":"03AFcWeA..."},"elapsed_time":5.12}
 ```
 
 | 端点 | 作用 |
 | --- | --- |
 | `GET/POST /turnstile` | 提交 Turnstile 任务，返回 `taskId` |
 | `GET/POST /cf_clearance` | 提交整页挑战任务，返回 `taskId` |
+| `GET/POST /recaptcha_v3` | 提交 reCAPTCHA v3 任务（经典版 key），返回 `taskId` |
+| `GET/POST /recaptcha_enterprise_v3` | 提交 reCAPTCHA v3 任务（Enterprise key），返回 `taskId` |
 | `GET/POST /result?id=` | 轮询结果（`processing` / `ready` / 失败） |
 | `GET /health` | 公开端点，返回容量信息 |
 
-请求参数：`url` 必填（`/turnstile` 另需 `sitekey`）；可选 `action`、`cdata`、`proxy`、`timeout`（秒，10–180）。
+请求参数：`url` 必填（`/turnstile`、reCAPTCHA 各端点另需 `sitekey`）；可选 `action`、`cdata`、`proxy`、`timeout`（秒，10–180）。
+reCAPTCHA 按 key 的类型选端点：经典版 key 用 `/recaptcha_v3`，Enterprise key 用 `/recaptcha_enterprise_v3`。
 认证三选一：`Authorization: Bearer <key>`、`X-API-Key: <key>`、`?api_key=<key>`。
 
 > 完整参数、响应结构、错误码与多语言示例见 [`docs/api.md`](docs/api.md)。
@@ -214,15 +223,20 @@ docker pull ghcr.io/kyuphoenix/cloudflare-solver:<自定义标签>
 
 ## 测试靶站
 
-仓库自带两个可部署的 Cloudflare Worker 靶站（[`tools/test-sites/`](tools/test-sites/README.md)）：
+仓库自带可部署的 Cloudflare Worker 靶站（[`tools/test-sites/`](tools/test-sites/README.md)）：
 
 | 站 | 用途 |
 | --- | --- |
 | `site-a` | non-interactive 挂件，无 `action`/`cData` |
 | `site-b` | managed 挂件，带 `action`/`cData` 且服务端强校验 |
+| `site-rc-v2` | reCAPTCHA v2 复选框挂件（可切 `compact` / `invisible`） |
+| `site-rc-v3` | reCAPTCHA v3 评分，校验分数下限与 `action` |
 
-两站都能挂自定义域并加 WAF Managed Challenge，从而得到「挂件 × 前置整页挑战」的四种组合，
-用来判定「打桩失败是站点特殊、还是环境/参数问题」。
+前两站是 Turnstile 靶站，都能挂自定义域并加 WAF Managed Challenge，从而得到「挂件 × 前置整页挑战」
+的四种组合，用来判定「打桩失败是站点特殊、还是环境/参数问题」。
+
+后两站是 reCAPTCHA 靶站模板（共用 `recaptcha-worker.js`，支持 reCAPTCHA Enterprise 和经典版两种 key）。
+`site-rc-v3` 就是 `/recaptcha_v3`、`/recaptcha_enterprise_v3` 的靶站（只解 v3 评分；v2 复选框需要交互，solver 不支持）。
 
 ## 文档
 

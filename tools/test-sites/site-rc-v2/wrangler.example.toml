@@ -1,0 +1,53 @@
+# reCAPTCHA 测试站 v2 —— 「复选框」形态：用户完成人机验证后拿 token，服务端只判 token 是否有效。
+#
+# 用法（不要把 wrangler.toml 提交到仓库）：
+#   cp wrangler.example.toml wrangler.toml
+#   # 把 RECAPTCHA_SITEKEY、RECAPTCHA_PROJECT_ID 换成你自己的；自定义域换成你自己的 zone
+#   npx wrangler deploy
+#   npx wrangler secret put RECAPTCHA_API_KEY     # Enterprise：项目的 API key（要有 reCAPTCHA Enterprise API 权限）
+#   npx wrangler secret put RECAPTCHA_SECRET      # classic：该 sitekey 的 secret
+#   npx wrangler secret put COOKIE_SECRET         # 可选：给 target_pass 签名
+#
+# 两种 edition，共用同一份 recaptcha-worker.js，由 RECAPTCHA_EDITION 选择：
+#   enterprise  reCAPTCHA Enterprise（在 Google Cloud 控制台里建的 Checkbox 类型 key）：
+#               页面用 enterprise.js（grecaptcha.enterprise.render），校验调 assessments 接口，凭据是 API key
+#   classic     经典版 v2：页面用 api.js（grecaptcha.render），校验调 siteverify，凭据是 secret
+# 自己的 key 属于哪种，以控制台给的接入代码为准。评分类型（score-based）的 key 不能当复选框用，
+# Google 会显示「密钥类型无效」。
+
+name = "rc-test-v2"
+main = "../recaptcha-worker.js"
+compatibility_date = "2024-09-23"
+# 自定义域和 workers.dev 同时保留：前者用来测 WAF 前置挑战，后者用来测纯挂件
+workers_dev = true
+
+# 自定义域：custom_domain = true 会自动建 DNS 记录与证书。
+# *.workers.dev 是共享域，加不了 WAF 规则，所以要测前置挑战必须挂自己的 zone。
+[[routes]]
+pattern = "rc-v2.example.com"
+zone_name = "example.com"
+custom_domain = true
+
+[vars]
+SITE_NAME = "reCAPTCHA Test v2 (checkbox)"
+SITE_TAG = "site-rc-v2"
+
+RECAPTCHA_EDITION = "enterprise"
+RECAPTCHA_VERSION = "v2"
+
+# ↓↓↓ 必填：sitekey
+RECAPTCHA_SITEKEY = "REPLACE_WITH_RECAPTCHA_V2_SITEKEY"
+
+# ↓↓↓ Enterprise 必填：key 所在的 Google Cloud 项目 ID
+RECAPTCHA_PROJECT_ID = "your-project-id"
+
+# 挂件尺寸，对应控制台里的三种 v2 类型：
+#   normal      复选框
+#   compact     小号复选框
+#   invisible   隐形：页面不显示挂件，点「执行校验」按钮时才弹出挑战
+# 同一个 sitekey 只对应其中一种类型，这里要和控制台里选的一致。
+RECAPTCHA_SIZE = "normal"
+RECAPTCHA_THEME = "light"
+
+# 可选：只读观测端点用来反查「WAF 有没有放行」时的外部 target（不能是本站，Worker 自请求会 1042）
+# CHECK_TARGET = "https://example.com/"

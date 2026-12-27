@@ -2,7 +2,7 @@
 
 Cloudflare Solver 的 HTTP 接口。求解是**异步**的：提交任务立即拿到 `taskId`，再轮询 `/result` 取结果。
 
-> 当前实现只覆盖 **Cloudflare 打码**：Turnstile token 与 cf_clearance。
+> 当前实现覆盖三类：**Turnstile token**、**cf_clearance**（整页挑战）和 **reCAPTCHA v3 token**。
 
 ## 接口地址
 
@@ -32,9 +32,9 @@ GET 用查询参数，POST 用 JSON body 里的同名字段。
 | 参数 | 必填 | 说明 |
 |------|------|------|
 | url | 是 | 出现验证码的页面地址（http/https） |
-| sitekey | Turnstile 必填 | Turnstile sitekey（`0x4` 开头） |
-| action | 否 | 页面设置的 action |
-| cdata | 否 | 页面设置的 cData |
+| sitekey | Turnstile、reCAPTCHA 必填 | Turnstile sitekey（`0x4` 开头）或 reCAPTCHA sitekey |
+| action | 否 | 页面设置的 action（reCAPTCHA 只允许 `A-Z a-z 0-9 _ /`） |
+| cdata | 否 | 页面设置的 cData（仅 Turnstile） |
 | proxy | 否 | 代理串，如 `http://user:pass@host:port`、`https://host:port`（HTTPS/TLS 代理，桥内做 TLS 握手）、`socks5://host:port`。**不传时**：服务端配置了 `DEFAULT_PROXY` 就用它；启用了 `WARP`（部署模板默认开）则走 WARP 出口；都没有才直连。**传了**则用客户端指定的，忽略默认出口 |
 | timeout | 否 | 单次求解总预算，10–180 秒（越界自动 clamp）。**不传时**用服务端默认（`timeOut` 环境变量，默认 29s）；**传了**则覆盖本次预算 |
 
@@ -98,6 +98,47 @@ curl "http://localhost:3000/cf_clearance?url=https://example.com&proxy=http://us
 > 有的站点（实测 pixiv）页面进了站却不发 `cf_clearance`，这时连续两轮确认已进站后同样返回 success，
 > 只是 `solution.cookies` 里没有 `cf_clearance`。
 
+## GET/POST /recaptcha_v3、/recaptcha_enterprise_v3
+
+提交 reCAPTCHA v3 任务，**立即**返回 `taskId`，结果在 `solution.token` 里。两个端点的参数、返回和
+轮询流程完全一样，只是对应的 key 类型不同，按 key 的类型选端点：
+
+- `/recaptcha_v3`：**经典版** v3 key（页面加载 `api.js`，接口在 `grecaptcha` 下）。
+- `/recaptcha_enterprise_v3`：**reCAPTCHA Enterprise** 的评分 key（页面加载 `enterprise.js`，接口在
+  `grecaptcha.enterprise` 下）。
+
+目标页面本身**不会被加载**：服务端在 `url` 的源下放一个桩页面，只执行一次
+`grecaptcha.execute(sitekey, {action})`。v3 是打分不是挑战，分数看的是浏览器环境，和页面内容无关。
+
+| 参数 | 必填 | 说明 |
+|------|------|------|
+| url | 是 | 只用到它的**主机名**：必须是 sitekey 允许的域名（端口和 http/https 无所谓）。主机名不被允许时 Google 直接拒绝 `execute`，任务失败 |
+| sitekey | 是 | reCAPTCHA v3 sitekey |
+| action | 否 | 传给 `execute` 的 action。只允许 `A-Z a-z 0-9 _ /`，其它字符在提交时就被拒绝（Google 遇到非法 action 不会报错，只会一直不返回）。要和站点后端校验的 `expectedAction` 一致 |
+| proxy | 否 | 同 `/cf_clearance` |
+| timeout | 否 | 同 `/cf_clearance` |
+
+```bash
+# 提交（Enterprise key；经典版 key 把路径换成 /recaptcha_v3）
+curl "http://localhost:3000/recaptcha_enterprise_v3?url=https://example.com/login&sitekey=6Le...&action=login" \
+  -H "Authorization: Bearer $API_KEY"
+# → {"errorId": 0, "taskId": "18ee9164f540b6a4..."}
+
+# 轮询结果，和其它任务一样
+curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
+# → {"errorId": 0, "status": "ready", "solution": {"token": "03AFcWeA..."}, "elapsed_time": 5.12}
+```
+
+说明：
+
+- 分数由 Google 结合出口 IP、浏览器环境等打出来，服务端不做任何打分或保证。拿到 token 后请**立刻**
+  交给站点后端去验证：token 2 分钟后失效，且只能验证一次。
+- 参数错误（缺 `url` / `sitekey`、`action` 非法）→ 提交时即返回 `ERROR_WRONG_PAGEURL`。
+- `execute` 被拒或超时 → `ERROR_CAPTCHA_UNSOLVABLE`；超时时的 `errorDescription` 会带上页面现场
+  （脚本是否就绪、有没有 iframe、页面内事件时间线），方便判断卡在哪一步。
+- 实测：仓库自带的 `site-rc-v3` 靶站（reCAPTCHA Enterprise 评分 key）在本机 WSL、无头 Chrome for Testing 159
+  下两个端点各 3/3 成功，单浏览器 4 并发 12/12，分数均为 0.9，单次 4–7 秒。
+
 ## GET/POST /result?id=taskId
 
 轮询任务结果，建议每 1 秒一次。结果保留 10 分钟，且按 API key 隔离（不同 key 看不到彼此任务）。
@@ -114,6 +155,14 @@ curl "http://localhost:3000/cf_clearance?url=https://example.com&proxy=http://us
 {"errorId": 0, "status": "ready",
  "solution": {"token": "1.xxxx..."},
  "elapsed_time": 4.23}
+```
+
+**reCAPTCHA v3 成功：**
+
+```json
+{"errorId": 0, "status": "ready",
+ "solution": {"token": "03AFcWeA..."},
+ "elapsed_time": 5.12}
 ```
 
 **cf_clearance 成功：**
@@ -232,6 +281,10 @@ curl "http://localhost:3000/turnstile?url=https://example.com&sitekey=0x4AAAAAAA
 curl "http://localhost:3000/cf_clearance?url=https://example.com&timeout=60" \
   -H "Authorization: Bearer $API_KEY"
 
+# reCAPTCHA v3（版本由路径决定；经典版 key 用 /recaptcha_v3）
+curl "http://localhost:3000/recaptcha_enterprise_v3?url=https://example.com/login&sitekey=6Le...&action=login" \
+  -H "Authorization: Bearer $API_KEY"
+
 # 轮询结果
 curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_KEY"
 ```
@@ -243,7 +296,7 @@ curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_K
 | errorCode | HTTP | 说明 |
 |-----------|------|------|
 | ERROR_KEY_DOES_NOT_EXIST | 401 | 令牌无效或缺失 |
-| ERROR_WRONG_PAGEURL | 200 | 缺少 url / sitekey 或格式错误；也用于未知路径（404 时 errorCode 同此） |
+| ERROR_WRONG_PAGEURL | 200 | 缺少 url / sitekey 或格式错误（含 reCAPTCHA 的 `action` 非法）；也用于未知路径（404 时 errorCode 同此） |
 | ERROR_WRONG_CAPTCHA_ID | 200 | taskId 不存在、不属于当前 key，或结果已过期 |
 | ERROR_CAPTCHA_UNSOLVABLE | 200 | 打码失败，可直接重试 |
 | ERROR_NO_SLOT_AVAILABLE | 200 | 暂无可用求解槽位（排队超 `QUEUE_TIMEOUT_MS`），稍后重试 |
@@ -259,3 +312,4 @@ curl "http://localhost:3000/result?id=<taskId>" -H "Authorization: Bearer $API_K
   挑战（响应头 `cf-mitigated: challenge`、正文 `Just a moment...`），桩模式下 token 仍然打得出，
   但你去**提交**时会先被 WAF 403 挡住 —— 需要先用 `/cf_clearance` 取 cookie，并且**用同一个出口
   重放**（clearance 绑定出口 IP + UA，换出口立即 403；token 本身不绑 IP 也不绑 clearance）。
+- **reCAPTCHA v2**：`/recaptcha_v3`、`/recaptcha_enterprise_v3` 只解 v3（纯评分、无交互）。v2 复选框需要人机交互，不在支持范围内。

@@ -9,6 +9,8 @@
 | `site-a` | 无 action / 无 cData，服务端不校验 | 打桩对**真 key** 能不能出 token（排除 action/cData 干扰） |
 | `site-b` | 带 `action=test-login` + `cData=trace-v1`，服务端**强校验** | action / cData 到底影响哪一步（签发 or 校验） |
 
+> reCAPTCHA 的靶站（`site-rc-v2` / `site-rc-v3`）见后面「reCAPTCHA 靶站」一节。
+
 ## 路由
 
 | 路由 | 作用 |
@@ -165,6 +167,157 @@ JSON.stringify(window.__tsEvents)
   （2026-12-19 实测，排查文档 §7.2）；评估代码前先用官方 dummy key（`1x00000000000000000000AA`）打一次对照。
 - `/api/config` 永远不返回 secret；如需排查 secret 是否配对，看 `/verify` 的 `siteverify.error-codes`（`invalid-input-secret` 就是配错了）。
 - `wrangler tail` 能看到每次 `/verify` 的 `accepted / tokenLen / action / cdata / hostname`，建议开着跑矩阵。
+
+---
+
+## reCAPTCHA 靶站（`site-rc-v2` / `site-rc-v3`）
+
+和上面的 Turnstile 靶站同一套做法：代码只有一份（`recaptcha-worker.js`），各站的差异**全部来自
+环境变量**。`site-rc-v3` 是 solver `/recaptcha_v3`、`/recaptcha_enterprise_v3` 的靶站；`site-rc-v2` 目前只是靶站（solver 不解 v2）。
+
+| 站 | 形态 | 用来回答 |
+| --- | --- | --- |
+| `site-rc-v2` | v2 复选框（`RECAPTCHA_SIZE` 可切成 `compact` / `invisible`），服务端只看 token 是否有效 | 用户完成验证后拿到的 token 能不能被服务端接受 |
+| `site-rc-v3` | v3 评分，带 `action=test_login`，服务端校验分数下限与 action | score / action 到底影响哪一步（签发 or 校验） |
+
+### Enterprise 和经典版的差别
+
+reCAPTCHA 有两种 key，页面脚本、校验接口和凭据都不一样，由 `RECAPTCHA_EDITION` 选择。
+自己的 key 属于哪种，以控制台给的接入代码为准（Enterprise 的示例是 `grecaptcha.enterprise.execute`）。
+
+| | Enterprise | 经典版（classic） |
+| --- | --- | --- |
+| 页面脚本 | `www.google.com/recaptcha/enterprise.js`（接口在 `grecaptcha.enterprise` 下） | `www.google.com/recaptcha/api.js`（接口在 `grecaptcha` 下） |
+| 校验接口 | `POST recaptchaenterprise.googleapis.com/v1/projects/<项目 ID>/assessments` | `POST www.google.com/recaptcha/api/siteverify` |
+| 凭据 | 项目的 API key（`RECAPTCHA_API_KEY`，走请求头 `x-goog-api-key`）和项目 ID（`RECAPTCHA_PROJECT_ID`） | sitekey 对应的 secret（`RECAPTCHA_SECRET`） |
+| 原始返回 | `tokenProperties.valid` / `riskAnalysis.score` / `tokenProperties.action` | `success` / `score` / `action` |
+
+两个模板默认按 Enterprise 配置。用经典版的 key 时把 `RECAPTCHA_EDITION` 改成 `classic`，
+再按下面的环境变量表换凭据。
+
+> 评分类型的 key 不能当复选框用：Google 会在挂件里显示「密钥类型无效」。
+
+### 和 Turnstile 靶站的差别
+
+| | Turnstile（`worker.js`） | reCAPTCHA（`recaptcha-worker.js`） |
+| --- | --- | --- |
+| 页面脚本 | `challenges.cloudflare.com/turnstile/v0/api.js` | `www.google.com/recaptcha/enterprise.js` 或 `api.js` |
+| token 字段 | `cf-turnstile-response` | `g-recaptcha-response`（`/verify` 也接受 `token`） |
+| `/verify` 里的原始返回 | 字段名 `siteverify` | 字段名 `raw` |
+| 页面观测点 | `window.__tsEvents` / `__tsToken` | `window.__rcEvents` / `__rcToken` |
+
+路由与 Turnstile 靶站一致（`/`、`/verify`、`/api/config`、`/health`、`/api/session`、
+`/api/clearance`、`/api/clearance-check`、`/api/protected`），只是 `/verify` 的判定字段换成
+`actionMatch` / `scoreOk`（没有 `cdataMatch`）。以 Enterprise 评分站为例（`raw` 里省略了其余字段）：
+
+```json
+{
+  "ok": false,
+  "raw": {
+    "riskAnalysis": { "score": 0.3 },
+    "tokenProperties": { "valid": true, "action": "test_login", "hostname": "localhost" }
+  },
+  "actionMatch": true,
+  "scoreOk": false,
+  "expected": { "action": "test_login", "minScore": 0.5 }
+}
+```
+
+→ token 有效、action 也对，只是**分数不够**。v2 站没有分数和 action，这两个字段恒为 `null`。
+
+> action 只能含字母、数字、`_`、`/`。带连字符的值（比如 `test-login`）会被 Google 拒绝，而且要等十几秒才报错。
+
+页面行为：
+
+- **v2 `normal` / `compact`**：渲染复选框；勾完的 token 写进隐藏域，点「提交校验」才调 `/verify`。
+- **v2 `invisible`**：页面不显示挂件；点「执行校验」触发挑战，拿到 token 后自动调 `/verify`。
+- **v3**：脚本加载后自动执行一次 `execute(sitekey, {action})`，点「重新执行」可再来一次；
+  拿到 token 后同样要点「提交校验」。token 两分钟后过期，且只能校验一次。
+
+页面上的观测点（用 CDP 读）：
+
+```js
+JSON.stringify(window.__rcEvents)   // v2：render / render-error / token / expired / error；v3：ready / execute / token / error。带毫秒时间戳
+window.__rcToken                     // 最近一次拿到的 token
+window.__rcWidget                    // 仅 v2：render 返回的 widget id
+window.__rcExecute()                 // 仅 v3：手动再执行一次
+```
+
+### 部署
+
+先建 key 和凭据：
+
+- **Enterprise**：在 Google Cloud 控制台的 reCAPTCHA 页面建 key（评分或复选框类型），记下 Site Key
+  和项目 ID；再准备一个有 **reCAPTCHA Enterprise API** 权限的 API key。
+- **经典版**：在 reCAPTCHA 控制台建 v2 / v3 key，记下 Site Key 和 Secret Key。
+
+两种都要把 **Domains** 加上 `<name>.<子域>.workers.dev` 和自定义域 —— reCAPTCHA 同样按域名白名单，
+没加的域名上会报 `Invalid domain for site key`。然后：
+
+```bash
+# v3 站（评分）
+cd tools/test-sites/site-rc-v3
+cp wrangler.example.toml wrangler.toml
+# 编辑：RECAPTCHA_SITEKEY、RECAPTCHA_PROJECT_ID 换成自己的；[[routes]] 里的自定义域换成你自己的 zone
+npx wrangler deploy
+npx wrangler secret put RECAPTCHA_API_KEY     # Enterprise：项目的 API key
+npx wrangler secret put COOKIE_SECRET         # 可选：给 target_pass 签名
+# 用经典版 key 时：RECAPTCHA_EDITION 改成 classic，并换成 npx wrangler secret put RECAPTCHA_SECRET
+
+# v2 站（复选框）
+cd ../site-rc-v2
+cp wrangler.example.toml wrangler.toml
+npx wrangler deploy
+npx wrangler secret put RECAPTCHA_API_KEY
+```
+
+判读 `/verify` 的失败时要小心：
+
+- token 本身有问题时两种接口都返回正常响应，不报 HTTP 错误：Enterprise 看
+  `raw.tokenProperties.invalidReason`，经典版看 `raw["error-codes"]`。
+- 经典版里 secret 配错和 token 不合法返回的都是 `invalid-input-response`（实测），分不出来。
+  要确认 secret 是否配对，只能拿一枚刚取到的真 token 调 `/verify`，看 `ok`。
+- 接口层面的错误（例如 API key 没权限）按 Google 的惯例在 `raw.error` 里。
+
+### 环境变量
+
+| 变量 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `RECAPTCHA_EDITION` | vars | `classic` | `enterprise` / `classic`；两个模板都设成 `enterprise` |
+| `RECAPTCHA_VERSION` | vars | `v2` | `v2` / `v3`，决定页面形态和校验方式 |
+| `RECAPTCHA_SITEKEY` | vars | — | **必填**，公开值，可写进 `wrangler.toml` |
+| `RECAPTCHA_SECRET` | secret | — | 经典版**必填**，只走 `wrangler secret put`，绝不进代码 |
+| `RECAPTCHA_PROJECT_ID` | vars | — | Enterprise **必填**，key 所在的 Google Cloud 项目 ID |
+| `RECAPTCHA_API_KEY` | secret | — | Enterprise **必填**，项目的 API key，只走 `wrangler secret put` |
+| `SITE_NAME` | vars | `reCAPTCHA Test Site` | 页面标题 |
+| `SITE_TAG` | vars | 空 | 日志标记，`wrangler tail` 里好认 |
+| `RECAPTCHA_SIZE` | vars | `normal` | 仅 v2：`normal` / `compact` / `invisible`，要和 sitekey 的类型一致 |
+| `RECAPTCHA_THEME` | vars | `light` | 仅 v2：`light` / `dark` |
+| `RECAPTCHA_ACTION` | vars | 空 | 仅 v3：`execute` 带的 action（字母、数字、`_`、`/`） |
+| `MIN_SCORE` | vars | `0.5` | 仅 v3：放行分数下限，0.0–1.0 |
+| `ENFORCE_ACTION` | vars | `0` | 仅 v3：`1` = action 必须等于 `RECAPTCHA_ACTION`；Enterprise 下会把 `expectedAction` 一起发给 Google |
+
+> `check.mjs` / `e2e.mjs` 是按 Turnstile 靶站写的（比对的是 `action` / `cdata`、`api.js` 地址、
+> `cf-turnstile-response`，`e2e.mjs` 还调 solver 的 `/turnstile`），不能直接用在 reCAPTCHA 靶站上。
+> `verify-clearance.mjs` 只用 `/api/clearance`，和挂件类型无关，可以直接用。
+
+### 接上 solver 测（v3）
+
+solver 不加载靶站页面，只用 `url` 的**主机名**出 token，所以把 token 交给靶站的 `/verify` 看分数即可。
+端点要和靶站的 `RECAPTCHA_EDITION` 对上：Enterprise 靶站提交到 `/recaptcha_enterprise_v3`，经典版靶站
+提交到 `/recaptcha_v3`；`action` 要和靶站的
+`RECAPTCHA_ACTION` 一致（靶站开了 `ENFORCE_ACTION=1` 时）：
+
+```bash
+TASK=$(curl -s "http://127.0.0.1:3000/recaptcha_enterprise_v3?url=http://my-rc-site.example/&sitekey=$RECAPTCHA_SITEKEY&action=test_login" \
+  | sed -n 's/.*"taskId":"\([^"]*\)".*/\1/p')
+TOKEN=$(curl -s "http://127.0.0.1:3000/result?id=$TASK" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')   # processing 时再轮询
+curl -s "https://my-rc-site.example/verify" -H 'content-type: application/json' -d "{\"token\":\"$TOKEN\"}"
+# → {"ok":true,"raw":{"tokenProperties":{"valid":true,...},"riskAnalysis":{"score":0.9}},...}
+```
+
+> 本机打 `localhost` 绑定的 key 时，`url` 用 `http://localhost:<端口>/` 即可（端口无所谓，Google 只看主机名）。
+> 用 `127.0.0.1` 会被 Google 拒绝 `execute`。
 
 ---
 

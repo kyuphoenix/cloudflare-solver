@@ -99,6 +99,12 @@
 | `TURNSTILE_STAGGER_MS` | `0` | 多个挂件渲染之间的错峰间隔，上限 500 |
 | `TURNSTILE_DUMP_PAGE` | 关 | 把生成的桩页面 dump 到 `/tmp/stub-page.html` 便于对照排查 |
 
+## reCAPTCHA v3（`/recaptcha_v3`、`/recaptcha_enterprise_v3`）
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `RECAPTCHA_TOKEN_POLL_MS` | `250` | 桩页面 token 轮询间隔，clamp 50..10000。`TURNSTILE_DUMP_PAGE` 对 reCAPTCHA 桩页面同样生效 |
+
 ## IUAM / cf_clearance
 
 | 变量 | 默认 | 说明 |

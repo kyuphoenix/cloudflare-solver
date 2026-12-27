@@ -438,19 +438,29 @@ fn health(service: &SolverPool) -> HttpResponse {
     )
 }
 
-// 文档兼容层：GET/POST 都支持；/turnstile 与 /cf_clearance 立即返回 taskId，
+// 求解端点的路径 → (求解模式, 路径自带的 key 版本)。
+// reCAPTCHA 有两个入口，key 版本由路径决定：/recaptcha_v3 是经典版，/recaptcha_enterprise_v3 是 Enterprise。
+fn solve_target(path: &str) -> Option<(&'static str, Option<&'static str>)> {
+    match path {
+        "/turnstile" => Some(("turnstile", None)),
+        "/cf_clearance" => Some(("iuam", None)),
+        "/recaptcha_v3" => Some(("recaptcha", Some("classic"))),
+        "/recaptcha_enterprise_v3" => Some(("recaptcha", Some("enterprise"))),
+        _ => None,
+    }
+}
+
+// 文档兼容层：GET/POST 都支持；求解端点（见 solve_target）立即返回 taskId，
 // 由 /result 轮询。响应与错误统一用 errorId / errorCode 体系。
 fn route(request: HttpRequest, service: &Arc<SolverPool>, tasks: &Arc<TaskStore>, owner: &str) -> HttpResponse {
     let method = request.method.as_str();
     match (method, request.path.as_str()) {
         ("GET", "/health") | ("POST", "/health") => health(service),
-        ("GET", "/turnstile") | ("POST", "/turnstile") => {
-            submit_task(&request, "turnstile", service, tasks, owner)
-        }
-        ("GET", "/cf_clearance") | ("POST", "/cf_clearance") => {
-            submit_task(&request, "iuam", service, tasks, owner)
-        }
         ("GET", "/result") | ("POST", "/result") => result(&request, tasks, owner),
+        ("GET", path) | ("POST", path) => match solve_target(path) {
+            Some((mode, edition)) => submit_task(&request, mode, edition, service, tasks, owner),
+            None => error_response(404, "ERROR_WRONG_PAGEURL", "Not Found"),
+        },
         _ => error_response(404, "ERROR_WRONG_PAGEURL", "Not Found"),
     }
 }
@@ -465,8 +475,13 @@ fn param(request: &HttpRequest, name: &str) -> Option<String> {
     }
 }
 
-// 解析出 SolveJob（turnstile / iuam 共用），失败返回 errorId 格式
-fn build_job(request: &HttpRequest, mode: &str) -> Result<SolveJob, HttpResponse> {
+// 解析出 SolveJob（turnstile / iuam / recaptcha 共用），失败返回 errorId 格式。
+// edition_from_route 是路径自带的 reCAPTCHA key 版本（见 solve_target），请求参数里没有这个概念。
+fn build_job(
+    request: &HttpRequest,
+    mode: &str,
+    edition_from_route: Option<&str>,
+) -> Result<SolveJob, HttpResponse> {
     let url = match param(request, "url") {
         Some(value) => value,
         None => return Err(error_response(200, "ERROR_WRONG_PAGEURL", "missing url parameter")),
@@ -474,6 +489,7 @@ fn build_job(request: &HttpRequest, mode: &str) -> Result<SolveJob, HttpResponse
     let sitekey = param(request, "sitekey");
     let action = param(request, "action");
     let cdata = param(request, "cdata");
+    let edition = edition_from_route.map(str::to_string);
     let proxy = match param(request, "proxy") {
         Some(spec) if !spec.trim().is_empty() => match crate::proxy::parse_proxy_string(&spec) {
             Ok(config) => Some(config),
@@ -487,7 +503,7 @@ fn build_job(request: &HttpRequest, mode: &str) -> Result<SolveJob, HttpResponse
     let timeout_ms = param(request, "timeout")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|secs| secs.clamp(10, 180) * 1000);
-    SolveJob::from_params(mode, url, sitekey, proxy, action, cdata, timeout_ms)
+    SolveJob::from_params(mode, url, sitekey, proxy, action, cdata, edition, timeout_ms)
         .map_err(|err| error_response(200, "ERROR_WRONG_PAGEURL", &err))
 }
 
@@ -495,11 +511,12 @@ fn build_job(request: &HttpRequest, mode: &str) -> Result<SolveJob, HttpResponse
 fn submit_task(
     request: &HttpRequest,
     mode: &str,
+    edition_from_route: Option<&str>,
     service: &Arc<SolverPool>,
     tasks: &Arc<TaskStore>,
     owner: &str,
 ) -> HttpResponse {
-    let job = match build_job(request, mode) {
+    let job = match build_job(request, mode, edition_from_route) {
         Ok(job) => job,
         Err(response) => return response,
     };
@@ -1003,5 +1020,35 @@ pub(crate) mod json {
             self.pos += 1;
             Some(byte)
         }
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::solve_target;
+
+    #[test]
+    fn recaptcha_endpoints_pin_the_edition_by_path() {
+        // key 版本只由路径决定，没有不带版本的通用入口
+        assert_eq!(
+            solve_target("/recaptcha_v3"),
+            Some(("recaptcha", Some("classic")))
+        );
+        assert_eq!(
+            solve_target("/recaptcha_enterprise_v3"),
+            Some(("recaptcha", Some("enterprise")))
+        );
+        assert_eq!(solve_target("/recaptcha"), None);
+    }
+
+    #[test]
+    fn other_endpoints_and_unknown_paths() {
+        assert_eq!(solve_target("/turnstile"), Some(("turnstile", None)));
+        assert_eq!(solve_target("/cf_clearance"), Some(("iuam", None)));
+        // 没有对应的求解端点：大小写、末尾斜杠、v2 都不算
+        assert_eq!(solve_target("/recaptcha_v3/"), None);
+        assert_eq!(solve_target("/recaptcha_v2"), None);
+        assert_eq!(solve_target("/Recaptcha_v3"), None);
+        assert_eq!(solve_target("/result"), None);
     }
 }

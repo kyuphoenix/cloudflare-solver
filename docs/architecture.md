@@ -1,6 +1,6 @@
 # 开发文档：架构与实现
 
-> 面向要改代码的人。讲清楚三件事：**系统怎么搭起来的、一次请求怎么走完、两种求解各自怎么实现**，
+> 面向要改代码的人。讲清楚三件事：**系统怎么搭起来的、一次请求怎么走完、三种求解各自怎么实现**，
 > 以及**代理/指纹这两块最容易踩坑的地方**。
 >
 > 配套阅读：
@@ -32,7 +32,8 @@
 ## 1. 一句话定位
 
 一个**常驻 HTTP 服务**：收到 URL（+ sitekey）后，**驱动一个真实的 Chrome**去把
-Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf_clearance` cookie。
+Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf_clearance` cookie；
+同样的桩页面手法也能出 reCAPTCHA v3 token。
 
 - 纯 Rust，**依赖极少**：JSON 解析、WebSocket、HTTP server、BASE64、SOCKS 握手仍是手写的；
   TLS 客户端用 `rustls` + `webpki-roots`（只为一个用途：跟 `https://` 代理握手），
@@ -50,7 +51,7 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
 | `src/main.rs` | ~330 | 入口：读环境变量、建 `SolverPool`、预热浏览器、起 Turnstile 脚本定时更新器、起 HTTP server、装信号处理 |
 | `src/server.rs` | ~1010 | HTTP server（手写）、路由、API key 鉴权、参数解析、`solution` 响应拼装、**内置 JSON 解析器（`mod json`）** |
 | `src/tasks.rs` | ~140 | 异步任务层：`taskId → Processing/Ready/Failed`，10 分钟 TTL，按 API key 隔离 |
-| `src/solver.rs` | ~2750 | **核心**：`SolverPool`（浏览器池/并发调度）、`run_solve_on_cdp`（一次求解的编排）、两种求解实现、桩页面生成、Fetch 拦截处理 |
+| `src/solver.rs` | ~3400 | **核心**：`SolverPool`（浏览器池/并发调度）、`run_solve_on_cdp`（一次求解的编排）、三种求解实现、桩页面生成、Fetch 拦截处理 |
 | `src/browser.rs` | ~1590 | `ChromeWorker`（启停 Chrome、headless 特征修补、建/销毁上下文页）、`DevTools`（CDP 收发：`call`/`click`/`ax_snapshot`/`click_with_path` 等）、找 Chrome 可执行文件 |
 | `src/proxy.rs` | ~1290 | `ProxyConfig` 解析；**本地代理桥 `LocalProxyBridge`**（把 Chrome 说不懂的代理转成 `127.0.0.1` 上的无鉴权代理，手写 SOCKS4/5、HTTP CONNECT）。一个桥固定服务一个上游代理，按需为某个 tab 的 `browserContext` 起一个 |
 | `src/warp.rs` | ~480 | **WARP 出口**：调 `usque register` 匿名注册账号、拉起并看门狗看守 `usque l4-http-proxy`，把 WARP 隧道（MASQUE / QUIC）转成本地 HTTP 代理（无 TUN / 无 NET_ADMIN） |
@@ -73,7 +74,8 @@ Cloudflare 的 Turnstile / 整页挑战（IUAM）过掉，返回 `token` 或 `cf
                                        ┌────────────────────▼────────────────────┐
                                        │  thread-per-connection（手写 HTTP）      │
                                        │  route: /health /turnstile /cf_clearance │
-                                       │         /result                          │
+                                       │         /recaptcha_v3                    │
+                                       │         /recaptcha_enterprise_v3 /result │
                                        └────────────────────┬────────────────────┘
                                                             │ submit
                                        ┌────────────────────▼────────────────────┐
@@ -206,6 +208,47 @@ Fetch.requestPaused（browser.rs::read_message → solver.rs::handle_paused_requ
 **默认关掉指纹覆盖（`TURNSTILE_NO_EMU=all`）**：桩模式里「假页面 + 一层层 CDP 身份覆盖」
 会累积成可检测的不一致（实测：默认 full = 30s 超时；全关 = 3~5s 过）。让浏览器用它**自己的
 真实指纹**反而更稳。
+
+### 变体：reCAPTCHA v3 桩模式（`/recaptcha_v3`、`/recaptcha_enterprise_v3`）
+
+同一套「换主文档」的手法，只是这次要伺候的是 Google 的脚本而不是 Cloudflare 的。
+两个入口进来的都是同一种求解模式（`mode = "recaptcha"`），key 版本由路径决定（`solve_target`）：
+`/recaptcha_v3` 是经典版，`/recaptcha_enterprise_v3` 是 Enterprise。流程：
+
+```
+Fetch.enable(patterns=[ { 目标host, resourceType: Document } ])   ← 只拦目标主机上的文档请求
+Page.navigate(目标 url)
+
+Fetch.requestPaused
+  ├─ 主文档？ → Fetch.fulfillRequest  换成 build_recaptcha_html() 生成的空页面
+  └─ 其它     → continueRequest（Google 的脚本 / iframe / 上报必须原样走网络）
+
+空页面只做一件事：
+  <script src="https://www.google.com/recaptcha/{enterprise.js|api.js}?render=SITEKEY&onload=__rcExecute">
+  __rcExecute → grecaptcha[.enterprise].ready(() => execute(SITEKEY, {action})) → window.__rcToken
+
+等待取 token（solve_recaptcha）：每 RECAPTCHA_TOKEN_POLL_MS（默认 250ms）读一次
+  window.__rcToken（"T:…"）或 window.__rcErrors（"E:…"）；超时时把页面现场写进错误信息
+```
+
+和 Turnstile 桩模式的差别：
+
+- **只拦文档请求**。Turnstile 桩模式默认拦全部请求、非 CF 的一律 fail；这里 Google 的资源全都要联网，
+  所以 Fetch 只匹配「目标主机 + Document」。页面里不该出现第二次暂停 —— 被暂停的请求只在 solver
+  读 CDP 消息时才被处理，轮询间隙会把它们卡住。
+- **只用 `url` 的主机名**。reCAPTCHA 校验的是 sitekey 绑定的域名；目标页面不加载、不执行站点 JS。
+  换端口不影响，换成 `127.0.0.1` 这类没绑定的主机名则 `execute` 直接被拒。主文档匹配也不看 scheme
+  （Chrome 的「HTTPS 优先」会把传入的 `http://` 改成请求 `https://`，带着 scheme 比会漏掉）。
+- **路径决定脚本和全局对象**：`/recaptcha_v3` = `api.js` + `grecaptcha`，`/recaptcha_enterprise_v3` =
+  `enterprise.js` + `grecaptcha.enterprise`。两者拿到的都是 v3 token，分数由 Google 打，solver 不参与。
+- 不点击、不做点击探测、不开 `DOM.enable`（v3 没有交互）。
+- 参数在 `SolveJob::from_params` 里就拦掉：`edition` 必须由路由给出（只接受 `classic`/`enterprise`）；`action` 只能是
+  `[A-Za-z0-9_/]`（Google 遇到非法 action 不报错，只是一直不返回）；`sitekey` 只放行 `[A-Za-z0-9_-]`
+  （它要原样拼进桩页面）。
+
+实测（`tools/test-sites/site-rc-v3`，reCAPTCHA Enterprise 评分 key，WSL 无头 CfT 159）：单次 4.4–6.9s，
+其中 solver 自身约 0.1–0.3s（首个请求约 0.9s），其余都在 Google 侧（脚本就绪 1.4–2.4s、`execute`
+2.3–2.7s，随网络波动）；单浏览器 4 并发 12/12，分数均为 0.9。
 
 ---
 
@@ -423,6 +466,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 | `TURNSTILE_FULL_FLAGS` / `TURNSTILE_MINIMAL_FLAGS` | 默认极简 Chrome 旗标集；`FULL_FLAGS=1` 改用完整集，这时再设 `MINIMAL_FLAGS=1` 可拉回极简 |
 | `IUAM_AUTO_CLICK` / `IUAM_CLICK_OFFSET` / `IUAM_QUIET_MS` | IUAM 点击开关 / 挂件点击偏移 / 静默窗口 |
 | `IUAM_NO_FETCH` / `IUAM_STUB_API_JS` | IUAM 是否强制开 Fetch / 是否用缓存 api.js（**默认都不开**） |
+| `RECAPTCHA_TOKEN_POLL_MS` | reCAPTCHA 桩页面读 token 的轮询间隔（默认 250ms） |
 | `DEBUG=1` | 打详细日志（含每个阶段耗时、点击坐标、AX 标题） |
 
 ---
@@ -431,7 +475,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 
 | 想做的事 | 看这里 |
 |---|---|
-| 加/改 HTTP 接口或参数 | `server.rs::route` / `build_job` / `param` |
+| 加/改 HTTP 接口或参数 | `server.rs::route` / `solve_target` / `build_job` / `param` |
 | 改鉴权方式 | `server.rs::authorize` / `presented_key` |
 | 改任务生命周期/TTL | `tasks.rs`（`TASK_TTL`、`submit`、`view`） |
 | 改并发/分组/容量 | `solver.rs::SolverPool`（`FairGate` 每浏览器名额 / `ProxyLane::pick` 代理分组 / `solve_on_default_browser` / `solve_on_proxy_lane`）、`queue_timeout`、`main.rs` 的 `MAX_BROWSERS/TABS` |
@@ -440,6 +484,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 | 改 Turnstile 桩页面 | `solver.rs::build_challenge_html`、`handle_paused_request` |
 | 改 Turnstile 取 token / 点击 | `solver.rs::solve_turnstile` / `wait_turnstile_with_clicker` / `browser.rs::find_turnstile_click_target(s)` |
 | 改 IUAM 逻辑 | `solver.rs::solve_iuam` / `wait_for_iuam_cookies` / `iuam_widget_click_offset` / `pick_iuam_widget_box` |
+| 改 reCAPTCHA 桩页面 / 取 token | `solver.rs::build_recaptcha_html` / `recaptcha_fetch_params` / `is_recaptcha_main_document` / `solve_recaptcha` |
 | 改 AX 快照 / 轨迹点击 | `browser.rs::ax_snapshot` / `click_with_path` / `click` |
 | 改代理解析/桥/探活 | `proxy.rs`（`parse_proxy_string` / `requires_bridge` / `LocalProxyBridge` / `probe_proxy` / `connect_via_socks5`） |
 | 改 Chrome 启动旗标 | `browser.rs::ensure_started`（`disabled_features` / `enabled_features` / flags 段） |
@@ -540,17 +585,25 @@ curl -s -X POST "http://127.0.0.1:3000/cf_clearance" -H "x-api-key: k" -H "Conte
 
 排查「过不去」时，**第一件该做的事是把"站点特殊"和"环境/参数问题"拆开** —— 那就需要
 一个**完全可控的靶站**：sitekey 是自己的、服务端逻辑是自己的、放行判定也是自己的。
-仓库里自带两套，都是 Cloudflare Worker（免费、无需服务器）：
+仓库里自带两套 Turnstile 靶站，另有两套 reCAPTCHA 靶站模板，都是 Cloudflare Worker（免费、无需服务器）：
 
 | 目录 | 是什么 | 用来回答 |
 |---|---|---|
 | `tools/test-sites/site-a` | **非交互（non-interactive）**靶站，无 action / 无 cData，服务端不校验 | 「打桩对**真 sitekey** 能不能出 token；action / cData 影响哪一步」 |
 | `tools/test-sites/site-b` | **managed（可交互）**靶站，带 `action/cData` 且服务端强校验 | managed 挂件是不是必须点、action/cData 在哪一层生效 |
+| `tools/test-sites/site-rc-v2` | **reCAPTCHA v2** 靶站（复选框 / 隐形），服务端判 `success` | v2 token 能不能被服务端接受 |
+| `tools/test-sites/site-rc-v3` | **reCAPTCHA v3** 靶站，校验 `score` 下限与 `action` | score / action 影响哪一步 |
 
 > 2026-12-08 起**不再单独维护一套 worker 靶站**（原 `worker/` 的 cf-target 已退休）：
 > cf-target 里那些只读观测端点（`/api/session`、`/api/clearance`、`/api/clearance-check`、
 > `/api/protected`、`target_pass` 签名 cookie）已经**并进 `tools/test-sites/worker.js`**，
 > 两站共用一份代码，靠环境变量分化。
+>
+> reCAPTCHA 两站共用另一份 `tools/test-sites/recaptcha-worker.js`：路由与 `worker.js` 相同，
+> 页面脚本和校验接口换成 Google 的（支持 reCAPTCHA Enterprise 和经典版两种 key）。
+> solver 的 `/recaptcha_v3`、`/recaptcha_enterprise_v3` 就是对着 `site-rc-v3` 验证的；
+> 部署与环境变量见 `tools/test-sites/README.md`「reCAPTCHA 靶站」一节。
+> 下文 §14.1–§14.5 讲的都是 Turnstile 靶站。
 
 ### 14.1 部署（两站同一套流程）
 

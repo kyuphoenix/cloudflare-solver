@@ -26,13 +26,15 @@ pub struct SolveJob {
     pub sitekey: Vec<String>,
     pub cdata: Option<String>,
     pub action: Option<String>,
+    // reCAPTCHA 用的 key 版本：Some("classic") / Some("enterprise")；其它模式为 None
+    pub edition: Option<String>,
     // 客户端单次请求的超时预算（毫秒）。None = 用池级默认（timeOut 环境变量）
     pub timeout_ms: Option<u64>,
 }
 
 impl SolveJob {
     // 从「已解析好的参数」构造，供文档兼容层（GET query / POST JSON 统一）使用。
-    // mode 由路由决定（turnstile / iuam），sitekey 单值，proxy 已解析。
+    // mode 由路由决定（turnstile / iuam / recaptcha），sitekey 单值，proxy 已解析。
     pub fn from_params(
         mode: &str,
         url: String,
@@ -40,15 +42,40 @@ impl SolveJob {
         proxy: Option<ProxyConfig>,
         action: Option<String>,
         cdata: Option<String>,
+        edition: Option<String>,
         timeout_ms: Option<u64>,
     ) -> Result<Self, String> {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err("url must start with http:// or https://".to_string());
         }
         let sitekey_vec: Vec<String> = sitekey.into_iter().collect();
-        if mode == "turnstile" && sitekey_vec.is_empty() {
+        if (mode == "turnstile" || mode == "recaptcha") && sitekey_vec.is_empty() {
             return Err("missing sitekey parameter".to_string());
         }
+        let edition = if mode == "recaptcha" {
+            // 版本只来自路由（/recaptcha_v3 或 /recaptcha_enterprise_v3），不是请求参数
+            let edition = edition
+                .ok_or_else(|| "missing edition".to_string())?
+                .trim()
+                .to_ascii_lowercase();
+            if edition != "classic" && edition != "enterprise" {
+                return Err("bad edition: expected classic or enterprise".to_string());
+            }
+            if !is_recaptcha_sitekey(&sitekey_vec[0]) {
+                return Err("bad sitekey parameter".to_string());
+            }
+            if let Some(action) = action.as_deref().filter(|action| !action.is_empty()) {
+                if !is_recaptcha_action(action) {
+                    return Err(
+                        "bad action parameter: reCAPTCHA action may only contain A-Z a-z 0-9 _ /"
+                            .to_string(),
+                    );
+                }
+            }
+            Some(edition)
+        } else {
+            None
+        };
         Ok(Self {
             mode: mode.to_string(),
             url,
@@ -56,9 +83,31 @@ impl SolveJob {
             sitekey: sitekey_vec,
             cdata,
             action,
+            edition,
             timeout_ms,
         })
     }
+
+    pub fn is_enterprise(&self) -> bool {
+        self.edition.as_deref() == Some("enterprise")
+    }
+}
+
+// sitekey 要原样拼进桩页面的 <script src> 和 JS 字符串里，只放行它实际会用到的字符
+fn is_recaptcha_sitekey(sitekey: &str) -> bool {
+    !sitekey.is_empty()
+        && sitekey.len() <= 128
+        && sitekey
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+// Google 的硬性规定：action 只能是 [A-Za-z0-9_/]。带连字符的 action 不会报错，
+// 只会让 execute 永远不返回（实测 17 s 后才吐错），所以入口处直接拦掉。
+fn is_recaptcha_action(action: &str) -> bool {
+    action
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'/')
 }
 
 // 部分字段（success/elapsed/timings）当前响应层没全用，但保留完整语义，
@@ -851,12 +900,20 @@ pub fn run_solve_on_cdp(
     cdp.attempted_authentications.clear();
 
     let setup_started = Instant::now();
-    let page_html = build_challenge_html(
-        request.mode == "turnstile",
-        &request.sitekey,
-        request.cdata.as_deref(),
-        request.action.as_deref(),
-    );
+    let page_html = match request.mode.as_str() {
+        "turnstile" => build_challenge_html(
+            true,
+            &request.sitekey,
+            request.cdata.as_deref(),
+            request.action.as_deref(),
+        ),
+        "recaptcha" => build_recaptcha_html(
+            &request.sitekey[0],
+            request.action.as_deref(),
+            request.is_enterprise(),
+        ),
+        _ => Arc::from(""),
+    };
 
     cdp.interception_state = Some(RouteState {
         mode: request.mode.clone(),
@@ -915,7 +972,11 @@ pub fn run_solve_on_cdp(
     let extra_headers_params = format!("{{\"headers\":{}}}", headers);
     let cache_params = "{\"cacheDisabled\":false}".to_string();
     let host_pattern = host_pattern_from_url(&request.url);
-    let fetch_params = fetch_enable_params(request, &host_pattern);
+    let fetch_params = if request.mode == "recaptcha" {
+        recaptcha_fetch_params(&host_pattern)
+    } else {
+        fetch_enable_params(request, &host_pattern)
+    };
     let enable_dom = should_enable_dom(request, timeout);
     // 诊断开关：TURNSTILE_NO_EMU=metrics,ua,headers,fp,locale,tz,media,touch（或 all）
     // 用来把「假页面 + 某一路 CDP 覆盖」的组合逐个排除
@@ -1076,6 +1137,8 @@ pub fn run_solve_on_cdp(
             timings.clone(),
             solve_started,
         )
+    } else if request.mode == "recaptcha" {
+        solve_recaptcha(cdp, timeout, started_at, timings, solve_started)
     } else {
         solve_iuam(
             cdp,
@@ -1089,6 +1152,13 @@ pub fn run_solve_on_cdp(
     };
 
     if result.is_ok() {
+        if request.mode == "recaptcha" && std::env::var("DEBUG").is_ok() {
+            if let Ok(outcome) = &result {
+                if let Some(timings) = outcome.timings.as_deref() {
+                    println!("[Recaptcha] 阶段耗时: {}", timings);
+                }
+            }
+        }
         let _ = cdp.call("Fetch.disable", "{}", Duration::from_secs(2));
         let _ = cdp.call(
             "Page.navigate",
@@ -1227,6 +1297,125 @@ fn solve_turnstile(
         success: true,
         token,
         tokens: tokens_list,
+        cf_clearance: None,
+        cookies: None,
+        user_agent: None,
+        ip: None,
+        elapsed: format!("{:.2}s", elapsed.as_secs_f64()),
+        elapsed_ms,
+        timings: Some(timings.to_json(token_wait_ms, elapsed_ms)),
+    })
+}
+
+// 读桩页面里的结果：拿到 token 返回 "T:<token>"，execute 失败返回 "E:<message>"，否则 null
+const RECAPTCHA_POLL_EXPRESSION: &str = r#"
+(function() {
+  try {
+    if (window.__rcToken && window.__rcToken.length > 10) return 'T:' + window.__rcToken;
+    var errors = window.__rcErrors;
+    if (errors && errors.length) return 'E:' + errors.join(' | ');
+  } catch (e) {}
+  return null;
+})()
+"#;
+
+// 超时时的现场：页面停在哪一步、脚本加载了没有、有没有 iframe
+const RECAPTCHA_DIAG_EXPRESSION: &str = r#"
+(function() {
+  try {
+    var api = window.__rcApi && window.__rcApi();
+    return JSON.stringify({
+      ready: document.readyState,
+      href: String(location.href).slice(0, 120),
+      api: !!(api && typeof api.execute === 'function'),
+      iframes: document.querySelectorAll('iframe').length,
+      events: (window.__rcEvents || []).slice(-8),
+      errors: (window.__rcErrors || []).slice(-3)
+    });
+  } catch (e) {
+    return 'diag failed: ' + e;
+  }
+})()
+"#;
+
+fn solve_recaptcha(
+    cdp: &mut DevTools,
+    timeout: Duration,
+    started_at: Instant,
+    timings: StageTimings,
+    solve_started: Instant,
+) -> Result<SolveOutcome, String> {
+    // 和 Turnstile 一样走外部轮询，不用一次阻塞到超时的 awaitPromise：
+    // 轮询间隙顺便把 Fetch 暂停的请求处理掉（主文档就是在这里被换成桩页面的）。
+    let poll_ms = env::var("RECAPTCHA_TOKEN_POLL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(250)
+        .clamp(50, 10_000);
+    let deadline = Instant::now() + timeout;
+    let mut last_error = String::new();
+    let token = loop {
+        if crate::shutdown::is_requested() {
+            return Err("shutdown requested".to_string());
+        }
+        match cdp.evaluate_value(
+            RECAPTCHA_POLL_EXPRESSION,
+            false,
+            timeout.min(Duration::from_millis(500)),
+        ) {
+            Ok(json::Value::String(value)) => {
+                if let Some(token) = value.strip_prefix("T:") {
+                    break token.to_string();
+                }
+                if let Some(message) = value.strip_prefix("E:") {
+                    // Google 拒绝时往往只有一个 "Error"，把常见原因带上
+                    return Err(format!(
+                        "reCAPTCHA execute failed: {} (常见原因：sitekey 没有绑定到 url 的主机名，或 edition 与 key 类型不匹配)",
+                        message
+                    ));
+                }
+            }
+            // 页面正在导航、执行上下文还没就位时求值会失败，下一轮再读
+            Err(err) => last_error = err,
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            let diag = eval_string(
+                cdp,
+                RECAPTCHA_DIAG_EXPRESSION,
+                Duration::from_secs(2),
+            )
+            .unwrap_or_default();
+            let mut message = "reCAPTCHA token timeout".to_string();
+            if !diag.is_empty() {
+                message.push_str(&format!(" [{}]", diag));
+            }
+            if !last_error.is_empty() {
+                message.push_str(&format!(" (last evaluate error: {})", last_error));
+            }
+            return Err(message);
+        }
+        std::thread::sleep(Duration::from_millis(poll_ms));
+    };
+
+    if std::env::var("DEBUG").is_ok() {
+        let events = eval_string(
+            cdp,
+            "(window.__rcEvents || []).join(',')",
+            Duration::from_secs(2),
+        )
+        .unwrap_or_default();
+        println!("[Recaptcha] 页面内时间线: {}", events);
+    }
+
+    let elapsed = started_at.elapsed();
+    let elapsed_ms = elapsed.as_millis();
+    let token_wait_ms = solve_started.elapsed().as_millis();
+
+    Ok(SolveOutcome {
+        success: true,
+        token: Some(token),
+        tokens: None,
         cf_clearance: None,
         cookies: None,
         user_agent: None,
@@ -2256,6 +2445,39 @@ fn build_challenge_html(
     Arc::from(html.as_str())
 }
 
+// reCAPTCHA v3 桩页面：目标页本身不加载，只在目标源的 origin 下执行一次
+// grecaptcha.execute(sitekey, {action})，token 写到 window.__rcToken。
+// v3 是打分不是挑战，分数看的是浏览器环境，和页面内容无关，所以空页面就够。
+// Enterprise key 用 enterprise.js + grecaptcha.enterprise，经典 key 用 api.js + grecaptcha。
+fn build_recaptcha_html(sitekey: &str, action: Option<&str>, enterprise: bool) -> Arc<str> {
+    let (script_url, api_expression) = if enterprise {
+        (
+            "https://www.google.com/recaptcha/enterprise.js",
+            "window.grecaptcha && window.grecaptcha.enterprise",
+        )
+    } else {
+        (
+            "https://www.google.com/recaptcha/api.js",
+            "window.grecaptcha",
+        )
+    };
+    let execute_options = match action {
+        Some(action) if !action.is_empty() => {
+            format!("{{action:{}}}", script_json_string(action))
+        }
+        _ => "undefined".to_string(),
+    };
+    let html = format!(
+        "<!DOCTYPE html>\n<html>\n<head>\n    <meta charset=\"utf-8\">\n    <title>reCAPTCHA</title>\n    <script>\nwindow.__rcToken = '';\nwindow.__rcErrors = [];\nwindow.__rcEvents = [];\nwindow.__rcLog = function(kind, detail) {{\n  window.__rcEvents.push(kind + '@' + Math.round(performance.now()) + (detail ? ':' + String(detail) : ''));\n}};\nwindow.__rcApi = function() {{\n  var api = ({});\n  return api && typeof api.execute === 'function' ? api : null;\n}};\nwindow.__rcExecute = function() {{\n  var api = window.__rcApi();\n  if (!api) {{\n    setTimeout(window.__rcExecute, 0);\n    return;\n  }}\n  api.ready(function() {{\n    window.__rcLog('ready');\n    api.execute({}, {})\n      .then(function(token) {{\n        window.__rcLog('token');\n        window.__rcToken = token;\n      }})\n      .catch(function(err) {{\n        var message = String((err && err.message) || err);\n        window.__rcLog('error', message);\n        window.__rcErrors.push(message);\n      }});\n  }});\n}};\n    </script>\n</head>\n<body>\n<script src=\"{}?render={}&onload=__rcExecute\" async defer></script>\n</body>\n</html>",
+        api_expression,
+        script_json_string(sitekey),
+        execute_options,
+        script_url,
+        sitekey
+    );
+    Arc::from(html.as_str())
+}
+
 fn turnstile_parallelism() -> usize {
     env::var("TURNSTILE_PARALLELISM")
         .ok()
@@ -2326,6 +2548,19 @@ fn fetch_enable_params(request: &SolveJob, host_pattern: &str) -> String {
     )
 }
 
+// reCAPTCHA 桩页面只拦「目标主机上的文档请求」：主文档换成桩页面就完事，
+// Google 的脚本 / iframe / 上报都不能碰（要原样走网络），也不该被轮询间隙卡住。
+fn recaptcha_fetch_params(host_pattern: &str) -> String {
+    let pattern = json::object(&[
+        ("urlPattern", json::string(host_pattern)),
+        ("resourceType", json::string("Document")),
+    ]);
+    format!(
+        "{{\"patterns\":[{}],\"handleAuthRequests\":true}}",
+        pattern
+    )
+}
+
 fn proxy_needs_cdp_auth(proxy: Option<&ProxyConfig>) -> bool {
     // 有凭据的 http 代理现在统一交给本地桥（见 ProxyConfig::requires_bridge），
     // Chrome 看到的是 127.0.0.1 上的无鉴权代理，所以这里再也不需要 CDP 注入凭据。
@@ -2359,6 +2594,26 @@ fn is_stub_main_document(target_url: &str, request_url: &str, resource_type: &st
     }
     let target = normalize_route_url(target_url);
     let request = normalize_route_url(request_url);
+    request == target || target.ends_with(request) || request.ends_with(target)
+}
+
+// 去掉 scheme:// 前缀，只留主机[:端口]和路径
+fn strip_url_scheme(url: &str) -> &str {
+    match url.find("://") {
+        Some(index) => &url[index + 3..],
+        None => url,
+    }
+}
+
+// reCAPTCHA 桩页面的主文档匹配：和 is_stub_main_document 一样比对其余部分，
+// 但不看 scheme —— Google 只校验主机名，而 Chrome 的「HTTPS 优先」会把
+// 传入的 http:// 地址直接改成请求 https://，带着 scheme 比就会漏掉、加载真实页面。
+fn is_recaptcha_main_document(target_url: &str, request_url: &str, resource_type: &str) -> bool {
+    if !resource_type.eq_ignore_ascii_case("document") {
+        return false;
+    }
+    let target = strip_url_scheme(normalize_route_url(target_url));
+    let request = strip_url_scheme(normalize_route_url(request_url));
     request == target || target.ends_with(request) || request.ends_with(target)
 }
 
@@ -2415,6 +2670,186 @@ mod stub_route_tests {
             "https://megaseek.dev/login",
             "Script"
         ));
+    }
+}
+
+#[cfg(test)]
+mod recaptcha_tests {
+    use super::{
+        build_recaptcha_html, host_pattern_from_url, is_recaptcha_action,
+        is_recaptcha_main_document, is_recaptcha_sitekey, recaptcha_fetch_params, SolveJob,
+    };
+    use crate::proxy::ProxyConfig;
+
+    // Google 文档里公开的测试 sitekey（始终通过），不是任何人的真实 key
+    const SITEKEY: &str = "6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI";
+
+    fn job(
+        sitekey: Option<&str>,
+        action: Option<&str>,
+        edition: Option<&str>,
+    ) -> Result<SolveJob, String> {
+        SolveJob::from_params(
+            "recaptcha",
+            "http://localhost:8793/".to_string(),
+            sitekey.map(str::to_string),
+            None,
+            action.map(str::to_string),
+            None,
+            edition.map(str::to_string),
+            None,
+        )
+    }
+
+    #[test]
+    fn sitekey_is_required_and_validated() {
+        assert_eq!(job(None, None, None).err().expect("should fail"), "missing sitekey parameter");
+        assert!(job(Some(SITEKEY), None, Some("classic")).is_ok());
+        // sitekey 会被拼进 <script src>，带引号或尖括号的直接拒掉
+        assert_eq!(
+            job(Some("abc\"><script>"), None, Some("classic")).err().expect("should fail"),
+            "bad sitekey parameter"
+        );
+        assert_eq!(
+            job(Some("a b"), None, Some("classic")).err().expect("should fail"),
+            "bad sitekey parameter"
+        );
+        assert!(is_recaptcha_sitekey("A-Za-z0-9_-"));
+        assert!(!is_recaptcha_sitekey(""));
+    }
+
+    #[test]
+    fn edition_is_required_and_normalized() {
+        // 没有不带版本的入口：reCAPTCHA 模式必须由路由给出 edition
+        assert_eq!(
+            job(Some(SITEKEY), None, None).err().expect("should fail"),
+            "missing edition"
+        );
+        let classic = job(Some(SITEKEY), None, Some("CLASSIC")).ok().expect("job");
+        assert_eq!(classic.edition.as_deref(), Some("classic"));
+        assert!(!classic.is_enterprise());
+        let enterprise = job(Some(SITEKEY), None, Some(" Enterprise ")).ok().expect("job");
+        assert_eq!(enterprise.edition.as_deref(), Some("enterprise"));
+        assert!(enterprise.is_enterprise());
+        assert_eq!(
+            job(Some(SITEKEY), None, Some("v3")).err().expect("should fail"),
+            "bad edition: expected classic or enterprise"
+        );
+    }
+
+    #[test]
+    fn action_charset_is_enforced() {
+        let classic = Some("classic");
+        assert!(job(Some(SITEKEY), Some("test_login"), classic).is_ok());
+        assert!(job(Some(SITEKEY), Some("login/sub"), classic).is_ok());
+        assert!(job(Some(SITEKEY), Some(""), classic).is_ok());
+        // 连字符 Google 不认，而且不会报错、只会让 execute 卡死
+        assert!(job(Some(SITEKEY), Some("test-login"), classic).err().expect("should fail")
+            .starts_with("bad action parameter"));
+        assert!(job(Some(SITEKEY), Some("登录"), classic).is_err());
+        assert!(is_recaptcha_action("LOGIN"));
+        assert!(!is_recaptcha_action("log in"));
+    }
+
+    #[test]
+    fn other_modes_ignore_recaptcha_params() {
+        let iuam = SolveJob::from_params(
+            "iuam",
+            "https://example.com/".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some("v3".to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(iuam.edition, None);
+    }
+
+    #[test]
+    fn stub_page_uses_the_edition_matching_script_and_api() {
+        let enterprise = build_recaptcha_html(SITEKEY, Some("test_login"), true);
+        assert!(enterprise.contains(&format!(
+            "src=\"https://www.google.com/recaptcha/enterprise.js?render={SITEKEY}&onload=__rcExecute\""
+        )));
+        assert!(enterprise.contains("window.grecaptcha && window.grecaptcha.enterprise"));
+        assert!(enterprise.contains(&format!(
+            "api.execute(\"{SITEKEY}\", {{action:\"test_login\"}})"
+        )));
+
+        let classic = build_recaptcha_html(SITEKEY, None, false);
+        assert!(classic.contains(&format!(
+            "src=\"https://www.google.com/recaptcha/api.js?render={SITEKEY}&onload=__rcExecute\" async defer></script>"
+        )));
+        assert!(classic.contains("var api = (window.grecaptcha);"));
+        assert!(classic.contains(&format!("api.execute(\"{SITEKEY}\", undefined)")));
+    }
+
+    #[test]
+    fn main_document_match_ignores_scheme() {
+        // Chrome 的「HTTPS 优先」会把传入的 http://example.com/ 改成请求 https://example.com/
+        assert!(is_recaptcha_main_document(
+            "http://example.com/login",
+            "https://example.com/login",
+            "Document"
+        ));
+        assert!(is_recaptcha_main_document(
+            "http://localhost:8793/",
+            "http://localhost:8793/",
+            "Document"
+        ));
+        assert!(is_recaptcha_main_document(
+            "https://example.com/login?next=/a#b",
+            "https://www.example.com/login",
+            "Document"
+        ));
+        // 只要文档请求，也只认同一个主机
+        assert!(!is_recaptcha_main_document(
+            "https://example.com/login",
+            "https://example.com/login",
+            "Script"
+        ));
+        assert!(!is_recaptcha_main_document(
+            "https://example.com/login",
+            "https://other.example.net/login",
+            "Document"
+        ));
+    }
+
+    #[test]
+    fn fetch_only_pauses_documents_on_the_target_host() {
+        let params = recaptcha_fetch_params(&host_pattern_from_url("http://localhost:8793/"));
+        assert_eq!(
+            params,
+            "{\"patterns\":[{\"urlPattern\":\"*localhost:8793*\",\"resourceType\":\"Document\"}],\"handleAuthRequests\":true}"
+        );
+    }
+
+    #[test]
+    fn proxy_config_without_credentials_is_accepted() {
+        // 带代理的任务同样能建出来（代理只在浏览器层生效）
+        let proxy = ProxyConfig {
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            username: None,
+            password: None,
+        };
+        let with_proxy = SolveJob::from_params(
+            "recaptcha",
+            "https://example.com/login".to_string(),
+            Some(SITEKEY.to_string()),
+            Some(proxy),
+            Some("login".to_string()),
+            None,
+            Some("classic".to_string()),
+            Some(30_000),
+        )
+        .unwrap();
+        assert_eq!(with_proxy.sitekey, vec![SITEKEY.to_string()]);
+        assert_eq!(with_proxy.action.as_deref(), Some("login"));
+        assert_eq!(with_proxy.timeout_ms, Some(30_000));
     }
 }
 
@@ -2499,6 +2934,20 @@ pub fn handle_paused_request(
                 json::string(&request_id)
             );
             cdp.send_cdp_event("Fetch.failRequest", &params)?;
+        }
+    } else if state.mode == "recaptcha" {
+        // 主文档换成桩页面；其余请求（Google 的脚本、iframe、上报）一律放行
+        if is_recaptcha_main_document(&state.url, &req_url, &resource_type) {
+            let params = fulfill_request_params(
+                &request_id,
+                "text/html; charset=utf-8",
+                state.page_html.as_bytes(),
+                &[],
+            );
+            cdp.send_cdp_event("Fetch.fulfillRequest", &params)?;
+        } else {
+            let params = format!("{{\"requestId\":{}}}", json::string(&request_id));
+            cdp.send_cdp_event("Fetch.continueRequest", &params)?;
         }
     } else if state.mode == "iuam" {
         // IUAM 挑战页的 api.js **必须让它走网络**。
