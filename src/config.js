@@ -40,10 +40,10 @@ export function parseTells(raw) {
   const tells = { ua: true, screen: true, pointer: true, scrollbars: true, audio: true };
   if (raw === undefined) return tells;
   const value = String(raw).trim().toLowerCase();
-  if (value === '' || value === '0') {
+  if (value === '' || ['1', 'all', 'true', 'on', 'yes'].includes(value)) return tells;
+  if (['0', 'off', 'false', 'no'].includes(value)) {
     return { ua: false, screen: false, pointer: false, scrollbars: false, audio: false };
   }
-  if (value === 'all' || value === '1') return tells;
   const enabled = new Set(value.split(',').map((s) => s.trim()).filter(Boolean));
   for (const key of Object.keys(tells)) tells[key] = enabled.has(key);
   return tells;

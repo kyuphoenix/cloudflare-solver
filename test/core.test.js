@@ -10,6 +10,8 @@ import {
 import { createHttpServer } from '../src/http-server.js';
 import { TaskStore } from '../src/tasks.js';
 import { makeLogger } from '../src/logger.js';
+import { parseTells } from '../src/config.js';
+import { buildLaunchArgs } from '../src/browser.js';
 
 test('proxy parsing and identity', () => {
   assert.deepEqual(parseProxyString('http://user:pass@host:8080'), {
@@ -186,4 +188,31 @@ test('no API_KEY keeps endpoints open', async () => {
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+
+test('headless tells parsing and launch args', () => {
+  assert.equal(parseTells(undefined).ua, true);
+  assert.equal(parseTells('').pointer, true);
+  assert.equal(parseTells('0').ua, false);
+  assert.equal(parseTells('false').screen, false);
+  assert.equal(parseTells('ua,pointer').screen, false);
+  assert.equal(parseTells('ua,pointer').ua, true);
+  const base = {
+    headless: true,
+    tells: { ua: true, screen: true, pointer: true, scrollbars: true, audio: true },
+    headlessScreen: { width: 1920, height: 1080 },
+    fullFlags: false,
+    minimalFlags: false,
+    extraFlags: false,
+    window: { width: 1380, height: 1000 },
+  };
+  const args = buildLaunchArgs(base);
+  assert.ok(args.includes('--screen-info={1920x1080}'));
+  assert.ok(args.includes('--blink-settings=primaryPointerType=4,primaryHoverType=2,availablePointerTypes=4,availableHoverTypes=2'));
+  const noPointer = buildLaunchArgs({ ...base, tells: { ...base.tells, pointer: false } });
+  assert.ok(!noPointer.some((a) => a.startsWith('--blink-settings=')));
+  const headed = buildLaunchArgs({ ...base, headless: false });
+  assert.ok(!headed.includes('--screen-info={1920x1080}'));
+  assert.ok(!headed.some((a) => a.startsWith('--blink-settings=')));
 });

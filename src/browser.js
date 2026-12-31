@@ -86,6 +86,9 @@ export function buildLaunchArgs(config) {
   if (config.headless && tells.screen) {
     args.push(`--screen-info={${config.headlessScreen.width}x${config.headlessScreen.height}}`);
   }
+  if (config.headless && tells.pointer) {
+    args.push('--blink-settings=primaryPointerType=4,primaryHoverType=2,availablePointerTypes=4,availableHoverTypes=2');
+  }
   if (!cleanProfile && !config.headless) {
     // 极简模式下窗口尺寸由 windowArg 固定；full flags 不带 window-size（与 Rust 对齐）
   }
@@ -161,6 +164,34 @@ export function buildContextOptions(config, browser, proxy) {
   return options;
 }
 
+const headlessUaCache = new Map();
+
+async function probeHeadlessUserAgent(executablePath, config, logger) {
+  if (headlessUaCache.has(executablePath)) return headlessUaCache.get(executablePath);
+  let patched = null;
+  let probe = null;
+  try {
+    probe = await chromium.launch({
+      executablePath,
+      headless: true,
+      args: buildLaunchArgs({ ...config, tells: { ...config.tells, ua: false } }),
+      timeout: Math.max(30_000, config.defaultTimeoutMs),
+    });
+    const context = await probe.newContext();
+    const page = await context.newPage();
+    const own = await page.evaluate(() => navigator.userAgent);
+    if (own && own.includes('HeadlessChrome')) {
+      patched = own.replace('HeadlessChrome', 'Chrome');
+    }
+  } catch (err) {
+    logger.debugLog(`[Browser] headless UA probe failed: ${err && err.message ? err.message : err}`);
+  } finally {
+    if (probe) await probe.close().catch(() => {});
+  }
+  headlessUaCache.set(executablePath, patched);
+  return patched;
+}
+
 export class BrowserWorker {
   constructor(config, logger, name = 'worker') {
     this.config = config;
@@ -179,10 +210,18 @@ export class BrowserWorker {
       if (this.config.debug) {
         this.logger.info(`[Browser] Launching ${this.name}: ${this.executablePath} (headless=${this.config.headless})`);
       }
+      const args = buildLaunchArgs(this.config);
+      if (this.config.headless && this.config.tells.ua) {
+        const patched = await probeHeadlessUserAgent(this.executablePath, this.config, this.logger);
+        if (patched) {
+          args.push(`--user-agent=${patched}`);
+          if (this.config.debug) this.logger.info(`[Browser] headless UA patched at launch: ${patched}`);
+        }
+      }
       const browser = await chromium.launch({
         executablePath: this.executablePath,
         headless: this.config.headless,
-        args: buildLaunchArgs(this.config),
+        args,
         timeout: Math.max(30_000, this.config.defaultTimeoutMs),
       });
       this.browser = browser;
