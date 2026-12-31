@@ -492,3 +492,10 @@ Node 迁移要求：
 - `HEADLESS=1` + 显式测试代理（`TEST_PROXY`）：`/turnstile` 真 sitekey A 通过，11.1s 返回 `1.` token；证明 headless 启动修补生效。
 - `HEADLESS=1` + `WARP=1`：当前外网侧的 Turnstile 挂件显示 `Verification failed / Troubleshoot`，等待 token 超时失败；轮换到 `104.28.237.111`、`104.28.205.111`、`104.28.237.112` 三个 WARP 出口均失败。同一时刻旧 Rust `latest` 镜像经 WARP 也失败，说明不是 Node 版独有。
 - `HEADLESS=0` + WARP：同样失败；`HEADLESS=0` + `TEST_PROXY`：11s 级成功。
+
+### 10.2 2026-12-31 甲骨文出口迭代结论
+
+- WARP（免费 WARP，AS13335）所有已测出口（104.28.x，含不同 MASQUE endpoint 与账号重注册）均触发 Turnstile 客户端错误 **600010**；widget 直接显示 `Verification failed / Troubleshoot`，网页搜索确认 2026-12-25 后 Cloudflare 检测更新导致大量 600* 循环，共享 WARP/VPN/机房 IP 属于高风险。旧 Rust `latest` 镜像同一时刻经 WARP 也失败。
+- 甲骨文直连（AS31898）同样失败；`HEADLESS=0` 有头也失败，排除 headless 单独因素。
+- 使用 URnetwork/BringYour 住宅代理出口成功：`edge-1` 出口为英国 BT 住宅 IP（31.94.72.110），`HEADLESS=1` 下真 sitekey A/B 约 9–11s 通过；同一 token 的可用 edge 还有 0/3/4/7/8（不同住宅 IP）。原先的 `edge-0` 在多轮测试后也被 600010 标记，需要轮换 IP。
+- 生产当前配置（甲骨文）：镜像本地 tag 指向 f049669 的 arm64 构建，`HEADLESS=1`、`WARP=0`、`DEFAULT_PROXY=...edge-1...`；实测 site A 9.1s、site B 10.0s 返回 `1.` token。
