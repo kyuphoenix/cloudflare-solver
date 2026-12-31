@@ -498,4 +498,59 @@ Node 迁移要求：
 - WARP（免费 WARP，AS13335）所有已测出口（104.28.x，含不同 MASQUE endpoint 与账号重注册）均触发 Turnstile 客户端错误 **600010**；widget 直接显示 `Verification failed / Troubleshoot`，网页搜索确认 2026-12-25 后 Cloudflare 检测更新导致大量 600* 循环，共享 WARP/VPN/机房 IP 属于高风险。旧 Rust `latest` 镜像同一时刻经 WARP 也失败。
 - 甲骨文直连（AS31898）同样失败；`HEADLESS=0` 有头也失败，排除 headless 单独因素。
 - 使用 URnetwork/BringYour 住宅代理出口成功：`edge-1` 出口为英国 BT 住宅 IP（31.94.72.110），`HEADLESS=1` 下真 sitekey A/B 约 9–11s 通过；同一 token 的可用 edge 还有 0/3/4/7/8（不同住宅 IP）。原先的 `edge-0` 在多轮测试后也被 600010 标记，需要轮换 IP。
-- 生产当前配置（甲骨文）：镜像本地 tag 指向 f049669 的 arm64 构建，`HEADLESS=1`、`WARP=0`、`DEFAULT_PROXY=...edge-1...`；实测 site A 9.1s、site B 10.0s 返回 `1.` token。
+- 住宅代理仅作为对照实验验证浏览器链路，不是目标方案；按用户明确要求，目标必须是 **WARP 出口 IP 拿 token**，因此已撤回住宅代理配置。
+- 生产当前配置（甲骨文）：镜像本地 tag 指向 f049669 的 arm64 构建，`HEADLESS=1`、`WARP=1`、未设置 `DEFAULT_PROXY`。
+
+### 10.3 2026-12-31 WARP 出口专项迭代（全部失败，错误 600010）
+
+目标：只接受通过 WARP 出口 IP 获取 Turnstile token，不以住宅代理成功替代。
+
+已尝试的方法：
+
+1. **WARP MASQUE / QUIC（l4 HTTP 代理）直连**
+   - 出口 IP：`104.28.205.111`、`104.28.205.112`、`104.28.237.111`、`104.28.237.112`
+   - 多次匿名重新注册 WARP 账号轮换出口
+   - 结果：Turnstile 回调 `600010` / 页面 `Verification failed`
+
+2. **不同 MASQUE endpoint**
+   - `162.159.198.2`、`162.159.198.3`、`162.159.199.2`、`162.159.199.3`
+   - 以及其它 `162.159.x` endpoint 探测
+   - 结果：可连通的 endpoint 出口仍落在 WARP 同一地址池，仍是 `600010`
+
+3. **WARP HTTP/2 over TCP**
+   - `usque http-proxy --http2`，出口 `104.28.205.111`
+   - 结果：`600010`
+
+4. **WARP SOCKS5（支持 UDP）**
+   - `usque socks`，出口 `104.28.205.111` / `104.28.205.112`
+   - 结果：`600010`
+
+5. **不同地区 WARP 出口（英国）**
+   - 通过英国代理转发 WARP HTTP/2
+   - 出口 IP：`104.28.192.66`、`104.28.192.67`、`104.28.218.24`、`104.28.224.66`、`104.28.250.24`
+   - 结果：仍全部 `600010`
+
+6. **强制 IPv4-only WARP**
+   - 自建 DNS 过滤 AAAA，避免 IPv6 出口
+   - 出口 `104.28.205.112`
+   - 结果：约 5 秒即 `600010`
+
+7. **WARP 账号 / 设备模型差异**
+   - 默认 PC 模型、Android 模型分别注册
+   - 结果：出口仍是 `104.28.205.112` / `2a09:bacx::`，仍 `600010`
+
+8. **浏览器与页面矩阵（同一 WARP 出口）**
+   - Patchright Chromium：`HEADLESS=1`（含 UA/screen/pointer 修补）与 `HEADLESS=0` + Xvfb
+   - Camoucat Firefox：有头 Xvfb
+   - Turnstile stub 页面与真实原型页面
+   - 结果：全部 `600010`；其中 Camoucat 也在约 6.3 秒收到 `error 600010`
+
+9. **旧 Rust 镜像对照**
+   - 甲骨文旧 Rust `latest` 镜像经 WARP 同时失败
+
+10. **网络与对照证据**
+    - WARP 隧道正常：`api.ipify.org` 返回 WARP IP，`cdn-cgi/trace` 显示 `warp=on`
+    - Turnstile 的 `/pat/` 请求返回 401，随后 widget 报 `600010`
+    - 同一浏览器、同一时间换非 WARP 对照出口可以成功，说明浏览器链路本身可用，失败来自 WARP 出口被 Turnstile 拒绝
+
+结论：当前可获得的免费 Cloudflare WARP 出口（多账号、多 endpoint、QUIC/HTTP2/SOCKS、IPv4/IPv6、不同地区、Chromium/Firefox、headless/headed、真实/stub 页面）均被 Turnstile 判定为 `600010`，尚未通过 WARP IP 拿到 token。后续若继续 WARP 方向，需要尝试 WARP+、Zero Trust WARP（team token / JWT）或其它地区的独立 WARP 出口。
