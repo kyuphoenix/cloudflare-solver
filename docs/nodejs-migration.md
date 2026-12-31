@@ -477,9 +477,18 @@ Node 迁移要求：
 - 代理：使用 Patchright context 级 `proxy: {server, username, password}`；`probeProxy` 用 Node `net`/`tls` 独立实现 HTTP CONNECT / SOCKS4 / SOCKS5 探活，返回出口 IP；未额外实现 Rust 版本地代理桥（先依赖 Patchright/Chromium 自身代理实现；如遇 `https://` 代理兼容问题再在 Node 侧补桥）。
 - WARP：`src/warp.js` 使用 `child_process` 调 usque，流程/重试/第 4 次重注册/严格探活/fail-closed/看门狗与 Rust 版对齐。
 - 指纹：在 `src/browser.js` 保留 `TURNSTILE_DEVICE_PROFILE`、`TURNSTILE_NO_EMU`、`DEVICE_TIMEZONE` 等解析与 context 覆盖映射；默认 `NO_EMU=all` 不叠加覆盖，依赖 Patchright 与真实浏览器指纹。
+- headless 启动修补（`f049669` 补回）：`TURNSTILE_HEADLESS_TELLS` 默认全开；`TURNSTILE_HEADLESS_TELLS=ua` 时先无头探测浏览器自身 UA，把 `HeadlessChrome` 替换为 `Chrome` 后通过进程级 `--user-agent` 重启（覆盖顶层、OOPIF iframe 和请求头）；`screen` 传 `--screen-info`；`pointer` 传 `--blink-settings=primaryPointerType=4,primaryHoverType=2,availablePointerTypes=4,availableHoverTypes=2`。
 - Turnstile 点击：通过 DOM（`.cf-turnstile` / iframe / token input 父元素）计算挂件坐标，`page.mouse` 移动→按下→50–99ms 随机→抬起；默认先静默 `TURNSTILE_CLICK_DELAY_MS` 再点，最多 `TURNSTILE_CLICK_MAX_ATTEMPTS` 次。
 - IUAM：`page.title()` / `page.locator('iframe')` 读取标题与挂件盒子，`context.cookies()` 读整个 cookie jar；出口 IP 用同 context 新页面访问 ipify/icanhazip/checkip 探测；成功/失败错误文案与 Rust 版一致。
 - 2026-12-31 本机 Windows 实测（Patchright + 本机 Chrome 159）：
   - `HEADLESS=0`：Turnstile 假 key ✅、真 key A/B ✅、reCAPTCHA classic/enterprise v3 ✅、cf_clearance ✅（约 32s）；
   - `HEADLESS=1`：Turnstile 假 key ✅、reCAPTCHA classic/enterprise v3 ✅；真 Turnstile A/B ❌（挂件 iframe 未出现，超时）；
   - 结论：在 Windows 上真实 Turnstile 需要 `HEADLESS=0` 有头窗口；生产容器请通过 Xvfb 走有头模式（`HEADLESS=0`）。
+
+
+### 10.1 2026-12-31 甲骨文 arm64 复测
+
+- 构建：在甲骨文 aarch64 本机执行 `docker build --platform linux/arm64` 成功（`cf-node-headless:arm64`），非 x86 交叉构建。
+- `HEADLESS=1` + 显式测试代理（`TEST_PROXY`）：`/turnstile` 真 sitekey A 通过，11.1s 返回 `1.` token；证明 headless 启动修补生效。
+- `HEADLESS=1` + `WARP=1`：当前外网侧的 Turnstile 挂件显示 `Verification failed / Troubleshoot`，等待 token 超时失败；轮换到 `104.28.237.111`、`104.28.205.111`、`104.28.237.112` 三个 WARP 出口均失败。同一时刻旧 Rust `latest` 镜像经 WARP 也失败，说明不是 Node 版独有。
+- `HEADLESS=0` + WARP：同样失败；`HEADLESS=0` + `TEST_PROXY`：11s 级成功。
