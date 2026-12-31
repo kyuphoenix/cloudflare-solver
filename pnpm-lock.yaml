@@ -1,0 +1,33 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      patchright:
+        specifier: ^1.66.1
+        version: 1.66.1
+
+packages:
+
+  patchright-core@1.66.1:
+    resolution: {integrity: sha512-MctASId7AK5RxekrI0dWCl2GaAKYXbeAPPn4q/3vNU77BjRb5v+7jIXRXDit8mRHOPmTPuFmYqJDlQXSiFN0pg==}
+    engines: {node: '>=20'}
+    hasBin: true
+
+  patchright@1.66.1:
+    resolution: {integrity: sha512-co3Tl+5Axai0FT+Gx3MUqj6Tz3TSpoFkaUNTIjyeCA+Uia7YZQj0QoVZ8dSD54wZOjr71j48KFogOJ8QpA18iA==}
+    engines: {node: '>=20'}
+    hasBin: true
+
+snapshots:
+
+  patchright-core@1.66.1: {}
+
+  patchright@1.66.1:
+    dependencies:
+      patchright-core: 1.66.1

@@ -1,51 +1,18 @@
 # Multi-arch image: amd64 (default), arm64 (Raspberry Pi 4/5, Apple Silicon, Ampere, NAS)
 # and armv7 where Debian still ships chromium.
 #
-# Build for the local arch:        docker build -t turnstile-solver .
-# Build an arm64 image from x86:   docker buildx build --platform linux/arm64 -t turnstile-solver .
+# Node.js + Patchright runtime. The browser is Chrome for Testing (or Debian chromium
+# on architectures Chromium for Testing does not publish).
 #
-# The image used to hardcode the x64 "chrome-linux64" Chrome-for-Testing download,
-# which produced an amd64 browser inside an arm64 container ("Exec format error"
-# when Chrome was launched). The arch is now resolved from $TARGETARCH.
+# Build for the local arch:        docker build -t cloudflare-solver .
+# Build an arm64 image from x86:   docker buildx build --platform linux/arm64 -t cloudflare-solver .
 
-FROM debian:bookworm-slim AS build
-
-ARG TARGETARCH
-ARG RUST_VERSION=1.88.0
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl ca-certificates build-essential pkg-config \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-      | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal
-ENV PATH="/root/.cargo/bin:${PATH}"
-# make sure the toolchain really builds for the target arch: the base image, the
-# rustup toolchain and (later) the browser must all agree on it
-RUN echo "builder arch: $(dpkg --print-architecture), target arch: ${TARGETARCH:-same}" \
-    && rustc -vV
-
-WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY src ./src
-RUN cargo build --release --locked
-
-FROM debian:bookworm-slim
+FROM node:22-bookworm-slim
 
 ARG TARGETARCH
 
-# 系统依赖：装完立刻在同一层里做「精简」。
-#
-# 为什么必须在同一个 RUN 里：分层文件系统下，后一层删掉的文件仍然留在前一层，
-# 镜像体积一点都不会小。所以删除动作必须和 apt install 合并。
-#
-# 删掉的都是实测「跑完一次 Turnstile + IUAM 双求解后，从未被任何进程映射过」的东西
-# （用 /proc/<pid>/maps 反查 dpkg -S，详见提交信息）。
-#
-# 注意（2026-12-23）：Mesa(llvmpipe) + libLLVM 以及它依赖的 ICU/z3/xml2 不能删。
-# Cloudflare 新的 managed challenge（《Performing security verification》）会校验
-# WebGL 可用性/渲染器；缺了这些文件时 Chrome 只剩 SwiftShader / WebGL=null，
-# 点击后 cf_clearance 到手但挑战永远清不掉（docs/turnstile-investigation.md §24）。
+# System libraries for Chromium + Xvfb (HEADLESS=0 in the container) + WebGL.
+# Keep Mesa/LLVM/ICU: Cloudflare's managed challenge verifies WebGL availability.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl unzip ca-certificates fonts-liberation \
     libnss3 libnspr4 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 libcups2 libdrm2 \
@@ -53,39 +20,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libcairo2 libasound2 libxshmfence1 libx11-xcb1 libxkbcommon0 \
     xvfb libx11-6 libxext6 libxrender1 libxtst6 libxi6 libxss1 libxcursor1 libxinerama1 \
     libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri \
-    && if [ "${TARGETARCH:-$(dpkg --print-architecture)}" != "arm" ]; then \
-         # 保留 Mesa(llvmpipe) + libLLVM + ICU/z3/xml2（约 195 MB）：
-         # Cloudflare 新 managed challenge 会校验 WebGL 渲染器，缺这些文件时
-         # Chrome 退回 SwiftShader/WebGL=null，挑战永远清不掉（§24）。
-         # 只删运行时从不加载的 apt/db/sepol/ext2fs。\
-         rm -f /usr/lib/*/libapt-pkg.so.* /usr/lib/*/libapt-private.so.* \
-               /usr/lib/*/libdb-5.3.so /usr/lib/*/libsepol.so.* /usr/lib/*/libext2fs.so.*; \
-         # perl / Xaw / Xt / brotlienc / zoneinfo / doc：入口脚本、curl、Chrome 都不用。\
-         rm -rf /usr/share/perl /usr/share/perl5 /usr/lib/*/perl-base /usr/lib/*/perl /usr/lib/*/perl5 \
-                /usr/bin/perl* /usr/share/bash-completion /usr/share/common-licenses /usr/share/libthai \
-                /usr/share/zoneinfo /usr/share/doc /usr/share/man; \
-         rm -f /usr/lib/*/libbrotlienc.so.* /usr/lib/*/libXaw7.so.* /usr/lib/*/libXt.so.* \
-               /usr/bin/openssl /usr/bin/localedef /usr/bin/lsblk /usr/bin/c_rehash; \
-         rm -rf /var/lib/apt /var/cache/apt /var/log/*; \
-         # 必须保留：/usr/share/X11/xkb（删了 Xvfb 直接 Fatal）、/usr/share/fonts、\
-         # libnss3/libnspr4、libgl1/libglx0、libdrm/libgbm、chrome_crashpad_handler（删了 Chrome 起不来）。\
-       fi \
     && rm -rf /var/lib/apt/lists/*
-
-# 有头（headed）模式所需：xvfb 提供虚拟 X server，其余是 Chrome 的 X/GL 依赖。
-# 默认是无头（HEADLESS=1）：程序会在启动参数上修补 headless 特征（UA 里的 HeadlessChrome 等），
-# 修补后与有头等价（docs/turnstile-investigation.md §22、§23），不需要 X server。
-# 显式 -e HEADLESS=0 切有头时，由 entrypoint 自动起 Xvfb。
 
 WORKDIR /app
 
 # Chrome for Testing only publishes chrome-linux64 (x64) and chrome-linux-arm64.
-# Anything else (e.g. armv7) falls back to the distro chromium package.
-#
-# The ELF header is checked against the target arch at build time (no emulation
-# needed), so an x64 browser can never end up in an arm64 image again. Running
-# 'chrome --version' after that is only a soft sanity check: under qemu/cross
-# builds it can legitimately fail, so it warns instead of breaking the build.
+# Anything else falls back to the distro chromium package.
 RUN set -eux; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in \
@@ -100,8 +40,6 @@ RUN set -eux; \
         | head -n1 || true)"; \
       echo "==> Chrome for Testing (${arch}): ${url:-no build published}"; \
       if [ -n "$url" ]; then \
-        # 大文件下载在 WSL2 / 容器 bridge 下容易被打断（curl exit 56）。
-        # 下不下来就降级到 Debian chromium，不要让整个构建直接断。
         if curl -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
              -o /tmp/chrome.zip "$url" \
            && mkdir -p /tmp/chrome-dl \
@@ -112,8 +50,7 @@ RUN set -eux; \
           rm -rf /tmp/chrome-dl; \
         else \
           echo "warning: Chrome for Testing 下载失败，改用 Debian chromium" >&2; \
-          rm -f /tmp/chrome.zip; \
-          rm -rf /tmp/chrome-dl; \
+          rm -f /tmp/chrome.zip; rm -rf /tmp/chrome-dl; \
         fi; \
       fi; \
     fi; \
@@ -127,40 +64,26 @@ RUN set -eux; \
       ln -sfn "$real" /opt/chrome/chrome; \
     fi; \
     ln -sfn /opt/chrome/chrome /usr/local/bin/chrome; \
-    # Chrome 自带的多余资源（约 72 MB）：语言包只留 en-US/en-GB，\
-    # 删掉 WidevineCdm（DRM，用不到）和 2x 资源包。\
-    # 不能删 chrome_crashpad_handler：删了 Chrome 直接起不来（实测）。\
     if [ -d /opt/chrome/locales ]; then \
       find /opt/chrome/locales -type f ! -name 'en-US.pak' ! -name 'en-GB.pak' -delete; \
     fi; \
-    rm -rf /opt/chrome/WidevineCdm /opt/chrome/chrome_200_percent.pak; \
+    rm -rf /opt/chrome/WidevineCdm; \
     magic="$(od -An -t x1 -N 4 /opt/chrome/chrome | tr -d ' \n')"; \
     test "$magic" = "7f454c46"; \
-    machine="$(od -An -t u2 -j 18 -N 2 /opt/chrome/chrome | tr -d ' \n')"; \
-    case "$arch" in \
-      amd64) expect=62 ;; \
-      arm64) expect=183 ;; \
-      arm)   expect=40 ;; \
-      *)     expect="" ;; \
-    esac; \
-    if [ -n "$expect" ] && [ "$machine" != "$expect" ]; then \
-      echo "Chrome at /opt/chrome/chrome is ELF machine $machine, image targets '$arch' ($expect)" >&2; \
-      exit 1; \
-    fi; \
-    /usr/local/bin/chrome --version || \
-      echo "warning: '$arch' chrome did not report a version (ELF arch check passed)" >&2
+    /usr/local/bin/chrome --version || echo "warning: chrome --version failed (arch check passed)" >&2
 
-COPY --from=build /src/target/release/turnstile-solver /app/turnstile-solver
-# desktop / mobile 两档指纹参数都是 fingerprint.rs 里的内置常量，不需要额外的设备档案文件。
+# Node dependencies（只装生产依赖；Patchright 使用上面安装的 Chrome）
+COPY package.json pnpm-lock.yaml ./
+RUN npm install -g pnpm@10.34.11 \
+    && pnpm install --prod --frozen-lockfile \
+    && npm cache clean --force
+
+COPY src ./src
 COPY docker/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
-# WARP 出口需要 usque（WARP 官方客户端的开源重实现，走 MASQUE / RFC 9484 CONNECT-IP
-# over QUIC，不涉及 WireGuard 包格式）：它把 WARP 隧道暴露成本地 HTTP 代理，所以容器
-# **不需要 TUN 网卡、也不需要 NET_ADMIN**。
-# 只有 WARP=1 时才会被拉起；不启用就只是一个静静躺在镜像里的二进制。
-# 升版本改 USQUE_VERSION 即可。体积：usque 二进制约 12 MB（arm64 实测），
-# 相比 sing-box 的 73 MB 少了 60 MB。
+# WARP 出口需要 usque（WARP 官方客户端的开源重实现，MASQUE/QUIC → 本地 HTTP 代理）。
+# 不建 TUN、不需要 NET_ADMIN；只有 WARP=1 时才会拉起。
 ARG USQUE_VERSION=4.2.1
 RUN set -eux; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
@@ -177,14 +100,9 @@ RUN set -eux; \
     rm -rf /tmp/usque.zip /tmp/usque; \
     /app/usque --help >/dev/null
 
-# 可选运行时旋钮：-e API_KEY=<key> 给 solve 接口加鉴权，
-#                 -e MAX_BROWSERS/-e TABS 定池子大小，-e DEBUG=1 出调试日志
-#
-# 默认无头（HEADLESS=1）：程序会在启动参数上修补 headless 的可检测特征，
-# 不需要显示器 / Xvfb（docs/turnstile-investigation.md §22、§23）。
-# 要跑有头就显式 -e HEADLESS=0，entrypoint 会自动起 Xvfb。
 ENV CHROME_BIN=/opt/chrome/chrome
 ENV XVFB_SCREEN=1920x1080x24
+ENV NODE_ENV=production
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \

@@ -51,7 +51,7 @@ else
 fi
 
 # 转发 SIGTERM，让容器能干净退出
-/app/turnstile-solver "$@" &
+node /app/src/index.js "$@" &
 APP_PID=$!
 trap 'kill -TERM "$APP_PID" 2>/dev/null || true' TERM INT
 wait "$APP_PID"

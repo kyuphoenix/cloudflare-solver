@@ -1,0 +1,189 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseProxyString, proxyIdentity, toPlaywrightProxy } from '../src/proxy.js';
+import {
+  normalizeRouteUrl,
+  isStubMainDocument,
+  isRecaptchaMainDocument,
+  titleLooksLikeChallenge,
+} from '../src/solvers/common.js';
+import { createHttpServer } from '../src/http-server.js';
+import { TaskStore } from '../src/tasks.js';
+import { makeLogger } from '../src/logger.js';
+
+test('proxy parsing and identity', () => {
+  assert.deepEqual(parseProxyString('http://user:pass@host:8080'), {
+    scheme: 'http', host: 'host', port: 8080, username: 'user', password: 'pass',
+  });
+  assert.deepEqual(parseProxyString('socks://127.0.0.1:1080'), {
+    scheme: 'socks5', host: '127.0.0.1', port: 1080, username: undefined, password: undefined,
+  });
+  assert.deepEqual(parseProxyString('[::1]:3128'), {
+    scheme: 'http', host: '::1', port: 3128, username: undefined, password: undefined,
+  });
+  assert.equal(parseProxyString('http://[2001:db8::1]:3128/path').host, '2001:db8::1');
+  assert.throws(() => parseProxyString('ftp://host:21'), /unsupported proxy protocol/);
+  assert.throws(() => parseProxyString('host'), /proxy URL must include/);
+  const p = parseProxyString('https://u:p%40ss@proxy.example:443');
+  assert.equal(p.password, 'p@ss');
+  assert.equal(proxyIdentity(p), 'https://proxy.example:443|u|p@ss');
+  assert.deepEqual(toPlaywrightProxy(p), { server: 'https://proxy.example:443', username: 'u', password: 'p@ss' });
+});
+
+test('stub route URL normalisation/matching', () => {
+  assert.equal(normalizeRouteUrl('https://megaseek.dev/login?next=%2Fdashboard#keys'), 'https://megaseek.dev/login');
+  assert.equal(normalizeRouteUrl('https://example.com/'), 'https://example.com');
+  assert.equal(isStubMainDocument(
+    'https://megaseek.dev/login?next=%2Fdashboard#keys',
+    'https://megaseek.dev/login?next=%2Fdashboard',
+    'Document',
+  ), true);
+  assert.equal(isStubMainDocument('https://example.com', 'https://example.com/', 'document'), true);
+  assert.equal(isStubMainDocument('https://example.com', 'https://example.com', 'script'), false);
+  assert.equal(isRecaptchaMainDocument('http://example.com/login', 'https://example.com/login', 'document'), true);
+  assert.equal(titleLooksLikeChallenge('Just a moment...'), true);
+  assert.equal(titleLooksLikeChallenge('My App'), false);
+  assert.equal(titleLooksLikeChallenge(''), false);
+});
+
+function makeConfig() {
+  return {
+    apiKeys: ['k1', 'k2'],
+    dyno: 'test-dyno',
+    debug: false,
+    defaultProxyRaw: '',
+    maxBrowsers: 2,
+    tabs: 4,
+    queueTimeoutMs: 1000,
+    defaultTimeoutMs: 29000,
+  };
+}
+
+function startServer(config, pool, tasks) {
+  const server = createHttpServer({ config, pool, tasks, logger: makeLogger(false) });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
+}
+
+async function api(server, path, opts = {}) {
+  const port = server.address().port;
+  const res = await fetch(`http://127.0.0.1:${port}${path}`, opts);
+  const text = await res.text();
+  let json;
+  try { json = JSON.parse(text); } catch { json = text; }
+  return { status: res.status, headers: res.headers, json };
+}
+
+test('HTTP health / auth / params / task lifecycle', async () => {
+  const config = makeConfig();
+  const solveCalls = [];
+  const pool = {
+    capacitySnapshot: () => ({ capacity: 8, available: 7, active: 1 }),
+    solve: async (job) => {
+      solveCalls.push(job);
+      await new Promise((r) => setTimeout(r, 10));
+      return { token: '1.test-token', elapsed_ms: 1234 };
+    },
+  };
+  const tasks = new TaskStore(makeLogger(false));
+  const server = await startServer(config, pool, tasks);
+  try {
+    let r = await api(server, '/health');
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json, { status: 'ok', dyno: 'test-dyno', capacity: 8, available: 7, active: 1 });
+    assert.equal(r.headers.get('x-dyno'), 'test-dyno');
+
+    r = await api(server, '/result?id=x');
+    assert.equal(r.status, 401);
+    assert.equal(r.json.errorCode, 'ERROR_KEY_DOES_NOT_EXIST');
+    assert.match(r.headers.get('www-authenticate'), /Bearer/);
+
+    r = await api(server, '/turnstile', { headers: { 'x-api-key': 'k1' } });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.errorId, 1);
+    assert.equal(r.json.errorCode, 'ERROR_WRONG_PAGEURL');
+    assert.match(r.json.errorDescription, /missing url/);
+
+    r = await api(server, '/recaptcha_v3?url=https%3A%2F%2Fexample.com&sitekey=6Le-x&action=bad-action', {
+      headers: { authorization: 'Bearer k1' },
+    });
+    assert.equal(r.json.errorCode, 'ERROR_WRONG_PAGEURL');
+    assert.match(r.json.errorDescription, /bad action parameter/);
+
+    r = await api(server, '/turnstile', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'k1' },
+      body: JSON.stringify({ url: 'https://example.com/login#frag', sitekey: '0x4AAAA', action: 'login' }),
+    });
+    assert.equal(r.json.errorId, 0);
+    assert.ok(r.json.taskId);
+    const taskId = r.json.taskId;
+
+    // 任务按 API key 隔离：k2 看不到 k1 的任务
+    r = await api(server, `/result?id=${taskId}&api_key=k2`);
+    assert.equal(r.json.errorCode, 'ERROR_WRONG_CAPTCHA_ID');
+
+    let result;
+    for (let i = 0; i < 20; i++) {
+      result = await api(server, `/result?id=${taskId}`, { headers: { 'x-api-key': 'k1' } });
+      if (result.json.status !== 'processing') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(result.json.errorId, 0);
+    assert.equal(result.json.status, 'ready');
+    assert.equal(result.json.solution.token, '1.test-token');
+    assert.equal(result.json.elapsed_time, 1.23);
+    assert.equal(solveCalls.length, 1);
+    assert.equal(solveCalls[0].mode, 'turnstile');
+
+    r = await api(server, '/unknown', { headers: { 'x-api-key': 'k1' } });
+    assert.equal(r.status, 404);
+    assert.equal(r.json.errorCode, 'ERROR_WRONG_PAGEURL');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('GET query params and multi-api-key', async () => {
+  const config = makeConfig();
+  const pool = {
+    capacitySnapshot: () => ({ capacity: 8, available: 8, active: 0 }),
+    solve: async () => ({ cf_clearance: 'clear', cookies: [{ name: 'cf_clearance', value: 'clear' }], user_agent: 'UA', ip: '1.2.3.4', elapsed_ms: 100 }),
+  };
+  const tasks = new TaskStore(makeLogger(false));
+  const server = await startServer(config, pool, tasks);
+  try {
+    const qs = new URLSearchParams({ url: 'https://example.com', timeout: '5' });
+    let r = await api(server, `/cf_clearance?${qs}&api_key=k2`);
+    assert.equal(r.json.errorId, 0);
+    let result;
+    for (let i = 0; i < 20; i++) {
+      result = await api(server, `/result?id=${r.json.taskId}&api_key=k2`);
+      if (result.json.status !== 'processing') break;
+      await new Promise((res) => setTimeout(res, 20));
+    }
+    assert.equal(result.json.solution.cf_clearance.name, 'cf_clearance');
+    assert.equal(result.json.solution.userAgent, 'UA');
+    assert.equal(result.json.solution.user_agent, 'UA');
+    assert.equal(result.json.solution.ip, '1.2.3.4');
+    assert.equal(result.json.solution.cookies[0].domain, '');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('no API_KEY keeps endpoints open', async () => {
+  const config = { ...makeConfig(), apiKeys: [] };
+  const pool = {
+    capacitySnapshot: () => ({ capacity: 1, available: 1, active: 0 }),
+    solve: async () => ({ token: 'x', elapsed_ms: 1 }),
+  };
+  const tasks = new TaskStore(makeLogger(false));
+  const server = await startServer(config, pool, tasks);
+  try {
+    const r = await api(server, '/turnstile?url=https%3A%2F%2Fexample.com&sitekey=abc');
+    assert.equal(r.status, 200);
+    assert.equal(r.json.errorId, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

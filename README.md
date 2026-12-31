@@ -1,10 +1,9 @@
 # Cloudflare Solver
 
-用真实的 Chrome（默认**无头**，headless 特征在启动参数层自动修补；也可设 `HEADLESS=0` 切有头，
-容器内由 Xvfb 提供虚拟屏幕）通过 Cloudflare 的 Turnstile 与
-IUAM 挑战：直接走 CDP 协议，不带 driver、不带 Node。依赖极少（TLS 用 rustls，其余手写），
-单文件约 2.3 MB，返回 `1.` 开头的 token 或 `cf_clearance` cookie。同一套机制也能出 reCAPTCHA v3
-token（`/recaptcha_v3`、`/recaptcha_enterprise_v3`）。
+用真实的 Chrome（默认**无头**；也可设 `HEADLESS=0` 切有头，容器内由 Xvfb 提供虚拟屏幕）
+通过 Cloudflare 的 Turnstile 与 IUAM 挑战。当前主实现为 **Node.js + Patchright**（分支
+`feat/nodejs`；旧的 Rust 实现保留在 `legacy-rust/` 供对照），返回 `1.` 开头的 token 或
+`cf_clearance` cookie。同一套机制也能出 reCAPTCHA v3 token（`/recaptcha_v3`、`/recaptcha_enterprise_v3`）。
 
 求解是**异步**的：提交拿 `taskId`，再轮询 `/result`。下面的示例都假设服务端设了 `API_KEY`
 （未设置时接口开放，去掉 `Authorization` 头即可）。
@@ -25,19 +24,27 @@ docker compose pull && docker compose up -d
 docker run -d -p 3000:3000 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudflare-solver:latest
 ```
 
-> 为什么默认无头：不修补的裸 headless 会被 Turnstile 识别（受控矩阵 0/10），但根因只是 UA 里的
-> `HeadlessChrome` —— `HEADLESS=1` 会在启动参数层自动修补这些特征，修补后实测与有头等价（WSL 72/72；
-> Oracle 生产容器 headed 62/62 vs headless 62/62），还能省约 100–140 MiB 内存、不需要 Xvfb。
-> 要切回有头设 `HEADLESS=0` 即可（容器里 entrypoint 会自动起 Xvfb）。详见
+> 关于无头/有头：历史 Rust 版本通过启动参数修补 headless 特征，但在 2026-12 的 Turnstile 检测更新后，
+> Windows 上 Patchright + `HEADLESS=1` 实测真 sitekey 拿不到 token（挂件 iframe 不出现）；
+> `HEADLESS=0` 有头模式可以正常过。生产环境请按实际出口与 Cloudflare 行为选择，
+> 需要稳定通过时优先 `HEADLESS=0`（容器里 entrypoint 会自动起 Xvfb）。详见
+> [`docs/nodejs-migration.md`](docs/nodejs-migration.md) 与 [`docs/turnstile-investigation.md`](docs/turnstile-investigation.md) §22、§23。
 > [`docs/turnstile-investigation.md`](docs/turnstile-investigation.md) §22、§23。
 
-### 其它平台
+### 本地运行（Node.js）
 
-- **Linux / macOS / Windows 桌面**：Linux 与 macOS 都能直接用镜像；Windows 桌面可直接跑二进制
-  （`cargo build --release`，设 `CHROME_BIN` 指向本机 Chrome），或在 WSL2 里用 Docker。
+```bash
+pnpm install
+# 需要 Node.js >= 20；默认查找系统 Chrome/Chromium，也可用 CHROME_BIN 指定
+PORT=3000 API_KEY=<你的密钥> pnpm start
+# 需要真 Turnstile 时建议有头模式（尤其 Windows）：
+HEADLESS=0 PORT=3000 API_KEY=<你的密钥> pnpm start
+```
+
+- **Linux / macOS / Windows 桌面**：可直接运行 Node 服务，或在 WSL2 / Docker 里运行镜像。
 - **本地构建镜像**：`docker build -t turnstile-solver .`（arm 设备上原生构建最快；
   x86 上交叉构建 arm64 走 qemu，较慢）。Dockerfile 会自动按目标架构选浏览器。
-- **需要 Rust 1.88+**（依赖链里有 crate 用了 edition2024）。
+- 需要 Node.js 20+。
 
 ## 接口
 
@@ -115,7 +122,7 @@ docker compose up -d
   重新注册一个新设备，Cloudflare 后台的设备列表会积少成多。
 - 启动自检是硬条件：必须真的取到出口 IP；失败重启并重试，第 4 次换新账号重注册，
   5 次都不通直接退出，不会带着死隧道运行。
-- 默认启用落在部署模板（`.env.example` / compose）这一层；直接跑二进制、没带 `.env` 时需要显式
+- 默认启用落在部署模板（`.env.example` / compose）这一层；直接跑 Node 服务、没带 `.env` 时需要显式
   `WARP=1` —— 因为 WARP 是 fail-closed 的，起不来会直接退出，不该悄悄拉裸机进 WARP。
 
 ```
@@ -245,6 +252,7 @@ docker pull ghcr.io/kyuphoenix/cloudflare-solver:<自定义标签>
 | [`docs/api.md`](docs/api.md) | 接口参数、响应、错误码 |
 | [`docs/environment-variables.md`](docs/environment-variables.md) | 全部环境变量 |
 | [`docs/architecture.md`](docs/architecture.md) | 架构、模块、请求生命周期、代理体系 |
+| [`docs/nodejs-migration.md`](docs/nodejs-migration.md) | Node.js + Patchright 迁移的功能清单、环境变量与验收项 |
 | [`docs/turnstile-investigation.md`](docs/turnstile-investigation.md) | 攻坚记录：每个坑的根因与解法、已知限制 |
 | [`tools/test-sites/README.md`](tools/test-sites/README.md) | 靶站部署与实验矩阵 |
 

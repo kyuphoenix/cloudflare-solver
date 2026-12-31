@@ -8,6 +8,8 @@
 > - `docs/api.md` —— 接口细节（参数、响应、错误码、示例）
 > - `docs/turnstile-investigation.md` —— 每一个坑的排查过程与证据（改代码前强烈建议先扫一遍）
 
+> **迁移说明（Node.js）**：当前主实现已迁移到 Node.js + Patchright，功能清单与实现映射见 [`nodejs-migration.md`](nodejs-migration.md)。本文档保留原 Rust 实现（源码在 `legacy-rust/`）的架构说明，用于对照。
+
 ---
 
 ## 目录

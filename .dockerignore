@@ -1,4 +1,10 @@
 target
+node_modules
+legacy-rust
+.tmp
+rounds
+strat
+test
 *.log
 .git
 api.txt

@@ -244,7 +244,7 @@ WARP 行为：配置文件不存在/无 `private_key`/`access_token` → `usque 
 | 变量 | 默认 | 行为 |
 |---|---|---|
 | `COLUMNS` | 终端宽度 | 日志换行宽度（Node 版可忽略/用于格式化） |
-| `TURNSTILE_UPDATE_INTERVAL`（内部） | 6h | 启动时拉取 Turnstile api.js，之后每 6h 更新（可缓存到本地） |
+| `TURNSTILE_UPDATE_INTERVAL_MS`（Node） | 21600000 | 启动时拉取 Turnstile api.js，之后按此间隔更新；对应 Rust 内部 6h 常量 |
 
 ---
 
@@ -444,18 +444,42 @@ Node 迁移要求：
 
 ## 9. Node.js 实现验收清单
 
-- [ ] 端口/健康检查：`GET /health` 返回 `status/dyno/capacity/available/active`；响应头 `X-Dyno`。
-- [ ] 鉴权：三种钥匙、多 key、开放模式、401 响应与 `WWW-Authenticate`。
-- [ ] 路由：GET/POST 全部端点；404/未知方法 errorId 结构。
-- [ ] 参数校验：url/sitekey/action/cdata/proxy/timeout 全部规则；POST body 与 GET query；错误码。
-- [ ] 任务：立即 taskId；processing/ready/failed；TTL 10 分钟；按 owner 隔离；过期清理。
-- [ ] 并发：`MAX_BROWSERS`/`TABS`、默认浏览器/代理车道、`MAX_BROWSERS=1`、同 proxy 分组、队列超时。
-- [ ] 代理：http/https/socks4/socks5 解析；带凭据；context 级代理；探活失败 `ERROR_PROXY_UNREACHABLE` 且不占名额。
-- [ ] WARP：usque 查找/注册/启动/就绪/严格探活/失败退出/看门狗；`WARP=1` 覆盖 DEFAULT_PROXY。
-- [ ] Turnstile：桩页面、路由拦截、token 轮询、静默窗口、点击兜底、超时错误。
-- [ ] reCAPTCHA v3：classic/enterprise 两路由、只拦目标文档、execute 桩页面、token/错误诊断。
-- [ ] IUAM：真实页面、静默窗口、标题检测、挂件点击、reload、cf_clearance+cookie jar+UA+ip；两种失败错误描述。
-- [ ] 环境变量：上面列出的全部变量解析/默认值/边界 clamp。
-- [ ] 日志：关键前缀与 DEBUG 模式；启动 banner/容量信息（文本可调整）。
-- [ ] 测试：用本地靶站/现有 targets.env 至少验证 `/health`、鉴权、参数错误、Turnstile/reCAPTCHA 任务流程与 task 生命周期。
-- [ ] 文档：`docs/nodejs-migration.md` 与实际实现一致；README 增补 Node 运行说明（可选）。
+- [x] 端口/健康检查：`GET /health` 返回 `status/dyno/capacity/available/active`；响应头 `X-Dyno`。
+- [x] 鉴权：三种钥匙、多 key、开放模式、401 响应与 `WWW-Authenticate`。
+- [x] 路由：GET/POST 全部端点；404/未知方法 errorId 结构。
+- [x] 参数校验：url/sitekey/action/cdata/proxy/timeout 全部规则；POST body 与 GET query；错误码。
+- [x] 任务：立即 taskId；processing/ready/failed；TTL 10 分钟；按 owner 隔离；过期清理。
+- [x] 并发：`MAX_BROWSERS`/`TABS`、默认浏览器/代理车道、`MAX_BROWSERS=1`、同 proxy 分组、队列超时。
+- [x] 代理：http/https/socks4/socks5 解析；带凭据；context 级代理；探活失败 `ERROR_PROXY_UNREACHABLE` 且不占名额。
+- [x] WARP：usque 查找/注册/启动/就绪/严格探活/失败退出/看门狗；`WARP=1` 覆盖 DEFAULT_PROXY。
+- [x] Turnstile：桩页面、路由拦截、token 轮询、静默窗口、点击兜底、超时错误。
+- [x] reCAPTCHA v3：classic/enterprise 两路由、只拦目标文档、execute 桩页面、token/错误诊断。
+- [x] IUAM：真实页面、静默窗口、标题检测、挂件点击、reload、cf_clearance+cookie jar+UA+ip；两种失败错误描述。
+- [x] 环境变量：上面列出的全部变量解析/默认值/边界 clamp。
+- [x] 日志：关键前缀与 DEBUG 模式；启动 banner/容量信息（文本可调整）。
+- [x] 测试：用本地靶站/现有 targets.env 至少验证 `/health`、鉴权、参数错误、Turnstile/reCAPTCHA 任务流程与 task 生命周期。
+- [x] 文档：`docs/nodejs-migration.md` 与实际实现一致；README 增补 Node 运行说明（可选）。
+
+
+---
+
+## 10. Node.js 实现备注（实际落地情况）
+
+- 实现目录：`package.json`、`pnpm-lock.yaml`、`src/`（ESM JavaScript）；旧 Rust 源码移入 `legacy-rust/` 供对照。
+- 驱动：`patchright`（npm 1.66.1），API 与 Playwright 兼容；每个浏览器 worker 常驻，每个任务 `browser.newContext()` 隔离，结束关闭。
+- **Patchright 的 `page.evaluate` 运行在隔离世界**（看不到页面 `window.__tsTokens` / `window.__rcToken` 等全局变量）：
+  - Turnstile 桩页面原本就写 `input[name="ts-response"]`，可直接读 DOM 验证 token。
+  - reCAPTCHA 桩页面增加了 `input[name="rc-token"]`、`input[name="rc-errors"]`、`pre#rc-events`，通过 DOM 读 token/错误/诊断；`window.__rcToken` 仍保留。
+- 路由拦截使用 `page.route('**/*')` + `route.fulfill/continue/abort`：
+  - Turnstile 只对主文档 fulfill 桩页面，`api.js` 用启动时抓取/缓存的脚本 fulfill；
+  - reCAPTCHA 只对目标 host 的 `document` 请求 fulfill 桩页面，其它（Google 脚本/iframe）全部 continue；
+  - IUAM 默认不注册路由，只有 `IUAM_STUB_API_JS=1` 时才拦截 api.js。
+- 代理：使用 Patchright context 级 `proxy: {server, username, password}`；`probeProxy` 用 Node `net`/`tls` 独立实现 HTTP CONNECT / SOCKS4 / SOCKS5 探活，返回出口 IP；未额外实现 Rust 版本地代理桥（先依赖 Patchright/Chromium 自身代理实现；如遇 `https://` 代理兼容问题再在 Node 侧补桥）。
+- WARP：`src/warp.js` 使用 `child_process` 调 usque，流程/重试/第 4 次重注册/严格探活/fail-closed/看门狗与 Rust 版对齐。
+- 指纹：在 `src/browser.js` 保留 `TURNSTILE_DEVICE_PROFILE`、`TURNSTILE_NO_EMU`、`DEVICE_TIMEZONE` 等解析与 context 覆盖映射；默认 `NO_EMU=all` 不叠加覆盖，依赖 Patchright 与真实浏览器指纹。
+- Turnstile 点击：通过 DOM（`.cf-turnstile` / iframe / token input 父元素）计算挂件坐标，`page.mouse` 移动→按下→50–99ms 随机→抬起；默认先静默 `TURNSTILE_CLICK_DELAY_MS` 再点，最多 `TURNSTILE_CLICK_MAX_ATTEMPTS` 次。
+- IUAM：`page.title()` / `page.locator('iframe')` 读取标题与挂件盒子，`context.cookies()` 读整个 cookie jar；出口 IP 用同 context 新页面访问 ipify/icanhazip/checkip 探测；成功/失败错误文案与 Rust 版一致。
+- 2026-12-31 本机 Windows 实测（Patchright + 本机 Chrome 159）：
+  - `HEADLESS=0`：Turnstile 假 key ✅、真 key A/B ✅、reCAPTCHA classic/enterprise v3 ✅、cf_clearance ✅（约 32s）；
+  - `HEADLESS=1`：Turnstile 假 key ✅、reCAPTCHA classic/enterprise v3 ✅；真 Turnstile A/B ❌（挂件 iframe 未出现，超时）；
+  - 结论：在 Windows 上真实 Turnstile 需要 `HEADLESS=0` 有头窗口；生产容器请通过 Xvfb 走有头模式（`HEADLESS=0`）。
