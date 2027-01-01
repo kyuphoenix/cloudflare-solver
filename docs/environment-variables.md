@@ -65,7 +65,7 @@
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `HEADLESS` | `1`（无头；甲骨文生产 compose 使用 `0`） | 默认 = 无头，会自动带上 `TURNSTILE_HEADLESS_TELLS` 的修补（不修补时会被 Turnstile 识别，根因是 UA 里的 `HeadlessChrome`），修补后实测与有头等价（WSL 72/72，§22；Oracle 生产 headed 62/62 vs headless 62/62，§23）。`0` = 有头，容器内由 entrypoint 自动起 Xvfb。也接受小写的 `headless`。当前生产 compose 显式设 `HEADLESS: "0"`（Xvfb 有头）以降低 headless 倾向信号 |
+| `HEADLESS` | `1` | 默认 = 无头，会自动带上 `TURNSTILE_HEADLESS_TELLS` 的修补（不修补时会被 Turnstile 识别，根因是 UA 里的 `HeadlessChrome`），并配合 GPU/WebGPU 指纹修补；甲骨文 WARP 下 headless 实测真实 Turnstile A/B 6/6 通过。`0` = 有头，容器内由 entrypoint 自动起 Xvfb。也接受小写的 `headless`。Dockerfile 默认 `ENV HEADLESS=1` |
 | `TURNSTILE_HEADLESS_TELLS` | 全开 | 仅 `HEADLESS=1` 时生效。headless 痕迹修补的分量：`ua`（UA 里的 `HeadlessChrome` → `Chrome`，落在启动参数上）/ `screen`（虚拟屏幕，见 `HEADLESS_SCREEN`）/ `pointer`（`(pointer: fine)`、`(hover: hover)`）/ `scrollbars`（保留滚动条）/ `audio`（不静音）。`0` = 全关，即原始 headless（过不了，只留作对照）；也可以逗号列表只开几项做单变量实验 |
 | `HEADLESS_SCREEN` | `1920x1080` | 仅 headless：虚拟屏幕尺寸（`宽x高`）。headless 自带的屏幕固定是 800x600；有头时屏幕尺寸来自显示服务器 |
 | `CHROME_BIN` | 自动查找 | 浏览器可执行文件。镜像内置 `/opt/chrome/chrome`；只有自挂别的 Chrome/Chromium 才需要覆盖。别名 `CHROME_PATH` |

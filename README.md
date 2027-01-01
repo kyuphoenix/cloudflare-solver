@@ -24,12 +24,9 @@ docker compose pull && docker compose up -d
 docker run -d -p 3000:3000 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudflare-solver:latest
 ```
 
-> 关于无头/有头：历史 Rust 版本通过启动参数修补 headless 特征，但在 2026-12 的 Turnstile 检测更新后，
-> Windows 上 Patchright + `HEADLESS=1` 实测真 sitekey 拿不到 token（挂件 iframe 不出现）；
-> `HEADLESS=0` 有头模式可以正常过。生产环境请按实际出口与 Cloudflare 行为选择，
-> 需要稳定通过时优先 `HEADLESS=0`（容器里 entrypoint 会自动起 Xvfb）。详见
-> [`docs/nodejs-migration.md`](docs/nodejs-migration.md) 与 [`docs/turnstile-investigation.md`](docs/turnstile-investigation.md) §22、§23。
-> [`docs/turnstile-investigation.md`](docs/turnstile-investigation.md) §22、§23。
+> 关于无头/有头：容器默认 `HEADLESS=1`（无头），会修补 headless 特征并配合 GPU/WebGPU 指纹修补；
+> 2027-01-01 在甲骨文 WARP 出口实测真实 Turnstile A/B 为 6/6 通过。需要排障或对比时可设 `HEADLESS=0`
+> 切有头（容器内 entrypoint 会自动起 Xvfb）。详见 [`docs/nodejs-migration.md`](docs/nodejs-migration.md)。
 
 ### 本地运行（Node.js）
 
@@ -37,7 +34,7 @@ docker run -d -p 3000:3000 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudfla
 pnpm install
 # 需要 Node.js >= 20；默认查找系统 Chrome/Chromium，也可用 CHROME_BIN 指定
 PORT=3000 API_KEY=<你的密钥> pnpm start
-# 需要真 Turnstile 时建议有头模式（尤其 Windows）：
+# 容器默认无头；本机 Windows 如遇 headless 检测，可切有头对照：
 HEADLESS=0 PORT=3000 API_KEY=<你的密钥> pnpm start
 ```
 
@@ -92,7 +89,7 @@ reCAPTCHA 按 key 的类型选端点：经典版 key 用 `/recaptcha_v3`，Enter
 | `timeOut` | `29000` | 默认失败时间（毫秒），即 29 s；请求里的 `timeout`（秒）可以覆盖 |
 | `DEFAULT_PROXY` | 空 | 默认出口代理（`http/https/socks4/socks5`，可带 `user:pass@`） |
 | `WARP` | **`1`（默认启用）** | 无自带代理的请求统一走内置 WARP 出口；设 `0` 关闭，回到直连 / `DEFAULT_PROXY` |
-| `HEADLESS` | `1` | 默认无头，自动修补 headless 可检测特征（`TURNSTILE_HEADLESS_TELLS`，默认全开）；设 `0` = 有头（容器内由 entrypoint 自动起 Xvfb）。甲骨文生产 compose 当前使用 `HEADLESS: "0"` |
+| `HEADLESS` | `1` | 默认无头，自动修补 headless 可检测特征（`TURNSTILE_HEADLESS_TELLS`，默认全开）并配合 GPU/WebGPU 指纹修补；设 `0` = 有头（容器内由 entrypoint 自动起 Xvfb） |
 | `AUTO_TIMEZONE` | `1` | 启动时按当前出口 IP（WARP / `DEFAULT_PROXY` / 直连）自动探测并设置浏览器时区；`DEVICE_TIMEZONE` 可固定覆盖 |
 | `WEBRTC_LEAK_PROTECTION` | `1` | 默认禁用非代理 UDP，防止 WebRTC 泄漏真实 IP |
 

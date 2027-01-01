@@ -93,6 +93,7 @@ RUN set -eux; \
     /app/usque --help >/dev/null
 
 ENV CHROME_BIN=/opt/chrome/chrome
+ENV HEADLESS=1
 ENV XVFB_SCREEN=1920x1080x24
 ENV NODE_ENV=production
 EXPOSE 3000

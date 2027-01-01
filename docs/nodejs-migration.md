@@ -639,3 +639,14 @@ CDP / Patchright 兼容性：
   - WAF 自定义域 `ts-a.kyuhou.org` / `ts-b.kyuhou.org` 也能在 4.9s / 7.4s 拿到 token（`/verify` 被 WAF 返回 HTML，未做 JSON 校验）。
 - 生产镜像已重建并替换（备份 tag `ghcr.io/kyuphoenix/cloudflare-solver:nodejs-chrome-20270101`），容器 `healthy`；`/health` capacity=8 available=8。
 - 结论：补齐 GPU/WebGPU 指纹后，**WARP 出口已能通过真实 Turnstile A/B 并拿到可验证 token**；此前 §10.3 的 WARP 全失败结论已被本版本覆盖。
+
+### 10.8 2027-01-01 默认启动模式改回 headless
+
+- 补齐 GPU/WebGPU 指纹后，headless 与 headed 都能通过真实 Turnstile；将默认启动模式改回 **headless**（`HEADLESS=1`）：
+  - `src/config.js` 默认 `headless=true`、`docker/entrypoint.sh` 默认 `HEADLESS=1`；
+  - Dockerfile 增加 `ENV HEADLESS=1`，容器默认无头启动；
+  - 生产 compose 不再覆盖为 `HEADLESS: "0"`，改用默认/`HEADLESS: "1"`；需要排障时可显式设 `HEADLESS=0`（entrypoint 自动起 Xvfb）。
+- 甲骨文临时容器 `HEADLESS=1` + `GPU_SPOOF=1` + `WARP=1`（出口 `104.28.205.111`）复测：
+  - dummy sitekey：`ready`，3.88s；
+  - site A 3/3、site B 3/3 全部 `ready`，耗时 4.79–7.30s；`/verify` 全部 `ok=true`，B 的 `actionMatch=true` / `cdataMatch=true`。
+  - 日志确认 `[entrypoint] headless 模式（HEADLESS=1）`、`Launching default: /opt/chrome/chrome (headless=true)`、headless UA 修补生效、点击兜底触发。
