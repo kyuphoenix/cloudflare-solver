@@ -2,18 +2,110 @@
 // 但很多反爬检测只检查 UNMASKED_VENDOR/RENDERER 是否包含 Intel/AMD/NVIDIA，
 // 以及 navigator.gpu.requestAdapter() 是否可用。这里在页面脚本执行前注入，
 // 只替换对外暴露的字符串/适配器信息，不改变真实渲染路径。
-export const DEFAULT_GPU_SPOOF = {
-  webglVendor: 'Google Inc. (Intel)',
-  webglRenderer:
-    'ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6 (Core Profile) Mesa 23.3.6)',
-  webgpuVendor: 'intel',
-  webgpuArchitecture: 'gen-9',
-  webgpuDevice: '0x5917',
-  webgpuDescription: 'Intel(R) UHD Graphics 620 (KBL GT2)',
-};
+export const GPU_PROFILES = [
+  {
+    id: 'intel-uhd-620',
+    name: 'Intel UHD Graphics 620 (KBL GT2)',
+    webglVendor: 'Google Inc. (Intel)',
+    webglRenderer:
+      'ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6 (Core Profile) Mesa 23.3.6)',
+    webgpuVendor: 'intel',
+    webgpuArchitecture: 'gen-9',
+    webgpuDevice: '0x5917',
+    webgpuDescription: 'Intel(R) UHD Graphics 620 (KBL GT2)',
+  },
+  {
+    id: 'intel-uhd-630',
+    name: 'Intel UHD Graphics 630 (CFL GT2)',
+    webglVendor: 'Google Inc. (Intel)',
+    webglRenderer:
+      'ANGLE (Intel, Mesa Intel(R) UHD Graphics 630 (CFL GT2), OpenGL 4.6 (Core Profile) Mesa 23.3.6)',
+    webgpuVendor: 'intel',
+    webgpuArchitecture: 'gen-9',
+    webgpuDevice: '0x3e92',
+    webgpuDescription: 'Intel(R) UHD Graphics 630 (CFL GT2)',
+  },
+  {
+    id: 'intel-iris-xe-tgl',
+    name: 'Intel Iris Xe Graphics (TGL GT2)',
+    webglVendor: 'Google Inc. (Intel)',
+    webglRenderer:
+      'ANGLE (Intel, Mesa Intel(R) Iris(R) Xe Graphics (TGL GT2), OpenGL 4.6 (Core Profile) Mesa 23.3.6)',
+    webgpuVendor: 'intel',
+    webgpuArchitecture: 'gen-12lp',
+    webgpuDevice: '0x9a49',
+    webgpuDescription: 'Intel(R) Iris(R) Xe Graphics (TGL GT2)',
+  },
+  {
+    id: 'intel-iris-xe-adl',
+    name: 'Intel Iris Xe Graphics (ADL GT2)',
+    webglVendor: 'Google Inc. (Intel)',
+    webglRenderer:
+      'ANGLE (Intel, Mesa Intel(R) Iris(R) Xe Graphics (ADL GT2), OpenGL 4.6 (Core Profile) Mesa 23.3.6)',
+    webgpuVendor: 'intel',
+    webgpuArchitecture: 'gen-12lp',
+    webgpuDevice: '0x46a6',
+    webgpuDescription: 'Intel(R) Iris(R) Xe Graphics (ADL GT2)',
+  },
+  {
+    id: 'amd-radeon-780m',
+    name: 'AMD Radeon 780M',
+    webglVendor: 'Google Inc. (AMD)',
+    webglRenderer:
+      'ANGLE (AMD, AMD Radeon 780M (radeonsi, gfx1103_r1, LLVM 15.0.7, DRM 3.54, 6.8.0-45-generic), OpenGL 4.6 (Core Profile) Mesa 24.0.9-0ubuntu0.1)',
+    webgpuVendor: 'amd',
+    webgpuArchitecture: 'rdna-3',
+    webgpuDevice: '0x15bf',
+    webgpuDescription: 'AMD Radeon 780M Graphics',
+  },
+  {
+    id: 'amd-radeon-renoir',
+    name: 'AMD Radeon Graphics (Renoir)',
+    webglVendor: 'Google Inc. (AMD)',
+    webglRenderer:
+      'ANGLE (AMD, AMD Radeon Graphics (radeonsi, renoir, LLVM 15.0.7, DRM 3.57, 6.8.0-51-generic), OpenGL 4.6 (Core Profile) Mesa 24.2.8-1ubuntu1~24.04.1)',
+    webgpuVendor: 'amd',
+    webgpuArchitecture: 'gcn-5',
+    webgpuDevice: '0x1636',
+    webgpuDescription: 'AMD Radeon Graphics',
+  },
+  {
+    id: 'nvidia-rtx-4060-laptop',
+    name: 'NVIDIA GeForce RTX 4060 Laptop GPU',
+    webglVendor: 'Google Inc. (NVIDIA)',
+    webglRenderer:
+      'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU/PCIe/SSE2, OpenGL 4.6.0 NVIDIA 550.107.02)',
+    webgpuVendor: 'nvidia',
+    webgpuArchitecture: 'ada',
+    webgpuDevice: '0x28e0',
+    webgpuDescription: 'NVIDIA GeForce RTX 4060 Laptop GPU',
+  },
+];
 
-export function buildGpuSpoofScript(overrides = {}) {
-  const info = { ...DEFAULT_GPU_SPOOF, ...overrides };
+export const DEFAULT_GPU_SPOOF = GPU_PROFILES[0];
+
+export function resolveGpuProfile(selector = 'random') {
+  const raw = String(selector || '').trim();
+  if (!raw || raw.toLowerCase() === 'random') {
+    return GPU_PROFILES[Math.floor(Math.random() * GPU_PROFILES.length)];
+  }
+  const found = GPU_PROFILES.find((profile) => profile.id.toLowerCase() === raw.toLowerCase());
+  if (!found) {
+    throw new Error(`Unknown GPU_PROFILE "${selector}". Available: ${GPU_PROFILES.map((p) => p.id).join(', ')}`);
+  }
+  return found;
+}
+
+export function buildGpuSpoofScript(profile = DEFAULT_GPU_SPOOF) {
+  const source = profile && typeof profile === 'object' ? profile : DEFAULT_GPU_SPOOF;
+  const info = {
+    webglVendor: source.webglVendor || DEFAULT_GPU_SPOOF.webglVendor,
+    webglRenderer: source.webglRenderer || DEFAULT_GPU_SPOOF.webglRenderer,
+    webgpuVendor: source.webgpuVendor || DEFAULT_GPU_SPOOF.webgpuVendor,
+    webgpuArchitecture: source.webgpuArchitecture || DEFAULT_GPU_SPOOF.webgpuArchitecture,
+    webgpuDevice: source.webgpuDevice || DEFAULT_GPU_SPOOF.webgpuDevice,
+    webgpuDescription: source.webgpuDescription || DEFAULT_GPU_SPOOF.webgpuDescription,
+  };
   const json = JSON.stringify(info);
   return `(() => {
   'use strict';

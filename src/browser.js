@@ -248,7 +248,7 @@ export class BrowserWorker {
     const options = buildContextOptions(this.config, browser, proxy);
     const context = await browser.newContext(options);
     if (this.config.gpuSpoof) {
-      await context.addInitScript(buildGpuSpoofScript());
+      await context.addInitScript(buildGpuSpoofScript(this.config.gpuProfile));
     }
     context.setDefaultTimeout(Math.max(1_000, this.config.defaultTimeoutMs));
     return context;

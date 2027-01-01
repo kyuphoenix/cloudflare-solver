@@ -1,4 +1,6 @@
 // 环境变量解析：默认值/边界与 Rust 版保持一致。
+import { resolveGpuProfile } from './gpu-spoof.js';
+
 const env = process.env;
 
 export function envStr(name, fallback = '') {
@@ -79,6 +81,8 @@ export function loadConfig() {
   const headlessScreen = sm ? { width: Number(sm[1]), height: Number(sm[2]) } : { width: 1920, height: 1080 };
 
   const turnstileUpdateIntervalMs = envInt('TURNSTILE_UPDATE_INTERVAL_MS', 6 * 60 * 60 * 1000);
+  const gpuSpoof = envBool('GPU_SPOOF', true);
+  const gpuProfile = gpuSpoof ? resolveGpuProfile(envNonEmpty('GPU_PROFILE') || 'random') : null;
   const explicitTimezone = envNonEmpty('DEVICE_TIMEZONE') || null;
   const autoTimezone = envBool('AUTO_TIMEZONE', true) && !explicitTimezone;
   const geoTimeoutMs = Math.min(30_000, Math.max(1_000, envInt('GEO_TIMEOUT_MS', 5_000)));
@@ -119,7 +123,8 @@ export function loadConfig() {
     timezoneExplicit: !!explicitTimezone,
     autoTimezone,
     webrtcLeakProtection: envBool('WEBRTC_LEAK_PROTECTION', true),
-    gpuSpoof: envBool('GPU_SPOOF', true),
+    gpuSpoof,
+    gpuProfile,
     turnstile: {
       navWaitMs: envInt('TURNSTILE_NAV_WAIT_MS', 0),
       autoClick: envBool('TURNSTILE_AUTO_CLICK', true),

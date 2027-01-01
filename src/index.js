@@ -13,6 +13,9 @@ async function main() {
   const config = loadConfig();
   const logger = makeLogger(config.debug);
   installSignalHandlers(logger);
+  if (config.gpuSpoof && config.gpuProfile) {
+    logger.info(`[GPU] 使用 GPU 指纹配置：${config.gpuProfile.id}（${config.gpuProfile.name}）`);
+  }
 
   let defaultProxy = null;
   if (config.defaultProxyRaw) {

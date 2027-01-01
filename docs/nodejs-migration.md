@@ -650,3 +650,23 @@ CDP / Patchright 兼容性：
   - dummy sitekey：`ready`，3.88s；
   - site A 3/3、site B 3/3 全部 `ready`，耗时 4.79–7.30s；`/verify` 全部 `ok=true`，B 的 `actionMatch=true` / `cdataMatch=true`。
   - 日志确认 `[entrypoint] headless 模式（HEADLESS=1）`、`Launching default: /opt/chrome/chrome (headless=true)`、headless UA 修补生效、点击兜底触发。
+
+### 10.9 2027-01-01 多套 GPU 配置与启动随机选择
+
+- `src/gpu-spoof.js` 新增 GPU 配置列表 `GPU_PROFILES`，启动时由 `GPU_PROFILE` 选择（默认 `random`）：
+  - `random`：每次服务启动随机选一套，并在启动日志打印 `[GPU] 使用 GPU 指纹配置：<id>（<name>）`；
+  - 固定 id：`intel-uhd-620`、`intel-uhd-630`、`intel-iris-xe-tgl`、`intel-iris-xe-adl`、`amd-radeon-780m`、`amd-radeon-renoir`、`nvidia-rtx-4060-laptop`。
+- 候选逐套测试（官方 Chrome arm64 + `HEADLESS=1` + `WARP=1`，每套测 site A + site B，全部经 `/verify` 校验）：
+
+| GPU 配置 id | WebGL vendor / renderer | WebGPU vendor | Turnstile A + B 结果 |
+| --- | --- | --- | --- |
+| `intel-uhd-620` | Google Inc. (Intel) / UHD 620 (KBL GT2) | intel | ✅ A ok / B ok |
+| `intel-uhd-630` | Google Inc. (Intel) / UHD 630 (CFL GT2) | intel | ✅ A ok / B ok |
+| `intel-iris-xe-tgl` | Google Inc. (Intel) / Iris Xe (TGL GT2) | intel | ✅ 首轮 A 超时（偶发）；重试 A 2/2 + B 1/1 通过 |
+| `intel-iris-xe-adl` | Google Inc. (Intel) / Iris Xe (ADL GT2) | intel | ✅ A ok / B ok |
+| `amd-radeon-780m` | Google Inc. (AMD) / Radeon 780M | amd | ✅ A ok / B ok |
+| `amd-radeon-renoir` | Google Inc. (AMD) / Radeon Graphics (Renoir) | amd | ✅ A ok / B ok |
+| `nvidia-rtx-4060-laptop` | Google Inc. (NVIDIA) / RTX 4060 Laptop | nvidia | ✅ A ok / B ok |
+
+- 7 套均通过 Turnstile，已全部加入 `GPU_PROFILES` 列表；`GPU_PROFILE=random` 启动测试随机选中 `intel-iris-xe-tgl`，A/B 均通过并校验 `ok=true`（B `actionMatch=true` / `cdataMatch=true`）。
+- 启动随机选择发生在 `loadConfig()`，同一进程内所有浏览器 context 共用同一套配置。

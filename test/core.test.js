@@ -13,7 +13,7 @@ import { makeLogger } from '../src/logger.js';
 import { parseTells } from '../src/config.js';
 import { buildLaunchArgs, buildContextOptions } from '../src/browser.js';
 import { detectTimezone, extractTimezoneFromGeo, isValidTimezone } from '../src/geo.js';
-import { buildGpuSpoofScript, DEFAULT_GPU_SPOOF } from '../src/gpu-spoof.js';
+import { buildGpuSpoofScript, DEFAULT_GPU_SPOOF, GPU_PROFILES, resolveGpuProfile } from '../src/gpu-spoof.js';
 
 test('GPU spoof script carries realistic integrated GPU values', () => {
   const script = buildGpuSpoofScript();
@@ -24,6 +24,22 @@ test('GPU spoof script carries realistic integrated GPU values', () => {
   assert.ok(script.includes(DEFAULT_GPU_SPOOF.webglRenderer));
   assert.equal(DEFAULT_GPU_SPOOF.webgpuVendor, 'intel');
   assert.match(script, /function getParameter\(\) \{ \[native code\] \}/);
+});
+
+test('GPU profiles support fixed and random startup selection', () => {
+  assert.ok(GPU_PROFILES.length >= 5);
+  const ids = new Set(GPU_PROFILES.map((p) => p.id));
+  assert.equal(ids.size, GPU_PROFILES.length);
+  for (const p of GPU_PROFILES) {
+    assert.ok(p.webglVendor && p.webglRenderer && p.webgpuVendor && p.webgpuArchitecture);
+    const script = buildGpuSpoofScript(p);
+    assert.ok(script.includes(p.webglRenderer));
+    assert.ok(script.includes(p.webgpuVendor));
+  }
+  assert.equal(resolveGpuProfile('amd-radeon-780m').id, 'amd-radeon-780m');
+  assert.equal(resolveGpuProfile('INTEL-IRIS-XE-TGL').id, 'intel-iris-xe-tgl');
+  assert.ok(GPU_PROFILES.includes(resolveGpuProfile('random')));
+  assert.throws(() => resolveGpuProfile('not-a-profile'), /Unknown GPU_PROFILE/);
 });
 
 test('proxy parsing and identity', () => {

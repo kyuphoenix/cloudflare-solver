@@ -85,7 +85,8 @@
 | `TURNSTILE_WINDOW` | `1380x1000` | 窗口尺寸（`宽x高`）。极简旗标集下会显式传 `--window-size` 把窗口固定住：不传时 Chrome 用显示服务器的默认大小，每次 resize 都会让 Turnstile 挂件重新初始化。设了 `TURNSTILE_FULL_FLAGS=1` 时不生效 |
 | `TURNSTILE_EXTRA_FLAGS` | `0` | 置 1 追加一组旧的「标配」旗标（`--disable-blink-features=AutomationControlled`、`--ignore-certificate-errors`、`--hide-scrollbars`、`--enforce-webrtc-ip-permission-check` 等）。默认不追加 —— 实测加了反而拿不到 token；要走自签证书的 MITM 代理时才需要 |
 | `WEBRTC_LEAK_PROTECTION` | `1` | 默认给 Chrome 加 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `--webrtc-ip-handling-policy=disable_non_proxied_udp`，阻止通过代理时 WebRTC 泄漏真实 IP。Chrome 159 实测只加前者仍会泄漏 `srflx`，必须两者同时加；设为 `0` 可关闭 |
-| `GPU_SPOOF` | `1` | 默认在每个页面注入 GPU 指纹修补：WebGL `UNMASKED_VENDOR_WEBGL` → `Google Inc. (Intel)`，`UNMASKED_RENDERER_WEBGL` → `ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6 (Core Profile) Mesa 23.3.6)`，并保留 `getParameter` 的 native `toString`；同时让 `navigator.gpu.requestAdapter()` 返回 `vendor=intel` 的适配器。设为 `0` 关闭 |
+| `GPU_SPOOF` | `1` | 默认在每个页面注入 GPU 指纹修补：WebGL `UNMASKED_VENDOR_WEBGL` / `UNMASKED_RENDERER_WEBGL` 与 WebGPU adapter info 使用选择的配置，并保留 `getParameter` 的 native `toString`。设为 `0` 关闭 |
+| `GPU_PROFILE` | `random` | 启动时选择的 GPU 配置：`random` = 每次服务启动从通过 Turnstile 的列表随机选一套（启动日志 `[GPU] 使用 GPU 指纹配置：...`）；也可固定 id：`intel-uhd-620` / `intel-uhd-630` / `intel-iris-xe-tgl` / `intel-iris-xe-adl` / `amd-radeon-780m` / `amd-radeon-renoir` / `nvidia-rtx-4060-laptop` |
 | `TURNSTILE_FETCH_ALL` | 桩模式 `1` / IUAM 模式 `0` | Fetch 拦截范围（调试用）：`1` = 拦所有请求 |
 
 ## Turnstile（打桩）
