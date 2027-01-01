@@ -1,8 +1,9 @@
 # Multi-arch image: amd64 (default), arm64 (Raspberry Pi 4/5, Apple Silicon, Ampere, NAS)
 # and armv7 where Debian still ships chromium.
 #
-# Node.js + Patchright runtime. The browser is Chrome for Testing (or Debian chromium
-# on architectures Chromium for Testing does not publish).
+# Node.js + Patchright runtime. The browser is official Google Chrome (amd64/arm64,
+# branded Google Chrome in navigator.userAgentData) or Debian chromium fallback
+# on architectures without an official Chrome build.
 #
 # Build for the local arch:        docker build -t cloudflare-solver .
 # Build an arm64 image from x86:   docker buildx build --platform linux/arm64 -t cloudflare-solver .
@@ -20,55 +21,46 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libcairo2 libasound2 libxshmfence1 libx11-xcb1 libxkbcommon0 \
     xvfb libx11-6 libxext6 libxrender1 libxtst6 libxi6 libxss1 libxcursor1 libxinerama1 \
     libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri \
+    libgtk-3-0 libvulkan1 libxcb1 libglib2.0-0 libcurl4 libudev1 xdg-utils \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Chrome for Testing only publishes chrome-linux64 (x64) and chrome-linux-arm64.
-# Anything else falls back to the distro chromium package.
+# Use the official branded Google Chrome packages for amd64/arm64 instead of
+# Chrome for Testing / Chromium so navigator.userAgentData reports Google Chrome.
+# Anything else (e.g. armv7) falls back to the distro chromium package.
 RUN set -eux; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     case "$arch" in \
-      amd64) cft_platform=linux64 ;; \
-      arm64) cft_platform=linux-arm64 ;; \
-      *)     cft_platform="" ;; \
+      amd64) chrome_url=https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb ;; \
+      arm64) chrome_url=https://dl.google.com/linux/direct/google-chrome-stable_current_arm64.deb ;; \
+      *)     chrome_url="" ;; \
     esac; \
-    if [ -n "$cft_platform" ]; then \
-      url="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
-        https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json \
-        | grep -o "https://storage\.googleapis\.com/chrome-for-testing-public/[^\"]*/${cft_platform}/chrome-${cft_platform}\.zip" \
-        | head -n1 || true)"; \
-      echo "==> Chrome for Testing (${arch}): ${url:-no build published}"; \
-      if [ -n "$url" ]; then \
-        if curl -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
-             -o /tmp/chrome.zip "$url" \
-           && mkdir -p /tmp/chrome-dl \
-           && unzip -q /tmp/chrome.zip -d /tmp/chrome-dl; then \
-          rm -f /tmp/chrome.zip; \
-          bin="$(find /tmp/chrome-dl -maxdepth 2 -type f -name chrome | head -n1)"; \
-          if [ -n "$bin" ]; then mv "$(dirname "$bin")" /opt/chrome; fi; \
-          rm -rf /tmp/chrome-dl; \
-        else \
-          echo "warning: Chrome for Testing 下载失败，改用 Debian chromium" >&2; \
-          rm -f /tmp/chrome.zip; rm -rf /tmp/chrome-dl; \
-        fi; \
-      fi; \
+    if [ -n "$chrome_url" ]; then \
+      echo "==> Official Google Chrome (${arch}): ${chrome_url}"; \
+      curl -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
+        -o /tmp/google-chrome.deb "$chrome_url"; \
+      apt-get update; \
+      apt-get install -y --no-install-recommends /tmp/google-chrome.deb; \
+      rm -f /tmp/google-chrome.deb; \
+      rm -rf /var/lib/apt/lists/*; \
     fi; \
-    if [ ! -x /opt/chrome/chrome ]; then \
-      echo "==> No Chrome for Testing build for '${arch}', falling back to Debian chromium"; \
+    if [ ! -x /opt/google/chrome/chrome ]; then \
+      echo "==> No official Google Chrome build for '${arch}', falling back to Debian chromium"; \
       apt-get update; \
       apt-get install -y --no-install-recommends chromium; \
       rm -rf /var/lib/apt/lists/*; \
-      mkdir -p /opt/chrome; \
+      mkdir -p /opt/google/chrome; \
       real="$(readlink -f "$(command -v chromium || command -v chromium-browser)")"; \
-      ln -sfn "$real" /opt/chrome/chrome; \
+      ln -sfn "$real" /opt/google/chrome/chrome; \
     fi; \
-    ln -sfn /opt/chrome/chrome /usr/local/bin/chrome; \
-    if [ -d /opt/chrome/locales ]; then \
-      find /opt/chrome/locales -type f ! -name 'en-US.pak' ! -name 'en-GB.pak' -delete; \
+    mkdir -p /opt/chrome; \
+    ln -sfn /opt/google/chrome/chrome /opt/chrome/chrome; \
+    ln -sfn /opt/google/chrome/chrome /usr/local/bin/chrome; \
+    if [ -d /opt/google/chrome/locales ]; then \
+      find /opt/google/chrome/locales -type f ! -name 'en-US.pak' ! -name 'en-GB.pak' -delete; \
     fi; \
-    rm -rf /opt/chrome/WidevineCdm; \
-    magic="$(od -An -t x1 -N 4 /opt/chrome/chrome | tr -d ' \n')"; \
+    magic="$(od -An -t x1 -N 4 /opt/google/chrome/chrome | tr -d ' \n')"; \
     test "$magic" = "7f454c46"; \
     /usr/local/bin/chrome --version || echo "warning: chrome --version failed (arch check passed)" >&2
 

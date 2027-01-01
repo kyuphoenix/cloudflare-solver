@@ -415,7 +415,7 @@ Node.js + Patchright 版映射：
 
 Rust 现状：
 
-- `Dockerfile`：debian bookworm-slim 多阶段构建；运行层安装 Chrome for Testing（按 TARGETARCH 下载 amd64/arm64，armv7 回退 Debian chromium）与 Mesa/LLVM/ICU 等依赖；内置 usque；`EXPOSE 3000`；`HEALTHCHECK` 访问 `/health`；默认 `CHROME_BIN=/opt/chrome/chrome`；ENTRYPOINT `/app/entrypoint.sh`。
+- `Dockerfile`：debian bookworm-slim 多阶段构建；运行层安装官方 Google Chrome（amd64/arm64 下载 google-chrome-stable，armv7 回退 Debian chromium）与 Mesa/LLVM/ICU 等依赖；内置 usque；`EXPOSE 3000`；`HEALTHCHECK` 访问 `/health`；默认 `CHROME_BIN=/opt/chrome/chrome`（指向 `/opt/google/chrome/chrome`）；ENTRYPOINT `/app/entrypoint.sh`。
 - `docker/entrypoint.sh`：`HEADLESS=1` 直接运行；`HEADLESS=0` 启动 Xvfb（清理残留锁）再运行。
 - `docker-compose.example.yml`：镜像 `ghcr.io/kyuphoenix/cloudflare-solver:latest`，`env_file: .env`，端口 `3000:3000`，`init: true`，`shm_size: 1gb`，`restart: unless-stopped`；`.env.example` 列出全部变量（含 WARP 默认开启注释）。
 - `.github/workflows/docker.yml`：手动 `workflow_dispatch`，构建 linux/amd64+arm64 并推 GHCR；`latest` 仅默认分支打，附加 `sha-<commit>` 和自定义 tag。
@@ -606,3 +606,14 @@ CDP / Patchright 兼容性：
 - `RTCPeerConnection` STUN 探针：候选数为 0。
 - CreepJS：Lies = 0；WebRTC host/STUN 均 blocked；时区 `America/Phoenix` / Mountain Standard Time；Headless 区块仍显示 `chromium: true`、`44% like headless`、`0% headless`、`0% stealth`（无实际 HeadlessChrome UA/webdriver）。
 - 生产部署：甲骨文 `cloudflare-solver` 重建后健康；日志显示 `[entrypoint] headed 模式，已启动 Xvfb`、`[Timezone] 根据当前出口 IP 自动设置时区：America/Phoenix`、`[Browser] Launching ... (headless=false)`，Chrome 进程参数包含两项 WebRTC 防泄漏旗标。
+
+### 10.6 2027-01-01 官方 Google Chrome arm64 替换与 Web Scraper Bot Check
+
+- 原镜像使用 Chrome for Testing arm64：Web Scraper Bot Check 的 `Popular Browser` 报 `Detected chromium browser`（`navigator.userAgentData.brands` 缺少 `Google Chrome` brand），总计 `Failed! (6 failed)`。
+- 将 Dockerfile 改为安装官方 Google Chrome stable（amd64/arm64 官方 .deb；armv7 仍回退 Debian chromium），并补齐 `libgtk-3-0 libvulkan1 libxcb1 libglib2.0-0 libcurl4 libudev1 xdg-utils` 依赖；`/opt/chrome/chrome` 指向 `/opt/google/chrome/chrome`。
+- 官方 Chrome arm64 版本：`159.0.8154.112`；`navigator.userAgentData.brands` 现为 `Google Chrome 159` / `Chromium 159` / `Not/A)Brand 8`；`fullVersionList` 含 `Google Chrome 159.0.8154.112`。
+- Web Scraper Bot Check（WARP + `HEADLESS=0` + timezone America/Phoenix）：
+  - `Popular Browser`：✅ `chrome`（由 fail 变 success）
+  - `CDP detection with a click within cross domain iframe and screenX, screenY check`：✅ success；`page.mouse` 与 frame locator 点击均回传 `screenY≈497/498 (>100)`，未直接识别 Patchright/CDP
+  - 整体：`Failed! (5 failed)`，剩余失败为 HTTP3（WARP 代理 HTTP/2）、OS Platform（Linux x86_64）、GPU vendor/renderer（Mesa llvmpipe 软件渲染）、WebGPU unavailable
+- 生产镜像已重建并替换为官方 Chrome arm64 镜像，容器健康，启动日志仍为 Xvfb 有头 + 自动时区 America/Phoenix + 两项 WebRTC 防泄漏旗标。
