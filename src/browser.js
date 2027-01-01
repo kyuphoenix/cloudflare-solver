@@ -79,6 +79,12 @@ export function buildLaunchArgs(config) {
       '--ignore-certificate-errors',
       '--hide-scrollbars',
       '--disable-notifications',
+    );
+  }
+  if (config.webrtcLeakProtection !== false) {
+    // Chrome 159 只设 force-webrtc-ip-handling-policy 仍会泄漏 srflx；
+    // 必须同时下发 webrtc-ip-handling-policy。
+    args.push(
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
       '--webrtc-ip-handling-policy=disable_non_proxied_udp',
     );
@@ -152,7 +158,9 @@ export function buildContextOptions(config, browser, proxy) {
     };
   }
   if (wantEmu(config, 'locale')) options.locale = 'en-US';
-  if (wantEmu(config, 'tz')) options.timezoneId = config.timezone;
+  if (config.timezone && (config.autoTimezone || config.timezoneExplicit || wantEmu(config, 'tz'))) {
+    options.timezoneId = config.timezone;
+  }
   if (wantEmu(config, 'media')) options.colorScheme = 'dark';
   if (wantEmu(config, 'touch')) options.hasTouch = profile.mobile;
   if (wantEmu(config, 'metrics')) {

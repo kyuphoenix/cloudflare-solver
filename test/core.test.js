@@ -11,7 +11,8 @@ import { createHttpServer } from '../src/http-server.js';
 import { TaskStore } from '../src/tasks.js';
 import { makeLogger } from '../src/logger.js';
 import { parseTells } from '../src/config.js';
-import { buildLaunchArgs } from '../src/browser.js';
+import { buildLaunchArgs, buildContextOptions } from '../src/browser.js';
+import { detectTimezone, extractTimezoneFromGeo, isValidTimezone } from '../src/geo.js';
 
 test('proxy parsing and identity', () => {
   assert.deepEqual(parseProxyString('http://user:pass@host:8080'), {
@@ -210,9 +211,60 @@ test('headless tells parsing and launch args', () => {
   const args = buildLaunchArgs(base);
   assert.ok(args.includes('--screen-info={1920x1080}'));
   assert.ok(args.includes('--blink-settings=primaryPointerType=4,primaryHoverType=2,availablePointerTypes=4,availableHoverTypes=2'));
+  assert.ok(args.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
+  assert.ok(args.includes('--webrtc-ip-handling-policy=disable_non_proxied_udp'));
+  const noWrtc = buildLaunchArgs({ ...base, webrtcLeakProtection: false });
+  assert.ok(!noWrtc.some((a) => a.startsWith('--force-webrtc-ip-handling-policy=')));
+  assert.ok(!noWrtc.some((a) => a.startsWith('--webrtc-ip-handling-policy=')));
   const noPointer = buildLaunchArgs({ ...base, tells: { ...base.tells, pointer: false } });
   assert.ok(!noPointer.some((a) => a.startsWith('--blink-settings=')));
   const headed = buildLaunchArgs({ ...base, headless: false });
   assert.ok(!headed.includes('--screen-info={1920x1080}'));
   assert.ok(!headed.some((a) => a.startsWith('--blink-settings=')));
+});
+
+test('timezone extraction and proxy geo lookup', async () => {
+  assert.equal(isValidTimezone('America/Phoenix'), true);
+  assert.equal(isValidTimezone('Not/AZone'), false);
+  assert.equal(extractTimezoneFromGeo({ timezone: 'America/Phoenix' }), 'America/Phoenix');
+  assert.equal(extractTimezoneFromGeo({ timezone: { id: 'Europe/London' } }), 'Europe/London');
+  assert.equal(extractTimezoneFromGeo({}), null);
+
+  const calls = [];
+  const result = await detectTimezone({
+    timeoutMs: 500,
+    fetchText: async (_proxy, url) => {
+      calls.push(url);
+      if (url.includes('ipinfo')) throw new Error('blocked');
+      return JSON.stringify({ ip: '1.2.3.4', timezone: { id: 'Europe/London' } });
+    },
+  });
+  assert.equal(result.timezone, 'Europe/London');
+  assert.equal(result.provider, 'ipwho');
+  assert.equal(result.exitIp, '1.2.3.4');
+  assert.equal(calls.length, 2);
+
+  const failed = await detectTimezone({ timeoutMs: 500, fetchText: async () => 'not-json' });
+  assert.equal(failed, null);
+});
+
+test('context applies resolved timezone while keeping other emulation off', () => {
+  const config = {
+    deviceProfile: 'desktop',
+    noEmu: new Set(['all']),
+    autoTimezone: true,
+    timezone: 'America/Phoenix',
+    timezoneExplicit: false,
+    webrtcLeakProtection: true,
+  };
+  const browser = { version: () => 'Chrome/159.0.0.0' };
+  const opts = buildContextOptions(config, browser);
+  assert.equal(opts.timezoneId, 'America/Phoenix');
+  assert.equal(opts.locale, undefined);
+  assert.equal(opts.userAgent, undefined);
+
+  const fixed = buildContextOptions({ ...config, autoTimezone: false, timezoneExplicit: true, timezone: 'Asia/Kolkata' }, browser);
+  assert.equal(fixed.timezoneId, 'Asia/Kolkata');
+  const noAuto = buildContextOptions({ ...config, autoTimezone: false, timezone: 'Asia/Kolkata' }, browser);
+  assert.equal(noAuto.timezoneId, undefined);
 });

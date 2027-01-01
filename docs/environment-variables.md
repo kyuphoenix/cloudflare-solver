@@ -65,11 +65,13 @@
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `HEADLESS` | `1`（无头） | 默认 = 无头，会自动带上 `TURNSTILE_HEADLESS_TELLS` 的修补（不修补时会被 Turnstile 识别，根因是 UA 里的 `HeadlessChrome`），修补后实测与有头等价（WSL 72/72，§22；Oracle 生产 headed 62/62 vs headless 62/62，§23）。`0` = 有头，容器内由 entrypoint 自动起 Xvfb。也接受小写的 `headless` |
+| `HEADLESS` | `1`（无头；甲骨文生产 compose 使用 `0`） | 默认 = 无头，会自动带上 `TURNSTILE_HEADLESS_TELLS` 的修补（不修补时会被 Turnstile 识别，根因是 UA 里的 `HeadlessChrome`），修补后实测与有头等价（WSL 72/72，§22；Oracle 生产 headed 62/62 vs headless 62/62，§23）。`0` = 有头，容器内由 entrypoint 自动起 Xvfb。也接受小写的 `headless`。当前生产 compose 显式设 `HEADLESS: "0"`（Xvfb 有头）以降低 headless 倾向信号 |
 | `TURNSTILE_HEADLESS_TELLS` | 全开 | 仅 `HEADLESS=1` 时生效。headless 痕迹修补的分量：`ua`（UA 里的 `HeadlessChrome` → `Chrome`，落在启动参数上）/ `screen`（虚拟屏幕，见 `HEADLESS_SCREEN`）/ `pointer`（`(pointer: fine)`、`(hover: hover)`）/ `scrollbars`（保留滚动条）/ `audio`（不静音）。`0` = 全关，即原始 headless（过不了，只留作对照）；也可以逗号列表只开几项做单变量实验 |
 | `HEADLESS_SCREEN` | `1920x1080` | 仅 headless：虚拟屏幕尺寸（`宽x高`）。headless 自带的屏幕固定是 800x600；有头时屏幕尺寸来自显示服务器 |
 | `CHROME_BIN` | 自动查找 | 浏览器可执行文件。镜像内置 `/opt/chrome/chrome`；只有自挂别的 Chrome/Chromium 才需要覆盖。别名 `CHROME_PATH` |
-| `DEVICE_TIMEZONE` | `Asia/Kolkata` | 浏览器时区（指纹的一部分） |
+| `AUTO_TIMEZONE` | `1` | 启动时通过当前默认出口（WARP 优先，其次 `DEFAULT_PROXY` / 直连）查询出口 IP 的 IANA 时区，并写入浏览器 context 的 `timezoneId`。默认开启；设为 `0` 关闭自动探测（回到旧固定值）。自带 `proxy` 的任务如需匹配对应地区，请设 `DEVICE_TIMEZONE` 或等待后续按代理探测 |
+| `GEO_TIMEOUT_MS` | `5000` | 自动时区查询每个 provider 的超时，clamp 1000..30000；失败依次尝试 `ipinfo.io` / `ipwho.is` / `ipapi.co`，全部失败则不覆盖浏览器原生时区并 warn |
+| `DEVICE_TIMEZONE` | 未设置（自动探测） | 固定浏览器时区（IANA，如 `America/Phoenix`）；设置后跳过 `AUTO_TIMEZONE` 自动探测，并即使 `TURNSTILE_NO_EMU=all` 也会应用到 context |
 | `XVFB_SCREEN` | `1920x1080x24` | 仅容器且 `HEADLESS=0`（有头）：entrypoint 起的虚拟屏幕尺寸，**必须不小于 `TURNSTILE_WINDOW`** |
 
 ### 指纹与旗标
@@ -81,7 +83,8 @@
 | `TURNSTILE_MINIMAL_FLAGS` | 关 | 极简旗标集本来就是默认，平时不用设。只有同时设了 `TURNSTILE_FULL_FLAGS=1` 时才有意义：再设本项（`=1`）就把旗标拉回极简集，留作单变量对照 |
 | `TURNSTILE_FULL_FLAGS` | `0` | 置 1 改用「业界标配」的完整旗标集（关 GPU、关站点隔离等）。实测净负面：完整旗标集会让 Turnstile 从「静默签 token」变成「要求交互」 |
 | `TURNSTILE_WINDOW` | `1380x1000` | 窗口尺寸（`宽x高`）。极简旗标集下会显式传 `--window-size` 把窗口固定住：不传时 Chrome 用显示服务器的默认大小，每次 resize 都会让 Turnstile 挂件重新初始化。设了 `TURNSTILE_FULL_FLAGS=1` 时不生效 |
-| `TURNSTILE_EXTRA_FLAGS` | `0` | 置 1 追加一组旧的「标配」旗标（`--disable-blink-features=AutomationControlled`、`--ignore-certificate-errors`、`--hide-scrollbars`、WebRTC 策略等）。默认不追加 —— 实测加了反而拿不到 token；要走自签证书的 MITM 代理时才需要 |
+| `TURNSTILE_EXTRA_FLAGS` | `0` | 置 1 追加一组旧的「标配」旗标（`--disable-blink-features=AutomationControlled`、`--ignore-certificate-errors`、`--hide-scrollbars`、`--enforce-webrtc-ip-permission-check` 等）。默认不追加 —— 实测加了反而拿不到 token；要走自签证书的 MITM 代理时才需要 |
+| `WEBRTC_LEAK_PROTECTION` | `1` | 默认给 Chrome 加 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `--webrtc-ip-handling-policy=disable_non_proxied_udp`，阻止通过代理时 WebRTC 泄漏真实 IP。Chrome 159 实测只加前者仍会泄漏 `srflx`，必须两者同时加；设为 `0` 可关闭 |
 | `TURNSTILE_FETCH_ALL` | 桩模式 `1` / IUAM 模式 `0` | Fetch 拦截范围（调试用）：`1` = 拦所有请求 |
 
 ## Turnstile（打桩）

@@ -275,15 +275,32 @@ function connectToProxy(proxy, timeoutMs, insecure) {
   });
 }
 
-function tlsWrap(socket, host) {
+function tlsWrap(socket, host, timeoutMs = 10_000) {
   return new Promise((resolve, reject) => {
     const tlsSocket = tls.connect({
       socket,
       servername: net.isIP(host) ? undefined : host,
       rejectUnauthorized: true,
     });
-    tlsSocket.once('secureConnect', () => resolve(tlsSocket));
-    tlsSocket.once('error', (err) => reject(err));
+    let done = false;
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      tlsSocket.removeListener('secureConnect', onSecure);
+      tlsSocket.removeListener('error', onError);
+      if (err) {
+        try { tlsSocket.destroy(); } catch {}
+        reject(err);
+      } else {
+        resolve(tlsSocket);
+      }
+    };
+    const onSecure = () => finish();
+    const onError = (err) => finish(err);
+    const timer = setTimeout(() => finish(new Error('tls handshake timeout')), Math.max(1, timeoutMs));
+    tlsSocket.once('secureConnect', onSecure);
+    tlsSocket.once('error', onError);
   });
 }
 
@@ -371,5 +388,74 @@ export async function probeProxy(proxy, timeoutMs = 5000, insecure = false) {
   } catch (err) {
     try { socket?.destroy(); } catch {}
     return { ok: false, detail: err.message };
+  }
+}
+
+function decodeChunkedBody(body) {
+  let rest = body;
+  const chunks = [];
+  while (rest.length) {
+    const lineEnd = rest.indexOf('\r\n');
+    if (lineEnd < 0) throw new Error('invalid chunked response');
+    const size = Number.parseInt(rest.slice(0, lineEnd).split(';')[0].trim(), 16);
+    if (!Number.isFinite(size) || size < 0) throw new Error('invalid chunk size');
+    rest = rest.slice(lineEnd + 2);
+    if (size === 0) break;
+    if (rest.length < size + 2) throw new Error('truncated chunked response');
+    chunks.push(rest.slice(0, size));
+    rest = rest.slice(size + 2);
+  }
+  return chunks.join('');
+}
+
+/**
+ * 通过指定代理（或直连）获取文本响应；用于启动时查询出口 IP 的时区信息。
+ * 仅支持 HTTP/HTTPS URL；HTTPS 目标会做端到端 TLS 校验。
+ */
+export async function fetchTextViaProxy(proxy, url, timeoutMs = 5000, insecure = false) {
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`unsupported url protocol: ${parsed.protocol}`);
+  }
+  const timeout = Math.max(500, timeoutMs);
+  if (!proxy) {
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(timeout),
+      headers: { Accept: 'application/json', 'User-Agent': 'cloudflare-solver' },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.text();
+  }
+  const targetPort = Number(parsed.port) || (parsed.protocol === 'https:' ? 443 : 80);
+  const targetHost = parsed.hostname;
+  let socket;
+  let io;
+  try {
+    socket = await connectToProxy(proxy, timeout, insecure);
+    if (proxy.scheme === 'socks4' || proxy.scheme === 'socks5') {
+      await socksHandshake(socket, proxy, targetHost, targetPort, timeout);
+    } else {
+      await httpConnectViaSocket(socket, targetHost, targetPort, proxy, timeout);
+    }
+    io = parsed.protocol === 'https:' ? await tlsWrap(socket, targetHost, timeout) : socket;
+    io.setTimeout?.(timeout);
+    const req = `GET ${parsed.pathname || '/'}${parsed.search || ''} HTTP/1.1\r\nHost: ${parsed.host}\r\nAccept: application/json\r\nUser-Agent: cloudflare-solver\r\nConnection: close\r\n\r\n`;
+    io.write(req);
+    const buf = await readAllWithTimeout(io, timeout);
+    const text = buf.toString('utf8');
+    const idx = text.indexOf('\r\n\r\n');
+    if (idx < 0) throw new Error('invalid HTTP response');
+    const head = text.slice(0, idx);
+    const m = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(head);
+    if (!m || Number(m[1]) < 200 || Number(m[1]) >= 300) {
+      throw new Error(`HTTP ${m ? m[1] : '?'}`);
+    }
+    const body = text.slice(idx + 4);
+    return /transfer-encoding:\s*chunked/i.test(head) ? decodeChunkedBody(body) : body;
+  } finally {
+    try { io?.destroy(); } catch {}
+    if (io !== socket) {
+      try { socket?.destroy(); } catch {}
+    }
   }
 }

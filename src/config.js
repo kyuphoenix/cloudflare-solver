@@ -79,6 +79,9 @@ export function loadConfig() {
   const headlessScreen = sm ? { width: Number(sm[1]), height: Number(sm[2]) } : { width: 1920, height: 1080 };
 
   const turnstileUpdateIntervalMs = envInt('TURNSTILE_UPDATE_INTERVAL_MS', 6 * 60 * 60 * 1000);
+  const explicitTimezone = envNonEmpty('DEVICE_TIMEZONE') || null;
+  const autoTimezone = envBool('AUTO_TIMEZONE', true) && !explicitTimezone;
+  const geoTimeoutMs = Math.min(30_000, Math.max(1_000, envInt('GEO_TIMEOUT_MS', 5_000)));
 
   return {
     port: envInt('PORT', 3000),
@@ -92,6 +95,7 @@ export function loadConfig() {
     defaultTimeoutMs: envInt('timeOut', 29_000),
     proxyProbeTimeoutMs: Math.min(30_000, Math.max(1_000, envInt('PROXY_PROBE_TIMEOUT_MS', 5_000))),
     ipFetchTimeoutMs: envInt('IP_FETCH_TIMEOUT_MS', 2_500),
+    geoTimeoutMs,
     defaultProxyRaw: envStr('DEFAULT_PROXY', '').trim(),
     proxyTlsInsecure: envBool('PROXY_TLS_INSECURE', false),
     warpEnabled: envBool('WARP', false) || envBool('WARP_EXIT', false),
@@ -111,7 +115,10 @@ export function loadConfig() {
     extraFlags: envBool('TURNSTILE_EXTRA_FLAGS', false),
     deviceProfile: (env.TURNSTILE_DEVICE_PROFILE || 'desktop').trim().toLowerCase() === 'mobile' ? 'mobile' : 'desktop',
     noEmu: parseNoEmu(env.TURNSTILE_NO_EMU),
-    timezone: envNonEmpty('DEVICE_TIMEZONE') || 'Asia/Kolkata',
+    timezone: explicitTimezone || (autoTimezone ? null : 'Asia/Kolkata'),
+    timezoneExplicit: !!explicitTimezone,
+    autoTimezone,
+    webrtcLeakProtection: envBool('WEBRTC_LEAK_PROTECTION', true),
     turnstile: {
       navWaitMs: envInt('TURNSTILE_NAV_WAIT_MS', 0),
       autoClick: envBool('TURNSTILE_AUTO_CLICK', true),

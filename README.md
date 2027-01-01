@@ -92,7 +92,9 @@ reCAPTCHA 按 key 的类型选端点：经典版 key 用 `/recaptcha_v3`，Enter
 | `timeOut` | `29000` | 默认失败时间（毫秒），即 29 s；请求里的 `timeout`（秒）可以覆盖 |
 | `DEFAULT_PROXY` | 空 | 默认出口代理（`http/https/socks4/socks5`，可带 `user:pass@`） |
 | `WARP` | **`1`（默认启用）** | 无自带代理的请求统一走内置 WARP 出口；设 `0` 关闭，回到直连 / `DEFAULT_PROXY` |
-| `HEADLESS` | `1` | 默认无头，自动修补 headless 可检测特征（`TURNSTILE_HEADLESS_TELLS`，默认全开），修补后与有头等价；设 `0` = 有头（容器内由 entrypoint 自动起 Xvfb） |
+| `HEADLESS` | `1` | 默认无头，自动修补 headless 可检测特征（`TURNSTILE_HEADLESS_TELLS`，默认全开）；设 `0` = 有头（容器内由 entrypoint 自动起 Xvfb）。甲骨文生产 compose 当前使用 `HEADLESS: "0"` |
+| `AUTO_TIMEZONE` | `1` | 启动时按当前出口 IP（WARP / `DEFAULT_PROXY` / 直连）自动探测并设置浏览器时区；`DEVICE_TIMEZONE` 可固定覆盖 |
+| `WEBRTC_LEAK_PROTECTION` | `1` | 默认禁用非代理 UDP，防止 WebRTC 泄漏真实 IP |
 
 **全部变量（含超时、指纹与旗标、打桩与 IUAM 微调、调试）见
 [`docs/environment-variables.md`](docs/environment-variables.md)**，`.env.example` 里已列出可选项。

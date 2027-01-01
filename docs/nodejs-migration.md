@@ -585,3 +585,24 @@ CDP / Patchright 兼容性：
 - 与 Obscura 上游已知问题一致：issue #844（WebGL 返回 null + Turnstile challenge iframe never created，v0.3.0 仍复现）以及 issue #2172（v0.3.0 Turnstile iframe 空、300030 / timeout）
 - 失败点不在 WARP / 代理，也不在 stealth 拦截或 CDP 接入，而在 Obscura 引擎本身：`turnstile.render()` 没有创建 challenge iframe，且 arm64 构建无 WebGL，Challenge JS 无法推进，最终返回 `300030`
 - 当前不适合改 `src/` 接入 Obscura；应等待上游修复 #844 / WebGL（#1507）后再复测
+
+### 10.5 2027-01-01 环境真实性审计与修复（HEADLESS=0 + WebRTC + 自动时区）
+
+审计基线（甲骨文生产镜像，`HEADLESS=1` + WARP）：
+
+- BrowserLeaks WebGL：Unmasked Vendor `Google Inc. (Mesa/X.org)`，Unmasked Renderer `ANGLE (Mesa/X.org, llvmpipe (LLVM 15.0.6 128 bits), OpenGL ES 3.2)`，确认 Mesa 软件渲染；WebGL/WebGL2 支持，WebGL2 扩展 30 项；Canvas Signature 连续刷新 3 次均为 `D94A67780A85EF37404A89BA9A594163`（6636 bytes / 937 colors / 220×30），稳定无噪声。
+- BrowserScan：初始指纹真实性 80%，报 `Different time zones -10%`（IP 为 `America/Phoenix`，浏览器为 `UTC`）和 `IP addresses are different -10%`；WebRTC/STUN 泄漏 Oracle 真实 IP `129.146.103.60`。
+- CreepJS：Lies = 0（无 Hook 撒谎）；WebRTC 同样泄漏真实 IP。
+
+修复：
+
+- `HEADLESS=0`（生产 compose 显式设置 + `AUTO_TIMEZONE=1` + `WEBRTC_LEAK_PROTECTION=1`）；entrypoint 自动启动 Xvfb，Chrome 以有头模式运行。
+- WebRTC：`src/browser.js` 默认同时追加 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `--webrtc-ip-handling-policy=disable_non_proxied_udp`。Chrome 159 实测只加 `force-` 仍会泄漏 `srflx`；两个同时加后 `RTCPeerConnection` 候选为空。`WEBRTC_LEAK_PROTECTION=0` 可关闭。
+- 时区：新增 `src/geo.js` + `src/proxy.js::fetchTextViaProxy`；服务启动时通过当前默认出口（WARP → `DEFAULT_PROXY` → 直连）走代理查询 `ipinfo.io` / `ipwho.is` / `ipapi.co` 的 IANA 时区，写入所有 browser context 的 `timezoneId`（即使 `TURNSTILE_NO_EMU=all` 也生效）。`AUTO_TIMEZONE=1` 默认开启；`DEVICE_TIMEZONE` 可固定覆盖；`GEO_TIMEOUT_MS` 默认 5000；全部失败则 warn 并保留浏览器原生时区。
+
+修复后复测（同一 WARP 出口）：
+
+- BrowserScan：指纹真实性 **100%**；`Time Zone Based on IP` / `Time Zone` / `Time From Javascript` 均为 `America/Phoenix`（GMT-0700）；`WebRTC = disabled`、`WebRTC STUN = disabled`；Bot Detection `NoDetection`。
+- `RTCPeerConnection` STUN 探针：候选数为 0。
+- CreepJS：Lies = 0；WebRTC host/STUN 均 blocked；时区 `America/Phoenix` / Mountain Standard Time；Headless 区块仍显示 `chromium: true`、`44% like headless`、`0% headless`、`0% stealth`（无实际 HeadlessChrome UA/webdriver）。
+- 生产部署：甲骨文 `cloudflare-solver` 重建后健康；日志显示 `[entrypoint] headed 模式，已启动 Xvfb`、`[Timezone] 根据当前出口 IP 自动设置时区：America/Phoenix`、`[Browser] Launching ... (headless=false)`，Chrome 进程参数包含两项 WebRTC 防泄漏旗标。

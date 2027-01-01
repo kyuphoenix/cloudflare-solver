@@ -5,6 +5,7 @@ import { SolverPool } from './solver-pool.js';
 import { TaskStore } from './tasks.js';
 import { createHttpServer } from './http-server.js';
 import { fetchTurnstileScript } from './turnstile-script.js';
+import { detectTimezone } from './geo.js';
 import { startWarp } from './warp.js';
 import { installSignalHandlers, isShutdownRequested, requestShutdown } from './shutdown.js';
 
@@ -35,6 +36,23 @@ async function main() {
       logger.error('[Fatal] 已启用 WARP 但无法建立出口，拒绝以错误出口继续运行');
       process.exit(1);
     }
+  }
+
+  if (config.autoTimezone) {
+    const geo = await detectTimezone({
+      proxy: defaultProxy,
+      timeoutMs: config.geoTimeoutMs,
+      insecure: config.proxyTlsInsecure,
+      logger,
+    });
+    if (geo) {
+      config.timezone = geo.timezone;
+      logger.info(`[Timezone] 根据当前出口 IP 自动设置时区：${geo.timezone}（exit_ip=${geo.exitIp || 'unknown'}，源=${geo.provider}）`);
+    } else {
+      logger.warn('[Timezone] 未能根据出口 IP 获取时区，保持浏览器原生时区');
+    }
+  } else if (config.timezoneExplicit) {
+    logger.info(`[Timezone] 使用固定时区 DEVICE_TIMEZONE=${config.timezone}（不自动探测）`);
   }
 
   printBanner({
