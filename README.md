@@ -26,7 +26,7 @@ docker run -d -p 3000:3000 -e API_KEY=<你的密钥> ghcr.io/kyuphoenix/cloudfla
 
 > 关于无头/有头：容器默认 `HEADLESS=1`（无头），会修补 headless 特征并配合 GPU/WebGPU 指纹修补；
 > 2027-01-01 在甲骨文 WARP 出口实测真实 Turnstile A/B 为 6/6 通过。需要排障或对比时可设 `HEADLESS=0`
-> 切有头（容器内 entrypoint 会自动起 Xvfb）。详见 [`docs/nodejs-migration.md`](docs/nodejs-migration.md)。
+> 切有头（容器内 entrypoint 会自动起 Xvfb）。
 
 ### 本地运行（Node.js）
 
@@ -251,8 +251,6 @@ docker pull ghcr.io/kyuphoenix/cloudflare-solver:<自定义标签>
 | [`docs/api.md`](docs/api.md) | 接口参数、响应、错误码 |
 | [`docs/environment-variables.md`](docs/environment-variables.md) | 全部环境变量 |
 | [`docs/architecture.md`](docs/architecture.md) | 架构、模块、请求生命周期、代理体系 |
-| [`docs/nodejs-migration.md`](docs/nodejs-migration.md) | Node.js + Patchright 迁移的功能清单、环境变量与验收项 |
-| [`docs/turnstile-investigation.md`](docs/turnstile-investigation.md) | 攻坚记录：每个坑的根因与解法、已知限制 |
 | [`tools/test-sites/README.md`](tools/test-sites/README.md) | 靶站部署与实验矩阵 |
 
 ## 社区

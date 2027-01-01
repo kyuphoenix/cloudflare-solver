@@ -6,9 +6,8 @@
 > 配套阅读：
 > - `README.md` —— 怎么跑、API 怎么用、环境变量全表
 > - `docs/api.md` —— 接口细节（参数、响应、错误码、示例）
-> - `docs/turnstile-investigation.md` —— 每一个坑的排查过程与证据（改代码前强烈建议先扫一遍）
 
-> **迁移说明（Node.js）**：当前主实现已迁移到 Node.js + Patchright，功能清单与实现映射见 [`nodejs-migration.md`](nodejs-migration.md)。本文档保留原 Rust 实现（源码在 `legacy-rust/`）的架构说明，用于对照。
+> **迁移说明（Node.js）**：当前主实现已迁移到 Node.js + Patchright；本文档保留原 Rust 实现（源码在 `legacy-rust/`）的架构说明，用于对照。
 
 ---
 
@@ -260,8 +259,7 @@ Fetch.requestPaused
 **核心硬规矩**：**挑战页面里绝不执行任何 JS**（`Runtime.evaluate` 也不行）。
 
 > 只要在挑战页里 evaluate 过一次（哪怕只读 `document.title`），CF 就会把这次挑战判成机器人并
-> **立刻换发新挑战**，人工手动点也一样过不去。这是历史上「IUAM 一直过不去」的真正根因，
-> 详见 `docs/turnstile-investigation.md` §16 的对照实验。
+> **立刻换发新挑战**，人工手动点也一样过不去。这是历史上「IUAM 一直过不去」的真正根因。
 
 ### 只用四个「不执行页面 JS」的 CDP 域
 
@@ -306,7 +304,7 @@ setup
 - 返回的不只是 `cf_clearance`，而是**整个 cookie jar**（`solution.cookies`），因为下游重放可能
   还需要同 jar 里的 `__cf_bm` 等设备 cookie。
 - **重放要求**（不是 solver 的锅）：必须**和出题同一个出口 IP + 同 UA + 像浏览器的客户端**，
-  否则 CF 会重新挑战，见 `docs/turnstile-investigation.md` §16.5 / §16.6。
+  否则 CF 会重新挑战。
 
 ---
 
@@ -380,7 +378,7 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 不返回」——那是早期「硬绑定集」的翻车结论。后来重新核对下来，当时卡死的根因不是 context 级代理
 本身，而是那一轮用的桥上游是 `Unset`（空闲桥拒接），Chrome 在 context 创建阶段等代理应答就挂住了。
 
-改成「桥启动即固定上游、绝不存在未设置态」之后重测（`docs/turnstile-investigation.md` §21）：
+改成「桥启动即固定上游、绝不存在未设置态」之后重测：
 
 | 代理形式 | 结果 |
 |---|---|
@@ -563,7 +561,6 @@ Chrome ──(无鉴权, 127.0.0.1:随机端口)──▶ LocalProxyBridge ─�
 - `tools/`：历史测试脚本与实测矩阵（`tools/test-sites/`）、`verify-clearance.mjs` 等。
 - `tools/test-sites/`：可部署的测试靶站（Turnstile 校验 + 签名 cookie + clearance 检查端点）
   回显 CF 看到的请求画像（ASN/colo/TLS），便于对比不同出口。
-- `docs/turnstile-investigation.md`：**遇到"过不去"先按里面第 8 节的排查顺序走**，别从零试。
 
 ### 本地快速验证一次求解
 
@@ -693,8 +690,8 @@ node tools/test-sites/verify-clearance.mjs https://ts-a.example.com http://127.0
 
 > 文档里用 `ts-a.example.com`（非交互）和 `ts-b.example.com`（managed）代称两个验收站：它们是挂在
 > 自己域名上、加了 WAF Managed Challenge 的自定义域，真实地址不写在仓库里（放进 `tools/targets.env`
-> 或环境变量，见 `tools/README.md`）。`docs/turnstile-investigation.md` §16 / §19 的实测数据来自
-> 历史靶站（文档里记作 `t.example.com`，已退休，结论不受影响）。
+> 或环境变量，见 `tools/README.md`）。文档里的实测数据来自历史靶站（文档里记作 `t.example.com`，已退休，
+> 结论不受影响）。
 
 ### 14.4 三个坑（都已写进 `tools/test-sites/README.md`）
 

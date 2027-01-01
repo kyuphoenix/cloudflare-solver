@@ -4,6 +4,10 @@ api.txt
 *.log
 .env
 
+# 本地保留的 Turnstile 排查 / Node 迁移记录，不纳入 git 追踪
+docs/turnstile-investigation.md
+docs/nodejs-migration.md
+
 # 用户从 .example 复制出来的本地 compose（含密钥），勿提交
 docker-compose.yml
 

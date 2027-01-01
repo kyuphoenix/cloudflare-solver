@@ -134,9 +134,8 @@
 
 ## 关于「哪些不该动」
 
-- `TURNSTILE_FULL_FLAGS=1`、`TURNSTILE_EXTRA_FLAGS=1`、随意改 `TURNSTILE_NO_EMU`，都属于**实测净负面**，
-  具体数据见 [`turnstile-investigation.md`](turnstile-investigation.md)。
-- 排查「拿不到 token」按 [`turnstile-investigation.md`](turnstile-investigation.md) §8 的顺序走：
+- `TURNSTILE_FULL_FLAGS=1`、`TURNSTILE_EXTRA_FLAGS=1`、随意改 `TURNSTILE_NO_EMU`，都属于**实测净负面**。
+- 排查「拿不到 token」：
   先用官方 dummy key 和「换个浏览器环境打同一个真 key」做两个对照，分清是代码问题还是 CF 不给这个客户端
   环境签（短时间打了几十上百次挑战之后会这样，连 headed 也会掉，通常过一阵自己恢复），再看 `DEBUG=1`
   的日志和挂件的 `bodyLen`，
