@@ -18,6 +18,8 @@ worker/node_modules/
 # WARP 账号/私钥缓存（含 WireGuard 私钥，绝对不能提交）
 warp-state.json
 sing-box-warp.json
+# 本地 wgcf 注册的 WARP 账号 + WireGuard profile（含私钥）
+/wgcf/
 
 # 靶站的真实部署配置（含 sitekey / 自定义域），示例见 *.example.toml
 tools/test-sites/*/wrangler.toml
