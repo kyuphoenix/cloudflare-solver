@@ -119,6 +119,7 @@ export function loadConfig() {
     timezoneExplicit: !!explicitTimezone,
     autoTimezone,
     webrtcLeakProtection: envBool('WEBRTC_LEAK_PROTECTION', true),
+    gpuSpoof: envBool('GPU_SPOOF', true),
     turnstile: {
       navWaitMs: envInt('TURNSTILE_NAV_WAIT_MS', 0),
       autoClick: envBool('TURNSTILE_AUTO_CLICK', true),

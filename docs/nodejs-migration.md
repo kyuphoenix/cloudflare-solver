@@ -617,3 +617,25 @@ CDP / Patchright 兼容性：
   - `CDP detection with a click within cross domain iframe and screenX, screenY check`：✅ success；`page.mouse` 与 frame locator 点击均回传 `screenY≈497/498 (>100)`，未直接识别 Patchright/CDP
   - 整体：`Failed! (5 failed)`，剩余失败为 HTTP3（WARP 代理 HTTP/2）、OS Platform（Linux x86_64）、GPU vendor/renderer（Mesa llvmpipe 软件渲染）、WebGPU unavailable
 - 生产镜像已重建并替换为官方 Chrome arm64 镜像，容器健康，启动日志仍为 Xvfb 有头 + 自动时区 America/Phoenix + 两项 WebRTC 防泄漏旗标。
+
+### 10.7 2027-01-01 GPU/WebGPU 指纹修补：WARP 出口恢复拿到 Turnstile token
+
+- 问题：容器内 Chrome 只能走 Mesa llvmpipe，Web Scraper Bot Check 报 `GPU vendor = Google Inc. (Mesa/X.org)`、`GPU renderer = ANGLE (Mesa/X.org, llvmpipe (LLVM 15.0.6 128 bits), OpenGL ES 3.2)`、`WebGPU unavailable`。
+- 实现：新增 `src/gpu-spoof.js`，在 `BrowserWorker.newContext` 里通过 `context.addInitScript(buildGpuSpoofScript())` 注入（默认 `GPU_SPOOF=1`，可设 0 关闭）：
+  - WebGL1/WebGL2 的 `getParameter` 对 `UNMASKED_VENDOR_WEBGL` (0x9245) / `UNMASKED_RENDERER_WEBGL` (0x9246) 返回 `Google Inc. (Intel)` / `ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6 (Core Profile) Mesa 23.3.6)`；其余参数与真实渲染不变。
+  - 修补 `Function.prototype.toString`，让 `Function.prototype.toString.apply(gl.getParameter)` 仍精确返回 `function getParameter() { [native code] }`。
+  - WebGPU：有真实 `navigator.gpu` 时包装 `requestAdapter()` 的 adapter.info；Linux 容器没有 `navigator.gpu` 时定义 `Navigator.prototype.gpu` 假对象，返回 `vendor=intel` / `architecture=gen-9` / `device=0x5917` / `description=Intel(R) UHD Graphics 620 (KBL GT2)` 的 adapter，并实现最小 `requestDevice()` 桩。
+- 调试注意：Patchright 的 `page.evaluate()` 运行在隔离世界，直接读 `window.turnstile` / `window.__tsEvents` 会看不到主世界；主世界脚本能正常看到注入结果。验证 GPU/页面脚本应通过页面内联脚本写 DOM，再读 DOM 或看页面自身检查结果。
+- Web Scraper Bot Check 复测（官方 Chrome arm64 + Xvfb + WARP + timezone America/Phoenix）：
+  - `GPU vendor`：✅ `Google Inc. (Intel)`
+  - `GPU renderer`：✅ `ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6 (Core Profile) Mesa 23.3.6)`
+  - `GPU context getParameter.toString`：✅ `function getParameter() { [native code] }`
+  - `WebGPU availability`：✅ `WebGPU available`
+  - `WebGPU vendor`：✅ `intel`
+  - 整体：`Failed! (2 failed)`，只剩 HTTP3（WARP 本地代理 HTTP/2）与 OS Platform（Linux x86_64）。
+- Turnstile 真实 sitekey 复测（生产容器，WARP 出口 `104.28.205.112`，此前同一出口 0/4 失败）：
+  - 临时容器：A 3/3、B 3/3 全部 `ready`，A 5.3–7.6s，B 7.3–7.6s；`/verify` 均 `ok=true`，B 的 `actionMatch=true` / `cdataMatch=true`。
+  - 生产容器：A 2/2、B 2/2 全部 `ready`（4.8–8.2s），`/verify` 均 `ok=true`。
+  - WAF 自定义域 `ts-a.kyuhou.org` / `ts-b.kyuhou.org` 也能在 4.9s / 7.4s 拿到 token（`/verify` 被 WAF 返回 HTML，未做 JSON 校验）。
+- 生产镜像已重建并替换（备份 tag `ghcr.io/kyuphoenix/cloudflare-solver:nodejs-chrome-20270101`），容器 `healthy`；`/health` capacity=8 available=8。
+- 结论：补齐 GPU/WebGPU 指纹后，**WARP 出口已能通过真实 Turnstile A/B 并拿到可验证 token**；此前 §10.3 的 WARP 全失败结论已被本版本覆盖。

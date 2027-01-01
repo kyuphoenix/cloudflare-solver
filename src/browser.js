@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'patchright';
 import { toPlaywrightProxy } from './proxy.js';
+import { buildGpuSpoofScript } from './gpu-spoof.js';
 
 export function findChromiumExecutable(config) {
   if (config.chromeBin) {
@@ -246,6 +247,9 @@ export class BrowserWorker {
     const browser = await this.ensureStarted();
     const options = buildContextOptions(this.config, browser, proxy);
     const context = await browser.newContext(options);
+    if (this.config.gpuSpoof) {
+      await context.addInitScript(buildGpuSpoofScript());
+    }
     context.setDefaultTimeout(Math.max(1_000, this.config.defaultTimeoutMs));
     return context;
   }

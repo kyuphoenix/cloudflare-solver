@@ -13,6 +13,18 @@ import { makeLogger } from '../src/logger.js';
 import { parseTells } from '../src/config.js';
 import { buildLaunchArgs, buildContextOptions } from '../src/browser.js';
 import { detectTimezone, extractTimezoneFromGeo, isValidTimezone } from '../src/geo.js';
+import { buildGpuSpoofScript, DEFAULT_GPU_SPOOF } from '../src/gpu-spoof.js';
+
+test('GPU spoof script carries realistic integrated GPU values', () => {
+  const script = buildGpuSpoofScript();
+  assert.match(script, /UNMASKED_VENDOR_WEBGL/);
+  assert.match(script, /UNMASKED_RENDERER_WEBGL/);
+  assert.match(script, /navigator\.gpu/);
+  assert.ok(script.includes(DEFAULT_GPU_SPOOF.webglVendor));
+  assert.ok(script.includes(DEFAULT_GPU_SPOOF.webglRenderer));
+  assert.equal(DEFAULT_GPU_SPOOF.webgpuVendor, 'intel');
+  assert.match(script, /function getParameter\(\) \{ \[native code\] \}/);
+});
 
 test('proxy parsing and identity', () => {
   assert.deepEqual(parseProxyString('http://user:pass@host:8080'), {
