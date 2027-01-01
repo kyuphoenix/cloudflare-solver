@@ -554,3 +554,34 @@ Node 迁移要求：
     - 同一浏览器、同一时间换非 WARP 对照出口可以成功，说明浏览器链路本身可用，失败来自 WARP 出口被 Turnstile 拒绝
 
 结论：当前可获得的免费 Cloudflare WARP 出口（多账号、多 endpoint、QUIC/HTTP2/SOCKS、IPv4/IPv6、不同地区、Chromium/Firefox、headless/headed、真实/stub 页面）均被 Turnstile 判定为 `600010`，尚未通过 WARP IP 拿到 token。后续若继续 WARP 方向，需要尝试 WARP+、Zero Trust WARP（team token / JWT）或其它地区的独立 WARP 出口。
+
+### 10.4 2027-01-01 Obscura stealth 内核试验（失败，错误 300030）
+
+目标：按用户要求把浏览器内核换成 [Obscura](https://github.com/h4ckf0r0day/obscura) 的 stealth 版本，验证能否完成 Turnstile。
+
+环境与对照：
+
+- 甲骨文 arm64，`obscura-aarch64-linux-stealth.tar.gz`（v0.3.0，73.9 MB）
+- 使用 BringYou 住宅代理 `edge-4` 作为非 WARP 对照，避免把 WARP 出口变量混入引擎测试
+
+CLI 实测（真实 Turnstile 测试站 A）：
+
+- `obscura --proxy ... fetch "$TS_URL_A" --stealth --timeout 60 --wait 25 --screenshot ...`
+  - 页面加载成功，`window.turnstile` 存在；`render` 执行并返回 widget id：`+0ms render cf-chl-widget-*`
+  - 但 `.cf-turnstile` 容器内只有 `<div><div></div><input type="hidden" name="cf-turnstile-response"></div>`，`document.querySelectorAll('iframe').length === 0`
+  - 约 43.2 秒后报 `[Cloudflare Turnstile] Error: 300030`，widget 空白卡住；日志中出现 `Ignored message from unexpected source ...`
+  - 12 秒 / 15 秒时诊断：`iframes=[]`，说明 challenge iframe 从未创建
+- 去掉 `--stealth` 复测：同样 `iframes=[]`、容器为空、只有 widget id 被创建，排除 stealth tracker 拦截因素
+- 引擎指纹探针（example.com）：UA 伪装为 Windows Chrome 145，`navigator.webdriver=false`，`navigator.userAgentData` 有值；但 `canvas.getContext('webgl')` 与 `webgl2` 都返回空（WebGL 不可用），`platform=Win32`、`languages=en-US,en`
+
+CDP / Patchright 兼容性：
+
+- `obscura serve --port 9333 --stealth --proxy ...` 可启动；Patchright `chromium.connectOverCDP('ws://127.0.0.1:9333/devtools/browser')` 可以连接
+- 用 `.tmp/obscura-cdp.mjs` 跑桩页面流程：connected 0.04s、goto 1.51s；`api.js`、`challenge-platform` 请求均 200
+- 66 秒后 `outcome=TIMEOUT`：`iframes=0`、`tokenInputs=1`、`cfToken` 空、无 error-callback；因为始终没有 iframe，也无法执行点击兜底
+
+原因与结论：
+
+- 与 Obscura 上游已知问题一致：issue #844（WebGL 返回 null + Turnstile challenge iframe never created，v0.3.0 仍复现）以及 issue #2172（v0.3.0 Turnstile iframe 空、300030 / timeout）
+- 失败点不在 WARP / 代理，也不在 stealth 拦截或 CDP 接入，而在 Obscura 引擎本身：`turnstile.render()` 没有创建 challenge iframe，且 arm64 构建无 WebGL，Challenge JS 无法推进，最终返回 `300030`
+- 当前不适合改 `src/` 接入 Obscura；应等待上游修复 #844 / WebGL（#1507）后再复测
